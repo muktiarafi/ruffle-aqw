@@ -30,6 +30,17 @@ thread_local! {
     static CUT_AT_DRAWS: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Turu: segments finished and submitted together at most. On Metal, wgpu makes a command
+/// buffer of every pass (and of the barriers before it) when an encoder is finished, and they
+/// count against the queue's 4096 until submitted: a crowded frame with skill animations on
+/// (2000+ passes) ran out in one submit, which wgpu treats as a lost device ("the graphics
+/// driver stopped working"). A segment has about [`PASSES_PER_SEGMENT`] passes, so a batch
+/// stays far below that. (Mugetsu's D3D12 merges a pass's command buffers; Metal doesn't.)
+/// Only [`finish_in_batches`] batches: Mugetsu's present thread (Windows by default) finishes
+/// a frame's segments all at once. On Metal, no more than a batch is finished ahead of the
+/// submit either ([`may_start`]): what is finished early counts against the 4096 too.
+const SEGMENTS_PER_SUBMIT: usize = 16;
+
 /// Render passes per segment: enough to amortize per-encoder overhead, few enough that a
 /// heavy frame splits across all cores.
 const PASSES_PER_SEGMENT: u64 = 48;
@@ -142,6 +153,26 @@ fn set_cut(at: (u64, u64)) {
     CUT_AT_DRAWS.with(|c| c.set(at.1));
 }
 
+/// Turu: whether a worker may finish the next segment before the frame is submitted, `pending`
+/// segments being recorded already. Not on Metal past a batch (see [`SEGMENTS_PER_SUBMIT`]):
+/// the rest is finished, and submitted, a batch at a time in [`finish_in_batches`].
+fn may_start(backend: wgpu::Backend, pending: usize) -> bool {
+    backend != wgpu::Backend::Metal || pending < SEGMENTS_PER_SUBMIT
+}
+
+/// Queues a segment that isn't recorded into any more.
+fn push(descriptors: &Descriptors, recorded: wgpu::CommandEncoder) {
+    SEGMENTS.with(|s| {
+        let mut segments = s.borrow_mut();
+        let segment = if may_start(descriptors.backend, segments.len()) {
+            Segment::started(recorded)
+        } else {
+            Segment::new(recorded)
+        };
+        segments.push(segment);
+    });
+}
+
 /// `RUFFLE_SERIAL_ENCODING` keeps the single-encoder behavior, for A/B comparisons.
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -168,7 +199,7 @@ pub fn maybe_cut(descriptors: &Descriptors, encoder: &mut wgpu::CommandEncoder) 
             .device
             .create_command_encoder(&Default::default()),
     );
-    SEGMENTS.with(|s| s.borrow_mut().push(Segment::started(recorded)));
+    push(descriptors, recorded);
     crate::perf_counters::inc(crate::perf_counters::SEGMENTS);
 }
 
@@ -185,18 +216,37 @@ pub fn cut_now(descriptors: &Descriptors, encoder: &mut wgpu::CommandEncoder) {
             .device
             .create_command_encoder(&Default::default()),
     );
-    SEGMENTS.with(|s| s.borrow_mut().push(Segment::started(recorded)));
+    push(descriptors, recorded);
     crate::perf_counters::inc(crate::perf_counters::SEGMENTS);
 }
 
 /// Finishes all pending segments followed by `tail` (the encoder still being recorded into),
 /// in parallel, returning the command buffers in recording order for a single submit.
+///
+/// Turu: past [`SEGMENTS_PER_SUBMIT`], the earlier segments are finished and submitted here,
+/// a batch at a time, in order; the last batch is returned. The staging belt must be finished
+/// before this is called (as it always is), since the early batches reach the GPU first.
 pub fn finish_all(
     descriptors: &Descriptors,
     tail: wgpu::CommandEncoder,
 ) -> Vec<wgpu::CommandBuffer> {
-    let _ = descriptors;
-    finish_encoders(take_all(tail))
+    finish_in_batches(descriptors, take_all(tail))
+}
+
+/// Turu: [`finish_encoders`], past [`SEGMENTS_PER_SUBMIT`] finishing and submitting the
+/// earlier ones here, a batch at a time, in order; the last batch is returned (see
+/// [`finish_all`]). Also for a frame whose new shapes' uploads go ahead of it
+/// (`crate::shape_uploads`, on in Mugetsu's frontend).
+pub fn finish_in_batches(
+    descriptors: &Descriptors,
+    mut segments: Vec<Segment>,
+) -> Vec<wgpu::CommandBuffer> {
+    while segments.len() > SEGMENTS_PER_SUBMIT {
+        let rest = segments.split_off(SEGMENTS_PER_SUBMIT);
+        descriptors.queue.submit(finish_encoders(segments));
+        segments = rest;
+    }
+    finish_encoders(segments)
 }
 
 /// Drops the segments recorded so far on this thread without submitting them: at shutdown
@@ -266,6 +316,15 @@ mod tests {
             State::Taken => "taken",
             State::Finished(_) => "finished",
         }
+    }
+
+    /// On Metal no more than a batch is finished ahead of the submit: finished command buffers
+    /// count against the queue's limit until they are submitted.
+    #[test]
+    fn metal_starts_no_more_than_a_batch_early() {
+        assert!(may_start(wgpu::Backend::Metal, SEGMENTS_PER_SUBMIT - 1));
+        assert!(!may_start(wgpu::Backend::Metal, SEGMENTS_PER_SUBMIT));
+        assert!(may_start(wgpu::Backend::Vulkan, SEGMENTS_PER_SUBMIT));
     }
 
     /// A segment is finished once, by a worker or by whoever submits it, and what is let go of
