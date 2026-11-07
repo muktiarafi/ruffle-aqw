@@ -630,8 +630,7 @@ impl Buffers {
             }
         };
         if let Some(size) = wgpu::BufferSize::new(size) {
-            staging_belt
-                .write_buffer(encoder, &buffer, 0, size)
+            crate::utils::staging_write(staging_belt, encoder, &buffer, 0, size)
                 .copy_from_slice(bytes);
         }
         buffer

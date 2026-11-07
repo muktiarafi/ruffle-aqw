@@ -350,8 +350,7 @@ impl BlurSums {
         };
         for (offset, part) in offsets.into_iter().zip(parts) {
             let length = wgpu::BufferSize::new(part.len() as u64).expect("at least one slot");
-            staging_belt
-                .write_buffer(draw_encoder, &buffer, offset, length)
+            crate::utils::staging_write(staging_belt, draw_encoder, &buffer, offset, length)
                 .copy_from_slice(part);
         }
 

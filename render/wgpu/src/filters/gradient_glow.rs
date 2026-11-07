@@ -216,24 +216,34 @@ impl GradientGlowFilter {
         } else {
             0
         };
-        staging_belt
-            .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
-            .copy_from_slice(bytemuck::cast_slice(&[GradientGlowUniform {
-                ramp,
-                strength: filter.strength.to_f32(),
-                glow_type,
-                knockout: u32::from(filter.is_knockout()),
-                _padding: 0,
-            }]));
+        crate::utils::staging_write(
+            staging_belt,
+            draw_encoder,
+            &self.uniform_buffer,
+            0,
+            self.uniform_size,
+        )
+        .copy_from_slice(bytemuck::cast_slice(&[GradientGlowUniform {
+            ramp,
+            strength: filter.strength.to_f32(),
+            glow_type,
+            knockout: u32::from(filter.is_knockout()),
+            _padding: 0,
+        }]));
         // The shadow's offset, as `DropShadowFilter` does it.
         let distance = filter.distance.to_f32();
         let angle = filter.angle.to_f32();
         let blur_offset = (-(angle.cos() * distance), -(angle.sin() * distance));
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[
-                source.vertices_with_blur_offset(blur_offset)
-            ]));
+        crate::utils::staging_write(
+            staging_belt,
+            draw_encoder,
+            &self.vertex_buffer,
+            0,
+            self.vertices_size,
+        )
+        .copy_from_slice(bytemuck::cast_slice(&[
+            source.vertices_with_blur_offset(blur_offset)
+        ]));
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {

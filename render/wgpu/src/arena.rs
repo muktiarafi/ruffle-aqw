@@ -33,19 +33,23 @@ impl ArenaSlice {
         self.range.end - self.data_start
     }
 
+    /// Turu: an error if the GPU has no staging buffer to give. The caller drops the slice,
+    /// which gives the range back, then frees idle textures and retries.
     fn write(
         &self,
         belt: &mut wgpu::util::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
         data: &[u8],
-    ) {
+    ) -> Result<(), ArenaOutOfMemory> {
         let size = self.range.end - self.range.start;
-        let mut view = belt.write_buffer(
+        let mut view = crate::utils::try_staging_write(
+            belt,
             encoder,
             &self.buffer,
             self.range.start,
             wgpu::BufferSize::new(size).expect("nonempty reservation"),
-        );
+        )
+        .ok_or(ArenaOutOfMemory)?;
         if data.len() as u64 == size {
             view.copy_from_slice(data);
         } else {
@@ -55,6 +59,7 @@ impl ArenaSlice {
                 data,
             );
         }
+        Ok(())
     }
 }
 
@@ -271,7 +276,7 @@ impl BufferArena {
     ) -> Result<Option<ArenaSlice>, ArenaOutOfMemory> {
         let slice = self.reserve(device, data.len(), multiple)?;
         if let Some(slice) = &slice {
-            slice.write(staging_belt, encoder, data);
+            slice.write(staging_belt, encoder, data)?;
         }
         Ok(slice)
     }
@@ -300,7 +305,9 @@ impl BufferArena {
             .reserve(device, indices.len(), 1)?
             .expect("nonempty indices");
         if let Some(size) = adjacent_size(&v.range, &i.range, v.chunk == i.chunk, limit) {
-            let mut view = belt.write_buffer(encoder, &v.buffer, v.range.start, size);
+            let mut view =
+                crate::utils::try_staging_write(belt, encoder, &v.buffer, v.range.start, size)
+                    .ok_or(ArenaOutOfMemory)?;
             write_geometry(
                 view.slice(..),
                 (v.range.end - v.range.start) as usize,
@@ -310,8 +317,8 @@ impl BufferArena {
             );
             Ok((v, i, true))
         } else {
-            v.write(belt, encoder, vertices);
-            i.write(belt, encoder, indices);
+            v.write(belt, encoder, vertices)?;
+            i.write(belt, encoder, indices)?;
             Ok((v, i, false))
         }
     }

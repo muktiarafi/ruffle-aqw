@@ -559,16 +559,17 @@ impl FilterBatch {
         )
     }
 
+    /// Turu: `None` where the GPU has no staging buffer to give; that picture may draw wrong.
     fn stage_instances<T: Pod>(
         &self,
         draw_encoder: &mut wgpu::CommandEncoder,
         staging_belt: &mut StagingBelt,
         count: usize,
-    ) -> wgpu::BufferViewMut {
+    ) -> Option<wgpu::BufferViewMut> {
         debug_assert!((1..=MAX_SLOTS).contains(&count));
         let size =
             wgpu::BufferSize::new((count * size_of::<T>()) as u64).expect("at least one slot");
-        staging_belt.write_buffer(draw_encoder, &self.instances, 0, size)
+        crate::utils::try_staging_write(staging_belt, draw_encoder, &self.instances, 0, size)
     }
 
     /// One render pass drawing `count` instances (already written) over `target`.
@@ -695,12 +696,13 @@ impl FilterBatch {
                 };
                 first = false;
                 let draw = plan.draw(pass, horizontal, slots.len());
-                if draw.upload != 0 {
-                    let mut view = self.stage_instances::<BlurInstance>(
+                if draw.upload != 0
+                    && let Some(mut view) = self.stage_instances::<BlurInstance>(
                         draw_encoder,
                         staging_belt,
                         draw.upload,
-                    );
+                    )
+                {
                     draw.write(view.slice(..), slots, page, pass, horizontal);
                 }
                 self.draw_instances(
@@ -760,8 +762,9 @@ impl FilterBatch {
             }
         });
         let count = instances.len();
+        if let Some(mut view) =
+            self.stage_instances::<GlowInstance>(draw_encoder, staging_belt, count)
         {
-            let mut view = self.stage_instances::<GlowInstance>(draw_encoder, staging_belt, count);
             write_instances(view.slice(..), instances);
         }
         let target = Self::new_page_target(
@@ -830,9 +833,9 @@ impl FilterBatch {
             }
         });
         let count = instances.len();
+        if let Some(mut view) =
+            self.stage_instances::<ColorMatrixInstance>(draw_encoder, staging_belt, count)
         {
-            let mut view =
-                self.stage_instances::<ColorMatrixInstance>(draw_encoder, staging_belt, count);
             write_instances(view.slice(..), instances);
         }
         let target = Self::new_page_target(
