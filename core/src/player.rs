@@ -694,7 +694,11 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        self.update(|context| {
+        // AQW build: no hit-test here. The frame that ran above did one, pointer and button
+        // events do their own, and nothing is drawn before the next frame; ticks come far
+        // more often than frames (every wake of the event loop, so every bot call), and a
+        // hit-test of a crowded room takes about a millisecond.
+        self.update_inner(false, |context| {
             StreamManager::tick(context, dt);
         });
         self.audio.tick();
@@ -2989,6 +2993,14 @@ impl Player {
     where
         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
+        self.update_inner(true, func)
+    }
+
+    /// [`Self::update`]; `pick` says whether to look for a newly hovered object afterwards.
+    fn update_inner<F, R>(&mut self, pick: bool, func: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+    {
         let (rval, dragging, idle_hover) = self.mutate_with_update_context(|context| {
             let rval = func(context);
 
@@ -3019,7 +3031,9 @@ impl Player {
                 Self::update_drag(context);
             });
         }
-        if idle_hover {
+        if !pick {
+            // (No frame ran since the last hit test; see `tick`.)
+        } else if idle_hover {
             // With no input, stable visible hover, no press and no forced
             // cursor, this is the only effect of update_mouse_state.
             self.mouse_cursor_needs_check = false;
