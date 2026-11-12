@@ -31,6 +31,8 @@ pub mod utils;
 mod workers;
 pub use workers::{on_every_worker, on_every_worker_later};
 mod arena;
+/// Turu: the GPU's time per frame, for the perf log ([`gpu_timing::take`]).
+pub mod gpu_timing;
 pub mod layer_cache;
 pub mod present;
 pub mod render_thread;
