@@ -4791,6 +4791,8 @@ pub mod settle {
         if !keeps_marks() {
             EPOCH.set(EPOCH.get() + 1);
         }
+        // Turu: (for `RUFFLE_ERRORS_ONCE_AB`'s turns; the epoch above needn't move every frame.)
+        crate::avm2::aqw_errors::new_frame(super::interp::frame());
     }
 
     // The lean walks, OFF unless their switches are set.
