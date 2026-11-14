@@ -7,6 +7,9 @@
 
 #[macro_use]
 mod display_object;
+/// Turu: a text field's selection, for Turu's Android build, which keeps the game's focused field
+/// in step with a native text field above the soft keyboard.
+pub use display_object::TextSelection;
 /// AQW build: how long a frame waits for its new shapes (see `deferred_shapes`).
 pub use display_object::graphic::deferred_shapes::set_wait as set_shape_wait;
 /// AQW build: lets go of the shapes still being tessellated, at shutdown (see
