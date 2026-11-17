@@ -49,6 +49,56 @@ pub(crate) struct TessellationCache {
     stretch_misses_then: u16,
     /// AQW build: which cache this is (see `made_alike`).
     id: u32,
+    /// Turu: the entries of the edge mode before `mode` (see `check_mode`).
+    parked: Option<Box<Parked>>,
+}
+
+/// Turu: a tessellation cache's entries for another edge mode than the current one.
+#[derive(Clone, Debug)]
+struct Parked {
+    mode: EdgeMode,
+    /// (As in `TessellationCache`.)
+    measures: Vec<Measure>,
+    entries: Vec<Entry>,
+}
+
+impl Parked {
+    fn evict_older_than(&mut self, cutoff: u32) -> usize {
+        let before = self.entries.len();
+        for index in (0..before).rev() {
+            if self.entries[index].drawn < cutoff {
+                self.remove(index);
+            }
+        }
+        before - self.entries.len()
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.entries.swap_remove(index);
+        self.measures.swap_remove(index);
+    }
+
+    fn replace(&mut self, old: &ShapeHandle, new: Option<ShapeHandle>) {
+        let Some(index) = position(&self.entries, old) else {
+            return;
+        };
+        match new {
+            Some(new) => {
+                if made_for::on() {
+                    made_for::pass_on(old, &new);
+                }
+                self.entries[index].handle = new;
+            }
+            None => self.remove(index),
+        }
+    }
+}
+
+/// Where the entry holding `handle` (compared by identity) is.
+fn position(entries: &[Entry], handle: &ShapeHandle) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| std::sync::Arc::ptr_eq(&entry.handle.0, &handle.0))
 }
 
 #[derive(Clone, Debug)]
@@ -406,6 +456,7 @@ impl TessellationCache {
             stretch_misses: 0,
             stretch_miss_at: u32::MAX,
             stretch_misses_then: 0,
+            parked: None,
             id: NEXT_ID.with(|next| {
                 let id = next.get();
                 next.set(id.wrapping_add(1));
@@ -432,11 +483,27 @@ impl TessellationCache {
 
     /// AQW build: drops the entries when the edge mode has changed (the stage quality, with
     /// Flash-style edges).
+    ///
+    /// Turu: keeps them aside instead, and takes back those of the new mode if they're the ones
+    /// kept aside. AQW's automatic quality switches between Medium and Low every few seconds on
+    /// a slow phone (Low makes the game fast enough, so it goes back to Medium), and each switch
+    /// tessellated every shape on screen again (about a thousand in Battleon); the shapes not
+    /// ready in time were left out of that picture, so the skill bar and the Game Menu
+    /// flickered. With two modes' tessellations kept, only the first switch each way costs. (The
+    /// kept ones are freed as the others when not drawn for a while: `evict_older_than`.)
     fn check_mode(&mut self) {
         let mode = edge_mode();
         if self.mode != mode {
-            self.entries.clear();
-            self.measures.clear();
+            let current = Parked {
+                mode: self.mode,
+                measures: std::mem::take(&mut self.measures),
+                entries: std::mem::take(&mut self.entries),
+            };
+            if let Some(parked) = self.parked.take().filter(|parked| parked.mode == mode) {
+                self.measures = parked.measures;
+                self.entries = parked.entries;
+            }
+            self.parked = (!current.entries.is_empty()).then(|| Box::new(current));
             self.mode = mode;
         }
     }
@@ -452,7 +519,15 @@ impl TessellationCache {
                 self.remove(index);
             }
         }
-        before - self.len()
+        let mut evicted = before - self.len();
+        // Turu: the other mode's too.
+        if let Some(parked) = &mut self.parked {
+            evicted += parked.evict_older_than(cutoff);
+            if parked.entries.is_empty() {
+                self.parked = None;
+            }
+        }
+        evicted
     }
 
     fn remove(&mut self, index: usize) {
@@ -588,11 +663,12 @@ impl TessellationCache {
     /// scale and position; with `None` the entry is removed. Used to fill in a deferred
     /// tessellation (see `graphic::deferred_shapes`).
     pub(crate) fn replace(&mut self, old: &ShapeHandle, new: Option<ShapeHandle>) {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| std::sync::Arc::ptr_eq(&entry.handle.0, &old.0))
-        else {
+        let Some(index) = position(&self.entries, old) else {
+            // Turu: a tessellation started before the edge mode changed is with the other
+            // mode's (`check_mode`).
+            if let Some(parked) = &mut self.parked {
+                parked.replace(old, new);
+            }
             return;
         };
         match new {
