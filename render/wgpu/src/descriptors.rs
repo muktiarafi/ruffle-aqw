@@ -22,6 +22,9 @@ pub struct Descriptors {
     /// AQW build: anything but a graphics card: the GPU is then what a picture waits for, and
     /// it's worth more of the processor's time to spare it work.
     pub(crate) integrated: bool,
+    /// Turu: whether draws can start at a vertex offset (`base_vertex`). OpenGL ES 3.0 and 3.1
+    /// lack `glDrawElementsInstancedBaseVertex`; the shape arena's shared buffers need it.
+    pub base_vertex: bool,
     pub queue: wgpu::Queue,
     pub bitmap_samplers: BitmapSamplers,
     pub bind_layouts: BindLayouts,
@@ -102,6 +105,13 @@ impl Descriptors {
         let share_overlay_uploads = cfg!(windows)
             && supports_shared_overlay_uploads(backend, info.vendor, info.device_type)
             && std::env::var_os("RUFFLE_NO_OVERLAY_UPLOADS").is_none();
+        // Turu: `RUFFLE_NO_BASE_VERTEX=1` forces the per-shape-slice path, to test without it.
+        let base_vertex = std::env::var_os("RUFFLE_NO_BASE_VERTEX").is_none()
+            && adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        tracing::info!("base_vertex draws: {base_vertex} ({backend:?})");
 
         Self {
             wgpu_instance: instance,
@@ -111,6 +121,7 @@ impl Descriptors {
             backend,
             share_overlay_uploads,
             integrated: info.device_type != wgpu::DeviceType::DiscreteGpu,
+            base_vertex,
             queue,
             bitmap_samplers,
             bind_layouts,
