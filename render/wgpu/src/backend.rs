@@ -1744,7 +1744,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let handle = BitmapHandle(Arc::new(Texture {
             recycle: None,
-            live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
+            _live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
             texture,
             repeating_linear: Default::default(),
             repeating_nearest: Default::default(),
@@ -2043,7 +2043,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     });
                 BitmapHandle(Arc::new(Texture {
                     recycle: None,
-                    live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
+                    _live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
                     texture,
                     repeating_linear: Default::default(),
                     repeating_nearest: Default::default(),
@@ -2218,7 +2218,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
         Ok(BitmapHandle(Arc::new(Texture {
             recycle: Some(self.cab_recycler.clone()),
-            live: Some(crate::perf_counters::LiveBitmap::new_cab(&texture)),
+            _live: Some(crate::perf_counters::LiveBitmap::new_cab(&texture)),
             texture,
             repeating_linear: Default::default(),
             repeating_nearest: Default::default(),
@@ -2417,7 +2417,7 @@ pub(crate) fn empty_texture_apart(
         (!crate::aqw_out_of_memory(scope)).then_some(texture)
     })?;
     Some(BitmapHandle(Arc::new(Texture {
-        live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
+        _live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
         texture,
         repeating_linear: Default::default(),
         repeating_nearest: Default::default(),

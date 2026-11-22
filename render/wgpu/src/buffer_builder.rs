@@ -116,23 +116,6 @@ impl BufferBuilder {
         &self.inner
     }
 
-    pub fn finish(
-        self,
-        device: &wgpu::Device,
-        label: Option<String>,
-        usage: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        // AQW build: without wgpu's panic when the GPU is out of memory.
-        crate::utils::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: label.as_deref(),
-                contents: &self.inner,
-                usage,
-            },
-        )
-    }
-
     pub fn copy_to(
         &self,
         staging_belt: &mut wgpu::util::StagingBelt,

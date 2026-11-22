@@ -356,7 +356,7 @@ impl TextureRecycler {
 #[derive(Debug)]
 pub struct Texture {
     /// AQW build: counted in the perf log until the bitmap is freed.
-    live: Option<perf_counters::LiveBitmap>,
+    _live: Option<perf_counters::LiveBitmap>,
     /// AQW build: where this texture goes when freed, for reuse (cacheAsBitmap textures only).
     recycle: Option<Arc<TextureRecycler>>,
     pub(crate) texture: wgpu::Texture,
