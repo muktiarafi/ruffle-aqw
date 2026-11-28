@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "ruffle_http_cache"
-version = "0.8.0-nightly.2026.11.10"
+version = "0.8.0"
 dependencies = [
  "http",
  "tracing",

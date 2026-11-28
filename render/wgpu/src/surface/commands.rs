@@ -64,6 +64,8 @@ struct Bound<'encoder> {
     /// draws would be. Given to the pass before anything is set in it (see `flush`).
     waiting: Cell<Option<Waiting>>,
     counts: DrawCounts,
+    /// Turu, a measurement (see `perf_counters::DRAWS_COLOR`): the kind of the draw being made.
+    kind: Cell<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,31 @@ fn instancing() -> bool {
 struct DrawCounts {
     draws: Cell<u32>,
     repeats: Cell<u32>,
+    /// Turu, a measurement (see `perf_counters::DRAWS_COLOR`): draws by kind (in that order),
+    /// those with nothing set since the one before, of these the solid-colour ones, and their
+    /// indices.
+    kinds: [Cell<u32>; 4],
+    same_state: Cell<u32>,
+    same_state_color: Cell<u32>,
+    same_state_color_indices: Cell<u32>,
+}
+
+impl DrawCounts {
+    fn count_kind(&self, kind: usize, same_state: bool, num_indices: u32) {
+        use crate::perf_counters::DRAWS_COLOR;
+        let add = |count: &Cell<u32>, n: u32| count.set(count.get().wrapping_add(n));
+        // (0: not set, which no draw leaves it at.)
+        if let Some(count) = self.kinds.get(kind.wrapping_sub(DRAWS_COLOR)) {
+            add(count, 1);
+        }
+        if same_state {
+            add(&self.same_state, 1);
+            if kind == DRAWS_COLOR {
+                add(&self.same_state_color, 1);
+                add(&self.same_state_color_indices, num_indices);
+            }
+        }
+    }
 }
 
 impl Drop for DrawCounts {
@@ -98,6 +125,23 @@ impl Drop for DrawCounts {
         }
         if self.repeats.get() != 0 {
             add(DRAWS_REPEAT, self.repeats.get());
+        }
+        use crate::perf_counters as counters;
+        for (index, count) in self.kinds.iter().enumerate() {
+            if count.get() != 0 {
+                add(counters::DRAWS_COLOR + index, count.get());
+            }
+        }
+        if self.same_state.get() != 0 {
+            add(counters::DRAWS_SAME_STATE, self.same_state.get());
+            add(
+                counters::DRAWS_SAME_STATE_COLOR,
+                self.same_state_color.get(),
+            );
+            add(
+                counters::SAME_STATE_COLOR_INDICES,
+                self.same_state_color_indices.get(),
+            );
         }
     }
 }
@@ -416,6 +460,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         num_indices: u32,
         instance_index: u32,
     ) {
+        self.bound.kind.set(crate::perf_counters::DRAWS_QUAD);
         self.draw_at(
             render_pass,
             vertices,
@@ -452,6 +497,11 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
         let counts = &self.bound.counts;
         counts.draws.set(counts.draws.get().wrapping_add(1));
+        counts.count_kind(
+            self.bound.kind.get(),
+            self.bound.waiting.get().is_some(),
+            num_indices,
+        );
         // (One still waiting: nothing was set since.)
         if let Some(draw) = self.bound.waiting.get()
             && (draw.first_index, draw.base_vertex, draw.num_indices)
@@ -556,12 +606,15 @@ impl<'encoder> CommandRenderer<'encoder> {
             match &draw.draw_type {
                 DrawType::Color => {
                     self.prep_color(render_pass);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_COLOR);
                 }
                 DrawType::Gradient { bind_group, .. } => {
                     self.prep_gradient(render_pass, bind_group);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_GRADIENT);
                 }
                 DrawType::Bitmap { binds, .. } => {
                     self.prep_bitmap(render_pass, &binds.bind_group, TrivialBlend::Normal, false);
+                    self.bound.kind.set(crate::perf_counters::DRAWS_BITMAP_FILL);
                 }
             }
 
