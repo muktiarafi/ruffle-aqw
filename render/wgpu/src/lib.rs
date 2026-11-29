@@ -955,9 +955,10 @@ pub fn take_gl_errors() -> Vec<(&'static str, u64)> {
 /// flush). Other threads that lock the context (wgpu's encoder drop thread) wait until `f`
 /// returns, so `f` must not wait on them: a frame's rendering and its submit, not a surface's
 /// configure or present. Only `f` on other backends, on Windows
-/// (WGL) and the web, or without `current` in `RUFFLE_GL_LEVERS` (the default).
+/// (WGL), Apple's systems (wgpu builds no OpenGL there) and the web, or without `current` in
+/// `RUFFLE_GL_LEVERS` (the default).
 pub fn with_gl_context_held<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> R {
-    #[cfg(not(any(windows, target_family = "wasm")))]
+    #[cfg(not(any(windows, target_vendor = "apple", target_family = "wasm")))]
     {
         // SAFETY: the hal device is only used to reach its context, which is only locked.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Gles>() };
@@ -967,7 +968,7 @@ pub fn with_gl_context_held<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> 
         GL_HELD.with(|held| held.set(was_held));
         result
     }
-    #[cfg(any(windows, target_family = "wasm"))]
+    #[cfg(any(windows, target_vendor = "apple", target_family = "wasm"))]
     {
         let _ = device;
         f()
