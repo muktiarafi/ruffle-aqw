@@ -668,20 +668,34 @@ impl Player {
     /// Returns the approximate duration of time until the next frame is due to run.
     /// This is only an approximation to be used for sleep durations.
     pub fn time_til_next_frame(&self) -> Duration {
-        let frame_duration = self.frame_duration();
-        let mut time_til_next = if self.frame_accumulator.as_millis() <= 0.0 {
-            frame_duration
-        } else if self.frame_accumulator >= frame_duration {
-            FloatDuration::ZERO
-        } else {
-            frame_duration - self.frame_accumulator
-        };
+        let mut time_til_next = self.time_til_next_movie_frame_float();
 
         if let Some(time_til_next_timer) = self.time_til_next_timer {
             time_til_next = time_til_next.min(FloatDuration::from_millis(time_til_next_timer));
         }
 
         time_til_next.max(FloatDuration::ZERO).to_std()
+    }
+
+    /// Turu: the time until the movie's next frame is due, without
+    /// [`Self::time_til_next_frame`]'s clamp to the next AVM timer. A frontend that asks how
+    /// much game time is already waiting to run (Android's `Screen::behind`) reads this: an AS3
+    /// `Timer` due soon isn't a frame that's late.
+    pub fn time_til_next_movie_frame(&self) -> Duration {
+        self.time_til_next_movie_frame_float()
+            .max(FloatDuration::ZERO)
+            .to_std()
+    }
+
+    fn time_til_next_movie_frame_float(&self) -> FloatDuration {
+        let frame_duration = self.frame_duration();
+        if self.frame_accumulator.as_millis() <= 0.0 {
+            frame_duration
+        } else if self.frame_accumulator >= frame_duration {
+            FloatDuration::ZERO
+        } else {
+            frame_duration - self.frame_accumulator
+        }
     }
 
     pub fn is_playing(&self) -> bool {
