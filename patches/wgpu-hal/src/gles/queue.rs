@@ -1147,7 +1147,7 @@ impl super::Queue {
                 depth_slice,
                 sample_count,
             } => {
-                if unsafe { rs.attach(gl, attachment, view, depth_slice, sample_count) } {
+                if rs.attach(attachment, view, depth_slice, sample_count) {
                     unsafe {
                         self.set_attachment(
                             gl,

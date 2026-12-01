@@ -122,6 +122,12 @@ pub(super) enum Op {
 }
 
 /// Records the calls the encoder makes, in order (see the module docs).
+///
+/// # Safety
+///
+/// Methods on `Recorder` mirror `ID3D12GraphicsCommandList`: any raw pointer arguments must be
+/// valid for reads of the specified length, and resources referenced via raw pointers in
+/// `ResourceBarrier` / `CopyTextureRegion` must stay alive until GPU execution completes.
 pub(super) struct Recorder {
     ops: Vec<Op>,
 }
@@ -465,6 +471,12 @@ pub(super) struct ReplayState {
 /// Plays `ops` into `list`, in order. Consecutive passes in one list only need their
 /// descriptor heaps set once: setting the same heaps again, or unsetting them at the end of a
 /// pass, is skipped (changing heaps can be expensive on some GPUs).
+///
+/// # Safety
+///
+/// `list` must be an open `ID3D12GraphicsCommandList`, and every resource referenced by raw
+/// pointer in `ops` (barriers and texture copy locations) must remain alive until GPU execution
+/// of `list` completes.
 pub(super) unsafe fn replay(
     ops: &mut Vec<Op>,
     list: &Direct3D12::ID3D12GraphicsCommandList,

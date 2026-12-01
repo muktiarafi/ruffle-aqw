@@ -413,6 +413,11 @@ struct DrawFramebuffer {
 /// is already set. Within one submit nothing else uses the context (the submit holds its
 /// lock), and each submit starts knowing nothing, so what it knows can't go stale: only the
 /// commands it doesn't model change state behind it, and it forgets everything at those.
+///
+/// # Safety
+///
+/// Every `unsafe fn` method on `Replay` requires `gl` to be the current GL context on this
+/// thread, with all passed GL handles valid for `gl`.
 pub(super) struct Replay {
     pub counts: Counts,
     stats: bool,
@@ -552,6 +557,10 @@ impl Replay {
     /// The start of a render pass on the draw framebuffer (bound to DRAW_FRAMEBUFFER).
     /// Upstream detaches depth-stencil and every color slot here. With G2a, only what the pass
     /// doesn't attach again is detached, once its attachments are known (`finish_setup`).
+    ///
+    /// # Safety
+    ///
+    /// `gl` must be current on this thread with the draw framebuffer bound.
     pub unsafe fn detach_all(&mut self, gl: &glow::Context, max_color_attachments: u32) {
         let max_colors = (max_color_attachments as usize).min(DEPTH);
         let known = (max_color_attachments as usize) <= DEPTH
@@ -598,9 +607,8 @@ impl Replay {
 
     /// A render pass's attachment: whether the caller should attach `view` to `attachment` of
     /// the draw framebuffer (no when it's attached there already).
-    pub unsafe fn attach(
+    pub fn attach(
         &mut self,
-        _gl: &glow::Context,
         attachment: u32,
         view: &super::TextureView,
         depth_slice: Option<u32>,
@@ -1030,6 +1038,10 @@ impl Replay {
 
     /// Counts a command whose calls the replay makes without `self`, and forgets what it
     /// knows of the state it may change. The commands `self` sees call by call are left alone.
+    ///
+    /// # Safety
+    ///
+    /// `gl` must be current on this thread.
     pub unsafe fn unmodeled(
         &mut self,
         gl: &glow::Context,
@@ -1299,6 +1311,11 @@ const GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX: u32 = 0x9049;
 const TEXTURE_FREE_MEMORY_ATI: u32 = 0x87FC;
 
 impl MemoryInfo {
+    /// Detects GPU memory info extensions supported by `gl`.
+    ///
+    /// # Safety
+    ///
+    /// `gl` must be current on this thread.
     pub unsafe fn new(gl: &glow::Context, has: impl Fn(&str) -> bool) -> Self {
         if has("GL_NVX_gpu_memory_info") {
             Self::Nvx
@@ -1312,13 +1329,22 @@ impl MemoryInfo {
         }
     }
 
+    /// Queries free texture memory in KB via `GL_ATI_meminfo`.
+    ///
+    /// # Safety
+    ///
+    /// `gl` must be current on this thread and support `GL_ATI_meminfo`.
     unsafe fn ati_free_kb(gl: &glow::Context) -> Option<u64> {
         let mut values = [0i32; 4];
         unsafe { gl.get_parameter_i32_slice(TEXTURE_FREE_MEMORY_ATI, &mut values) };
         (values[0] > 0).then_some(values[0] as u64)
     }
 
-    /// (Budget, usage) in bytes.
+    /// Returns `(budget, usage)` in bytes, if the driver exposes memory info.
+    ///
+    /// # Safety
+    ///
+    /// `gl` must be current on this thread.
     pub unsafe fn budget(&self, gl: &glow::Context) -> Option<(u64, u64)> {
         const KB: u64 = 1024;
         match *self {
