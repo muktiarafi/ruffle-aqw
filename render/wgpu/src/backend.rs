@@ -2091,7 +2091,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         });
         let texture = match recycled {
             Some(texture) => texture,
-            None => crate::texture_kind(crate::CACHED_TEXTURES, || {
+            None => crate::texture_kind(crate::TextureKind::Cached, || {
                 self.create_texture_making_room(&wgpu::TextureDescriptor {
                     label: texture_label.as_deref(),
                     size: extent,
@@ -2261,7 +2261,7 @@ pub(crate) fn empty_texture_apart(
 ) -> Option<BitmapHandle> {
     // (As `create_empty_texture` and `create_texture_making_room`.)
     let texture_label = create_debug_label!("Bitmap");
-    let texture = crate::texture_kind(crate::CACHED_TEXTURES, || {
+    let texture = crate::texture_kind(crate::TextureKind::Cached, || {
         let scope = descriptors
             .device
             .push_error_scope(wgpu::ErrorFilter::OutOfMemory);

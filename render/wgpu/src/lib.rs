@@ -1097,17 +1097,23 @@ pub fn transient_textures_enabled() -> bool {
     TEXTURE_KINDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// AQW build: GPU memory blocks of their own for textures that come and go all the time
-/// (pooled layers): see `wgpu_core::aqw_texture_kind`.
-pub(crate) const TRANSIENT_TEXTURES: u8 = 1;
-/// AQW build: the same for textures that live as long as some object (cacheAsBitmap).
-pub(crate) const CACHED_TEXTURES: u8 = 2;
+/// AQW build: GPU memory pool classification for textures created inside [`texture_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureKind {
+    /// Textures that come and go all the time (pooled layers).
+    Transient,
+    /// Textures that live as long as some object (`cacheAsBitmap`).
+    Cached,
+}
 
-/// AQW build: textures created inside `f` get GPU memory blocks of their own for their `kind`
-/// (`TRANSIENT_TEXTURES` or `CACHED_TEXTURES`).
-pub(crate) fn texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
+/// AQW build: textures created inside `f` get GPU memory blocks of their own for their `kind`.
+pub(crate) fn texture_kind<R>(kind: TextureKind, f: impl FnOnce() -> R) -> R {
     #[cfg(not(target_family = "wasm"))]
     if transient_textures_enabled() {
+        let kind = match kind {
+            TextureKind::Transient => wgpu_core::AqwTextureKind::Transient,
+            TextureKind::Cached => wgpu_core::AqwTextureKind::Cached,
+        };
         return wgpu_core::aqw_texture_kind(kind, f);
     }
     let _ = kind;

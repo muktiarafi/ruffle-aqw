@@ -259,9 +259,11 @@ pub fn aqw_flush_encoder_drops() {
     device::flush_encoder_drops();
 }
 
+pub use hal::AqwTextureKind;
+
 /// AQW build: textures created inside `f` get GPU memory blocks of their own for their
 /// `kind` (see `wgpu_hal::aqw_texture_kind`).
-pub fn aqw_texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
+pub fn aqw_texture_kind<R>(kind: AqwTextureKind, f: impl FnOnce() -> R) -> R {
     #[cfg(any(dx12, vulkan))]
     {
         hal::aqw_texture_kind(kind, f)

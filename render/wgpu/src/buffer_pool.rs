@@ -202,7 +202,7 @@ impl TexturePool {
                         crate::perf_counters::timers::TEXTURE_CREATE,
                     );
                     // AQW build: pooled textures come and go; they get GPU memory of their own.
-                    let texture = crate::texture_kind(crate::TRANSIENT_TEXTURES, || {
+                    let texture = crate::texture_kind(crate::TextureKind::Transient, || {
                         descriptors.device.create_texture(&wgpu::TextureDescriptor {
                             label: label.as_deref(),
                             size,
