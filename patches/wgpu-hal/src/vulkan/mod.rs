@@ -817,7 +817,7 @@ pub enum TextureMemory {
     Allocation(gpu_allocator::vulkan::Allocation),
 
     // AQW build: shared memory in a texture-kind allocator (owned by wgpu-hal), with its kind
-    KindAllocation(gpu_allocator::vulkan::Allocation, u8),
+    KindAllocation(gpu_allocator::vulkan::Allocation, crate::AqwTextureKind),
 
     // dedicated memory (owned by wgpu-hal)
     Dedicated(vk::DeviceMemory),

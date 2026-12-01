@@ -263,7 +263,7 @@ impl TexturePool {
             let _timer = crate::perf_counters::timers::Scoped::new(
                 crate::perf_counters::timers::TEXTURE_CREATE,
             );
-            let texture = crate::texture_kind(crate::TRANSIENT_TEXTURES, || {
+            let texture = crate::texture_kind(crate::TextureKind::Transient, || {
                 descriptors.device.create_texture(&wgpu::TextureDescriptor {
                     label,
                     size,

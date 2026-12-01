@@ -1225,9 +1225,9 @@ impl crate::Device for super::Device {
         let kind = crate::aqw_kind();
         let name = desc.label.unwrap_or(crate::aqw_kind_name(kind));
 
-        let allocator = match kind {
-            0 => &self.mem_allocator,
-            kind => &self.kind_allocators[kind as usize - 1],
+        let allocator = match kind.pool_index() {
+            None => &self.mem_allocator,
+            Some(index) => &self.kind_allocators[index],
         };
         let allocation = allocator
             .lock()
@@ -1263,7 +1263,7 @@ impl crate::Device for super::Device {
                 image.raw,
                 desc,
                 None,
-                if kind == 0 {
+                if kind == crate::AqwTextureKind::Default {
                     super::TextureMemory::Allocation(allocation)
                 } else {
                     super::TextureMemory::KindAllocation(allocation, kind)
@@ -1287,9 +1287,11 @@ impl crate::Device for super::Device {
             }
             super::TextureMemory::KindAllocation(allocation, kind) => {
                 self.counters.texture_memory.sub(allocation.size() as isize);
-                let result = self.kind_allocators[kind as usize - 1]
-                    .lock()
-                    .free(allocation);
+                let allocator = match kind.pool_index() {
+                    None => &self.mem_allocator,
+                    Some(index) => &self.kind_allocators[index],
+                };
+                let result = allocator.lock().free(allocation);
                 if let Err(err) = result {
                     log::warn!("Failed to free texture allocation: {err}");
                 }

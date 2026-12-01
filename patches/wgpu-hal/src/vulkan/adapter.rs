@@ -3003,8 +3003,8 @@ impl super::Adapter {
                 == vk::PhysicalDeviceType::INTEGRATED_GPU
             && matches!(memory_hints, wgt::MemoryHints::MemoryUsage)
             && std::env::var_os("RUFFLE_POOLED_BLOCK_MB").is_none();
-        let kind_allocator = |kind: u8| {
-            let sizes = if kind == 1 && fixed_layer_blocks {
+        let kind_allocator = |kind: crate::AqwTextureKind| {
+            let sizes = if kind == crate::AqwTextureKind::Transient && fixed_layer_blocks {
                 AllocationSizes {
                     min_device_memblock_size: 32 << 20,
                     max_device_memblock_size: 32 << 20,
@@ -3023,7 +3023,10 @@ impl super::Adapter {
             })
             .map(Mutex::new)
         };
-        let kind_allocators = [kind_allocator(1)?, kind_allocator(2)?];
+        let kind_allocators = [
+            kind_allocator(crate::AqwTextureKind::Transient)?,
+            kind_allocator(crate::AqwTextureKind::Cached)?,
+        ];
 
         let desc_allocator = super::descriptor::DescriptorAllocator::new(
             if let Some(di) = self.phd_capabilities.descriptor_indexing {
