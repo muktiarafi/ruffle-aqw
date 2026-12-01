@@ -40,19 +40,9 @@ impl super::DeviceShared {
     }
 
     /// AQW build: whether `vkTrimCommandPool` is there to call: the instance and the device
-    /// both speak Vulkan 1.1 or later (asked once).
+    /// both speak Vulkan 1.1 or later.
     pub(super) fn aqw_trim_supported(&self) -> bool {
-        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
-            let device = unsafe {
-                self.instance
-                    .raw
-                    .get_physical_device_properties(self.physical_device)
-            }
-            .api_version;
-            self.instance.instance_api_version >= vk::API_VERSION_1_1
-                && device >= vk::API_VERSION_1_1
-        })
+        self.aqw_trim_supported
     }
 
     /// Set the name of `object` to `name`.
