@@ -2936,6 +2936,8 @@ impl super::Adapter {
             raw: raw_device,
             family_index,
             aqw_timeline: Default::default(),
+            aqw_trim_supported: self.instance.instance_api_version >= vk::API_VERSION_1_1
+                && self.phd_capabilities.properties.api_version >= vk::API_VERSION_1_1,
             queue_index,
             raw_queue,
             drop_guard,

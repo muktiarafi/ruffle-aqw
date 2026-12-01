@@ -510,6 +510,9 @@ struct DeviceShared {
     /// (see `DeviceShared::aqw_done`). None before the first submission, and on a driver
     /// without timeline semaphores.
     aqw_timeline: Mutex<Option<vk::Semaphore>>,
+    /// AQW build: whether `vkTrimCommandPool` is supported by both the instance and this physical
+    /// device (Vulkan 1.1+).
+    aqw_trim_supported: bool,
     queue_index: u32,
     raw_queue: vk::Queue,
     instance: Arc<InstanceShared>,
