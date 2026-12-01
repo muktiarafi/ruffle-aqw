@@ -1104,7 +1104,7 @@ mod totals {
     use alloc::string::String;
     use alloc::vec::Vec;
     use core::fmt::Write as _;
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use std::time::{Duration, Instant};
 
     const PERIOD: Duration = Duration::from_secs(5);
@@ -1147,7 +1147,7 @@ mod totals {
     pub fn note_lock(waited: Duration) {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut totals = TOTALS.lock();
         match totals.locks.iter_mut().find(|(n, _, _)| n == name) {
             Some((_, count, wait)) => {
                 *count += 1;
@@ -1158,15 +1158,15 @@ mod totals {
     }
 
     pub fn note_held_lock() {
-        TOTALS.lock().unwrap_or_else(|e| e.into_inner()).held_locks += 1;
+        TOTALS.lock().held_locks += 1;
     }
 
     pub fn note_hold() {
-        TOTALS.lock().unwrap_or_else(|e| e.into_inner()).holds += 1;
+        TOTALS.lock().holds += 1;
     }
 
     pub fn submitted(counts: &Counts, time: Duration) {
-        let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut totals = TOTALS.lock();
         let now = Instant::now();
         let since = *totals.since.get_or_insert(now);
         totals.counts.add(counts);
@@ -1351,7 +1351,7 @@ impl MemoryInfo {
 /// second ([`check_errors`], at the end of a submit, the context locked) still finds every kind
 /// of error that happened, for the cost of a few `glGetError`s a second.
 #[cfg(gles_with_std)]
-static ERRORS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+static ERRORS: parking_lot::Mutex<Vec<(u32, u64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Reads the GL error flags, at most once a second (see [`ERRORS`]).
 ///
@@ -1361,9 +1361,9 @@ static ERRORS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::ne
 #[cfg(gles_with_std)]
 pub(super) unsafe fn check_errors(gl: &glow::Context) {
     use std::time::{Duration, Instant};
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock();
         if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return;
         }
@@ -1383,7 +1383,7 @@ pub(super) unsafe fn check_errors(gl: &glow::Context) {
         if code == glow::NO_ERROR {
             break;
         }
-        let mut errors = ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut errors = ERRORS.lock();
         match errors.iter_mut().find(|(c, _)| *c == code) {
             Some((_, count)) => *count += 1,
             None => errors.push((code, 1)),
@@ -1396,7 +1396,7 @@ pub(super) unsafe fn check_errors(gl: &glow::Context) {
 pub fn take_errors() -> Vec<(u32, u64)> {
     #[cfg(gles_with_std)]
     {
-        core::mem::take(&mut *ERRORS.lock().unwrap_or_else(|e| e.into_inner()))
+        core::mem::take(&mut *ERRORS.lock())
     }
     #[cfg(not(gles_with_std))]
     Vec::new()
