@@ -260,10 +260,14 @@ std::thread_local! {
 /// minutes). Kept apart, freeing the spare pooled textures empties whole blocks.
 #[cfg(any(dx12, vulkan))]
 pub fn aqw_texture_kind<R>(kind: u8, f: impl FnOnce() -> R) -> R {
-    let was = AQW_TEXTURE_KIND.with(|k| k.replace(kind.min(2)));
-    let result = f();
-    AQW_TEXTURE_KIND.with(|k| k.set(was));
-    result
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AQW_TEXTURE_KIND.with(|k| k.set(self.0));
+        }
+    }
+    let _reset = Reset(AQW_TEXTURE_KIND.with(|k| k.replace(kind.min(2))));
+    f()
 }
 
 /// AQW build (diagnostic): raw command buffers allocated from Vulkan command pools and not
