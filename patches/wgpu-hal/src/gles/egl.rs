@@ -207,6 +207,10 @@ pub struct AdapterContext {
     /// ([`this_thread`]), or 0. While it's set, `glow` stays locked and the context current on
     /// that thread.
     held_by: AtomicUsize,
+    /// AQW build (Turu, GL G5b): active [`GlowRef::Held`] borrows on the holding thread.
+    /// If the outer [`AdapterContextHold`] drops while any held lock is still alive, unlocking
+    /// is deferred until the last held lock drops so no `&glow::Context` outlives the mutex lock.
+    held_locks: AtomicUsize,
 }
 
 /// AQW build (Turu, GL G5b): a number for the calling thread, never 0, unique among the threads
@@ -294,7 +298,10 @@ pub struct AdapterContextLock<'a> {
 /// [`AdapterContextHold`].
 enum GlowRef<'a> {
     Locked(MutexGuard<'a, ManuallyDrop<glow::Context>>),
-    Held(&'a glow::Context),
+    Held {
+        context: &'a AdapterContext,
+        glow: &'a glow::Context,
+    },
 }
 
 impl<'a> core::ops::Deref for AdapterContextLock<'a> {
@@ -303,18 +310,42 @@ impl<'a> core::ops::Deref for AdapterContextLock<'a> {
     fn deref(&self) -> &Self::Target {
         match &self.glow {
             GlowRef::Locked(guard) => guard,
-            GlowRef::Held(glow) => glow,
+            GlowRef::Held { glow, .. } => glow,
         }
     }
 }
 
 /// AQW build (Turu, GL G5b): keeps the context locked and current on one thread until dropped
 /// (see [`AdapterContext::hold`]).
+///
+/// `!Send + !Sync`: must be dropped on the thread that acquired the hold.
 #[expect(missing_debug_implementations)]
 pub struct AdapterContextHold<'a> {
     context: &'a AdapterContext,
     /// Whether this hold began it (a nested one on the same thread leaves it to the outer).
     outer: bool,
+    /// Prevents sending or sharing the hold across threads (EGL currency and mutex ownership
+    /// are thread-bound).
+    _not_send_sync: core::marker::PhantomData<*const ()>,
+}
+
+impl AdapterContext {
+    /// Releases the held EGL context and unlocks `self.glow` once both the outer
+    /// [`AdapterContextHold`] and all [`GlowRef::Held`] locks on this thread have dropped.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once for a hold created by [`Self::hold`], on the holding thread,
+    /// after `held_by` has been cleared to 0 and `held_locks` has reached 0.
+    unsafe fn release_hold(&self) {
+        if let Some(egl) = &self.egl {
+            egl.unmake_current();
+        }
+        // SAFETY: `hold` locked the mutex and leaked its guard; nothing else unlocks it,
+        // `held_by` is 0 so no new `GlowRef::Held` can be created, and `held_locks` is 0 so
+        // no `&glow::Context` borrow from the hold remains alive.
+        unsafe { self.glow.force_unlock() };
+    }
 }
 
 impl Drop for AdapterContextHold<'_> {
@@ -324,13 +355,11 @@ impl Drop for AdapterContextHold<'_> {
         }
         let context = self.context;
         context.held_by.store(0, Ordering::Release);
-        if let Some(egl) = &context.egl {
-            egl.unmake_current();
+        if context.held_locks.load(Ordering::Acquire) == 0 {
+            // SAFETY: this hold is `!Send`, so we are on the holding thread, `held_by` is now 0,
+            // and no `GlowRef::Held` borrows remain.
+            unsafe { context.release_hold() };
         }
-        // SAFETY: `hold` locked the mutex and leaked its guard; nothing else unlocks it, and
-        // every lock taken through the hold (`GlowRef::Held`) borrows this hold's context, on
-        // this thread, and is gone (a lock can't outlive the frame that holds).
-        unsafe { context.glow.force_unlock() };
     }
 }
 
@@ -339,6 +368,15 @@ impl<'a> Drop for AdapterContextLock<'a> {
         if let Some(egl) = self.egl.take() {
             if let Err(err) = egl.instance.make_current(egl.display, None, None, None) {
                 log::error!("Failed to make EGL context current: {err:?}");
+            }
+        }
+        if let GlowRef::Held { context, .. } = self.glow {
+            let prev = context.held_locks.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && context.held_by.load(Ordering::Acquire) == 0 {
+                // SAFETY: `AdapterContextLock` is `!Send` (via `MutexGuard` in `GlowRef::Locked`),
+                // so we are on the holding thread, the outer hold already cleared `held_by` to 0,
+                // and this was the last `GlowRef::Held` borrow.
+                unsafe { context.release_hold() };
             }
         }
     }
@@ -378,10 +416,14 @@ impl AdapterContext {
         if self.held_by.load(Ordering::Acquire) != this_thread() {
             return None;
         }
+        self.held_locks.fetch_add(1, Ordering::Relaxed);
         // SAFETY: this thread holds the mutex through its hold (which leaked the guard), so
-        // no other thread can reach the context until the hold ends, and this reference
-        // borrows `self`, which outlives it. Every use on this thread is shared (`&`).
-        Some(GlowRef::Held(unsafe { &**self.glow.data_ptr() }))
+        // no other thread can reach the context until both the hold and all `GlowRef::Held`
+        // locks on this thread have dropped. Every use on this thread is shared (`&`).
+        Some(GlowRef::Held {
+            context: self,
+            glow: unsafe { &**self.glow.data_ptr() },
+        })
     }
 
     /// Whether this thread holds the context ([`Self::hold`]).
@@ -409,6 +451,7 @@ impl AdapterContext {
             return Some(AdapterContextHold {
                 context: self,
                 outer: false,
+                _not_send_sync: core::marker::PhantomData,
             });
         }
         let asked = super::aqw::stats_enabled().then(std::time::Instant::now);
@@ -425,6 +468,7 @@ impl AdapterContext {
         Some(AdapterContextHold {
             context: self,
             outer: true,
+            _not_send_sync: core::marker::PhantomData,
         })
     }
 
@@ -1165,6 +1209,7 @@ impl crate::Instance for Instance {
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
                     held_by: AtomicUsize::new(0),
+                    held_locks: AtomicUsize::new(0),
                 },
                 self.options.clone(),
             )
@@ -1195,6 +1240,7 @@ impl super::Adapter {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
                     held_by: AtomicUsize::new(0),
+                    held_locks: AtomicUsize::new(0),
                 },
                 options,
             )
