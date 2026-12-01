@@ -369,7 +369,7 @@ const POINTS: usize = 34;
 const DEPTH: usize = 32;
 const STENCIL: usize = 33;
 
-fn points(attachment: u32) -> &'static [usize] {
+fn points(attachment: u32) -> Option<&'static [usize]> {
     const COLORS: [usize; 32] = {
         let mut c = [0; 32];
         let mut i = 0;
@@ -380,12 +380,12 @@ fn points(attachment: u32) -> &'static [usize] {
         c
     };
     match attachment {
-        glow::DEPTH_STENCIL_ATTACHMENT => &[DEPTH, STENCIL],
-        glow::DEPTH_ATTACHMENT => &[DEPTH],
-        glow::STENCIL_ATTACHMENT => &[STENCIL],
+        glow::DEPTH_STENCIL_ATTACHMENT => Some(&[DEPTH, STENCIL]),
+        glow::DEPTH_ATTACHMENT => Some(&[DEPTH]),
+        glow::STENCIL_ATTACHMENT => Some(&[STENCIL]),
         a => {
-            let i = (a - glow::COLOR_ATTACHMENT0) as usize;
-            &COLORS[i..i + 1]
+            let i = a.checked_sub(glow::COLOR_ATTACHMENT0)? as usize;
+            COLORS.get(i..=i)
         }
     }
 }
@@ -553,11 +553,11 @@ impl Replay {
     /// Upstream detaches depth-stencil and every color slot here. With G2a, only what the pass
     /// doesn't attach again is detached, once its attachments are known (`finish_setup`).
     pub unsafe fn detach_all(&mut self, gl: &glow::Context, max_color_attachments: u32) {
-        let known = self.fb.attached[DEPTH].is_some()
+        let max_colors = (max_color_attachments as usize).min(DEPTH);
+        let known = (max_color_attachments as usize) <= DEPTH
+            && self.fb.attached[DEPTH].is_some()
             && self.fb.attached[STENCIL].is_some()
-            && self.fb.attached[..max_color_attachments as usize]
-                .iter()
-                .all(Option::is_some);
+            && self.fb.attached[..max_colors].iter().all(Option::is_some);
         if self.levers.fbo && known {
             self.fb.wanted = Some([false; POINTS]);
             return;
@@ -586,11 +586,11 @@ impl Replay {
         self.fb.attached = [None; POINTS];
         self.fb.attached[DEPTH] = Some(None);
         self.fb.attached[STENCIL] = Some(None);
-        for point in &mut self.fb.attached[..max_color_attachments as usize] {
+        for point in &mut self.fb.attached[..max_colors] {
             *point = Some(None);
         }
         // (Points past `max_color_attachments` are never attached.)
-        for point in &mut self.fb.attached[max_color_attachments as usize..DEPTH] {
+        for point in &mut self.fb.attached[max_colors..DEPTH] {
             *point = Some(None);
         }
         self.fb.wanted = self.levers.fbo.then_some([false; POINTS]);
@@ -639,7 +639,13 @@ impl Replay {
             self.fb.attached = [None; POINTS];
             return true;
         };
-        let points = points(attachment);
+        let Some(points) = points(attachment) else {
+            self.count(Kind::Fbo, 1);
+            self.fb.attached = [None; POINTS];
+            self.fb.wanted = None;
+            self.forget();
+            return true;
+        };
         for &p in points {
             wanted[p] = true;
         }
