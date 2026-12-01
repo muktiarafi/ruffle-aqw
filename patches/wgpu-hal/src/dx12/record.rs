@@ -18,7 +18,7 @@
 #![allow(non_snake_case)]
 
 use alloc::vec::Vec;
-use core::{cell::UnsafeCell, ffi, mem::ManuallyDrop, ptr};
+use core::{ffi, mem::ManuallyDrop, ptr};
 
 use windows::core::Interface as _;
 use windows::Win32::{
@@ -123,13 +123,11 @@ pub(super) enum Op {
 
 /// Records the calls the encoder makes, in order (see the module docs).
 pub(super) struct Recorder {
-    ops: UnsafeCell<Vec<Op>>,
+    ops: Vec<Op>,
 }
 
-// SAFETY: a `Recorder` is only used through its `CommandEncoder`, which hal only uses from
-// one thread at a time (`&mut self`); the COM objects it holds are free-threaded.
-unsafe impl Send for Recorder {}
-unsafe impl Sync for Recorder {}
+// SAFETY: the COM objects `Op` holds are free-threaded; `Recorder` inherits `Send`/`Sync`
+// from `Vec<Op>` and only mutates through `&mut self`.
 unsafe impl Send for Op {}
 unsafe impl Sync for Op {}
 
@@ -145,34 +143,31 @@ fn marker_bytes(data: Option<*const ffi::c_void>, size: u32) -> Vec<u8> {
 
 impl Recorder {
     pub(super) fn new(ops: Vec<Op>) -> Self {
-        Self {
-            ops: UnsafeCell::new(ops),
-        }
+        Self { ops }
     }
 
     pub(super) fn into_ops(self) -> Vec<Op> {
-        self.ops.into_inner()
+        self.ops
     }
 
     #[inline]
-    fn push(&self, op: Op) {
-        // SAFETY: no other reference to the vector exists while this runs (see `Send`/`Sync`).
-        unsafe { (*self.ops.get()).push(op) }
+    fn push(&mut self, op: Op) {
+        self.ops.push(op);
     }
 
     pub(super) unsafe fn BeginEvent(
-        &self,
+        &mut self,
         _metadata: u32,
         data: Option<*const ffi::c_void>,
         size: u32,
     ) {
         self.push(Op::BeginEvent(marker_bytes(data, size)));
     }
-    pub(super) unsafe fn EndEvent(&self) {
+    pub(super) unsafe fn EndEvent(&mut self) {
         self.push(Op::EndEvent);
     }
     pub(super) unsafe fn SetMarker(
-        &self,
+        &mut self,
         _metadata: u32,
         data: Option<*const ffi::c_void>,
         size: u32,
@@ -180,45 +175,58 @@ impl Recorder {
         self.push(Op::SetMarker(marker_bytes(data, size)));
     }
     pub(super) unsafe fn SetDescriptorHeaps(
-        &self,
+        &mut self,
         heaps: &[Option<Direct3D12::ID3D12DescriptorHeap>],
     ) {
         self.push(Op::SetDescriptorHeaps(heaps.to_vec()));
     }
     pub(super) unsafe fn IASetVertexBuffers(
-        &self,
+        &mut self,
         start: u32,
         views: Option<&[Direct3D12::D3D12_VERTEX_BUFFER_VIEW]>,
     ) {
         self.push(Op::VertexBuffers(start, views.unwrap_or_default().to_vec()));
     }
-    pub(super) unsafe fn SetGraphicsRoot32BitConstant(&self, index: u32, value: u32, offset: u32) {
+    pub(super) unsafe fn SetGraphicsRoot32BitConstant(
+        &mut self,
+        index: u32,
+        value: u32,
+        offset: u32,
+    ) {
         self.push(Op::GraphicsConstant(index, value, offset));
     }
-    pub(super) unsafe fn SetComputeRoot32BitConstant(&self, index: u32, value: u32, offset: u32) {
+    pub(super) unsafe fn SetComputeRoot32BitConstant(
+        &mut self,
+        index: u32,
+        value: u32,
+        offset: u32,
+    ) {
         self.push(Op::ComputeConstant(index, value, offset));
     }
     pub(super) unsafe fn SetGraphicsRootDescriptorTable(
-        &self,
+        &mut self,
         index: u32,
         table: Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
         self.push(Op::GraphicsTable(index, table));
     }
     pub(super) unsafe fn SetComputeRootDescriptorTable(
-        &self,
+        &mut self,
         index: u32,
         table: Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
         self.push(Op::ComputeTable(index, table));
     }
-    pub(super) unsafe fn SetGraphicsRootConstantBufferView(&self, index: u32, address: u64) {
+    pub(super) unsafe fn SetGraphicsRootConstantBufferView(&mut self, index: u32, address: u64) {
         self.push(Op::GraphicsCbv(index, address));
     }
-    pub(super) unsafe fn SetComputeRootConstantBufferView(&self, index: u32, address: u64) {
+    pub(super) unsafe fn SetComputeRootConstantBufferView(&mut self, index: u32, address: u64) {
         self.push(Op::ComputeCbv(index, address));
     }
-    pub(super) unsafe fn ResourceBarrier(&self, barriers: &[Direct3D12::D3D12_RESOURCE_BARRIER]) {
+    pub(super) unsafe fn ResourceBarrier(
+        &mut self,
+        barriers: &[Direct3D12::D3D12_RESOURCE_BARRIER],
+    ) {
         // SAFETY: bitwise copies, never dropped (no reference counts change), see `Op::Barriers`.
         let copies = barriers
             .iter()
@@ -227,7 +235,7 @@ impl Recorder {
         self.push(Op::Barriers(copies));
     }
     pub(super) unsafe fn CopyBufferRegion(
-        &self,
+        &mut self,
         dst: &Direct3D12::ID3D12Resource,
         dst_offset: u64,
         src: &Direct3D12::ID3D12Resource,
@@ -243,7 +251,7 @@ impl Recorder {
         });
     }
     pub(super) unsafe fn CopyTextureRegion(
-        &self,
+        &mut self,
         dst: *const Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
         x: u32,
         y: u32,
@@ -264,7 +272,7 @@ impl Recorder {
         }
     }
     pub(super) unsafe fn BeginQuery(
-        &self,
+        &mut self,
         heap: &Direct3D12::ID3D12QueryHeap,
         ty: Direct3D12::D3D12_QUERY_TYPE,
         index: u32,
@@ -272,7 +280,7 @@ impl Recorder {
         self.push(Op::BeginQuery(heap.clone(), ty, index));
     }
     pub(super) unsafe fn EndQuery(
-        &self,
+        &mut self,
         heap: &Direct3D12::ID3D12QueryHeap,
         ty: Direct3D12::D3D12_QUERY_TYPE,
         index: u32,
@@ -280,7 +288,7 @@ impl Recorder {
         self.push(Op::EndQuery(heap.clone(), ty, index));
     }
     pub(super) unsafe fn ResolveQueryData(
-        &self,
+        &mut self,
         heap: &Direct3D12::ID3D12QueryHeap,
         ty: Direct3D12::D3D12_QUERY_TYPE,
         start: u32,
@@ -298,7 +306,7 @@ impl Recorder {
         });
     }
     pub(super) unsafe fn OMSetRenderTargets(
-        &self,
+        &mut self,
         count: u32,
         rtvs: Option<*const Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
         single_range: bool,
@@ -320,7 +328,7 @@ impl Recorder {
         });
     }
     pub(super) unsafe fn ClearRenderTargetView(
-        &self,
+        &mut self,
         rtv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
         color: &[f32; 4],
         rects: Option<&[Foundation::RECT]>,
@@ -328,7 +336,7 @@ impl Recorder {
         self.push(Op::ClearRtv(rtv, *color, rects.map(<[_]>::to_vec)));
     }
     pub(super) unsafe fn ClearDepthStencilView(
-        &self,
+        &mut self,
         dsv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
         flags: Direct3D12::D3D12_CLEAR_FLAGS,
         depth: f32,
@@ -343,14 +351,14 @@ impl Recorder {
             rects.map(<[_]>::to_vec),
         ));
     }
-    pub(super) unsafe fn RSSetViewports(&self, viewports: &[Direct3D12::D3D12_VIEWPORT]) {
+    pub(super) unsafe fn RSSetViewports(&mut self, viewports: &[Direct3D12::D3D12_VIEWPORT]) {
         self.push(Op::Viewports(viewports.to_vec()));
     }
-    pub(super) unsafe fn RSSetScissorRects(&self, rects: &[Foundation::RECT]) {
+    pub(super) unsafe fn RSSetScissorRects(&mut self, rects: &[Foundation::RECT]) {
         self.push(Op::Scissors(rects.to_vec()));
     }
     pub(super) unsafe fn ResolveSubresource(
-        &self,
+        &mut self,
         dst: &Direct3D12::ID3D12Resource,
         dst_sub: u32,
         src: &Direct3D12::ID3D12Resource,
@@ -366,38 +374,41 @@ impl Recorder {
         });
     }
     pub(super) unsafe fn SetGraphicsRootSignature(
-        &self,
+        &mut self,
         signature: Option<&Direct3D12::ID3D12RootSignature>,
     ) {
         self.push(Op::GraphicsRootSignature(signature.cloned()));
     }
     pub(super) unsafe fn SetComputeRootSignature(
-        &self,
+        &mut self,
         signature: Option<&Direct3D12::ID3D12RootSignature>,
     ) {
         self.push(Op::ComputeRootSignature(signature.cloned()));
     }
-    pub(super) unsafe fn SetPipelineState(&self, pipeline: &Direct3D12::ID3D12PipelineState) {
+    pub(super) unsafe fn SetPipelineState(&mut self, pipeline: &Direct3D12::ID3D12PipelineState) {
         self.push(Op::PipelineState(pipeline.clone()));
     }
-    pub(super) unsafe fn IASetPrimitiveTopology(&self, topology: Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
+    pub(super) unsafe fn IASetPrimitiveTopology(
+        &mut self,
+        topology: Direct3D::D3D_PRIMITIVE_TOPOLOGY,
+    ) {
         self.push(Op::Topology(topology));
     }
     pub(super) unsafe fn IASetIndexBuffer(
-        &self,
+        &mut self,
         view: Option<*const Direct3D12::D3D12_INDEX_BUFFER_VIEW>,
     ) {
         // SAFETY: a valid pointer from the caller.
         self.push(Op::IndexBuffer(view.map(|view| unsafe { *view })));
     }
-    pub(super) unsafe fn OMSetStencilRef(&self, value: u32) {
+    pub(super) unsafe fn OMSetStencilRef(&mut self, value: u32) {
         self.push(Op::StencilRef(value));
     }
-    pub(super) unsafe fn OMSetBlendFactor(&self, color: Option<&[f32; 4]>) {
+    pub(super) unsafe fn OMSetBlendFactor(&mut self, color: Option<&[f32; 4]>) {
         self.push(Op::BlendFactor(color.copied()));
     }
     pub(super) unsafe fn DrawInstanced(
-        &self,
+        &mut self,
         vertices: u32,
         instances: u32,
         first_vertex: u32,
@@ -406,7 +417,7 @@ impl Recorder {
         self.push(Op::Draw(vertices, instances, first_vertex, first_instance));
     }
     pub(super) unsafe fn DrawIndexedInstanced(
-        &self,
+        &mut self,
         indices: u32,
         instances: u32,
         first_index: u32,
@@ -421,11 +432,11 @@ impl Recorder {
             first_instance,
         ));
     }
-    pub(super) unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
+    pub(super) unsafe fn Dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.push(Op::Dispatch(x, y, z));
     }
     pub(super) unsafe fn ExecuteIndirect<'a>(
-        &self,
+        &mut self,
         signature: &Direct3D12::ID3D12CommandSignature,
         max_count: u32,
         args: &Direct3D12::ID3D12Resource,

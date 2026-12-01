@@ -133,7 +133,7 @@ impl super::CommandEncoder {
     }
 
     unsafe fn begin_pass(&mut self, kind: super::PassKind, label: crate::Label) {
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
         self.pass.kind = kind;
         if let Some(label) = label {
             let (wide_label, size) = self.temp.prepare_marker(label);
@@ -151,7 +151,7 @@ impl super::CommandEncoder {
     }
 
     unsafe fn end_pass(&mut self) {
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
         unsafe { list.SetDescriptorHeaps(&[]) };
         if self.pass.has_label {
             unsafe { list.EndEvent() };
@@ -161,7 +161,7 @@ impl super::CommandEncoder {
 
     unsafe fn prepare_vertex_buffers(&mut self) {
         while self.pass.dirty_vertex_buffers != 0 {
-            let list = self.list.as_ref().unwrap();
+            let list = self.list.as_mut().unwrap();
             let index = self.pass.dirty_vertex_buffers.trailing_zeros();
             self.pass.dirty_vertex_buffers ^= 1 << index;
             unsafe {
@@ -234,7 +234,7 @@ impl super::CommandEncoder {
         use super::PassKind as Pk;
 
         while self.pass.dirty_root_elements != 0 {
-            let list = self.list.as_ref().unwrap();
+            let list = self.list.as_mut().unwrap();
             let index = self.pass.dirty_root_elements.trailing_zeros();
             self.pass.dirty_root_elements ^= 1 << index;
 
@@ -568,7 +568,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if !self.temp.barriers.is_empty() {
             unsafe {
                 self.list
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .ResourceBarrier(&self.temp.barriers)
             };
@@ -667,7 +667,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if !self.temp.barriers.is_empty() {
             unsafe {
                 self.list
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .ResourceBarrier(&self.temp.barriers)
             };
@@ -675,7 +675,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
         let mut offset = range.start;
         while offset < range.end {
             let size = super::ZERO_BUFFER_SIZE.min(range.end - offset);
@@ -694,7 +694,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::BufferCopy>,
     {
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
         for r in regions {
             unsafe {
                 list.CopyBufferRegion(
@@ -717,7 +717,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
 
         for r in regions {
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
@@ -786,7 +786,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 (intermediate_to_dst_region, intermediate_buf)
             };
 
-            let list = self.list.as_ref().unwrap();
+            let list = self.list.as_mut().unwrap();
 
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { borrow_interface_temporarily(&src.resource) },
@@ -889,7 +889,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .BeginQuery(&set.raw, set.raw_ty, index)
         };
@@ -897,14 +897,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn end_query(&mut self, set: &super::QuerySet, index: u32) {
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .EndQuery(&set.raw, set.raw_ty, index)
         };
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
         unsafe {
-            self.list.as_ref().unwrap().EndQuery(
+            self.list.as_mut().unwrap().EndQuery(
                 &set.raw,
                 Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                 index,
@@ -945,7 +945,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _stride: wgt::BufferSize,
     ) {
         unsafe {
-            self.list.as_ref().unwrap().ResolveQueryData(
+            self.list.as_mut().unwrap().ResolveQueryData(
                 &set.raw,
                 set.raw_ty,
                 range.start,
@@ -1020,7 +1020,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         });
 
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
         unsafe {
             list.OMSetRenderTargets(
                 desc.color_attachments.len() as u32,
@@ -1110,7 +1110,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn end_render_pass(&mut self) {
         if !self.pass.resolves.is_empty() {
-            let list = self.list.as_ref().unwrap();
+            let list = self.list.as_mut().unwrap();
             self.temp.barriers.clear();
 
             // All the targets are expected to be in `COLOR_TARGET` state,
@@ -1283,7 +1283,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let (wide_label, size) = self.temp.prepare_marker(label);
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .SetMarker(0, Some(wide_label.as_ptr().cast()), size)
         };
@@ -1292,13 +1292,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let (wide_label, size) = self.temp.prepare_marker(group_label);
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .BeginEvent(0, Some(wide_label.as_ptr().cast()), size)
         };
     }
     unsafe fn end_debug_marker(&mut self) {
-        unsafe { self.list.as_ref().unwrap().EndEvent() }
+        unsafe { self.list.as_mut().unwrap().EndEvent() }
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
@@ -1306,13 +1306,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
             // D3D12 requires full reset on signature change
             unsafe {
                 self.list
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .SetGraphicsRootSignature(pipeline.layout.signature.as_ref())
             };
             self.reset_signature(&pipeline.layout);
         };
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
 
         unsafe { list.SetPipelineState(&pipeline.raw) };
         unsafe { list.IASetPrimitiveTopology(pipeline.topology) };
@@ -1344,7 +1344,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             Format: auxil::dxgi::conv::map_index_format(format),
         };
 
-        unsafe { self.list.as_ref().unwrap().IASetIndexBuffer(Some(&ibv)) }
+        unsafe { self.list.as_mut().unwrap().IASetIndexBuffer(Some(&ibv)) }
     }
     unsafe fn set_vertex_buffer<'a>(
         &mut self,
@@ -1368,7 +1368,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .RSSetViewports(core::slice::from_ref(&raw_vp))
         }
@@ -1382,16 +1382,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
         unsafe {
             self.list
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .RSSetScissorRects(core::slice::from_ref(&raw_rect))
         }
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
-        unsafe { self.list.as_ref().unwrap().OMSetStencilRef(value) }
+        unsafe { self.list.as_mut().unwrap().OMSetStencilRef(value) }
     }
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
-        unsafe { self.list.as_ref().unwrap().OMSetBlendFactor(Some(color)) }
+        unsafe { self.list.as_mut().unwrap().OMSetBlendFactor(Some(color)) }
     }
 
     unsafe fn draw(
@@ -1403,7 +1403,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) {
         unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
         unsafe {
-            self.list.as_ref().unwrap().DrawInstanced(
+            self.list.as_mut().unwrap().DrawInstanced(
                 vertex_count,
                 instance_count,
                 first_vertex,
@@ -1421,7 +1421,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) {
         unsafe { self.prepare_draw(base_vertex, first_instance) };
         unsafe {
-            self.list.as_ref().unwrap().DrawIndexedInstanced(
+            self.list.as_mut().unwrap().DrawIndexedInstanced(
                 index_count,
                 instance_count,
                 first_index,
@@ -1475,7 +1475,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| &self.shared.cmd_signatures)
             .draw;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            self.list.as_mut().unwrap().ExecuteIndirect(
                 cmd_signature,
                 draw_count,
                 &buffer.resource,
@@ -1514,7 +1514,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| &self.shared.cmd_signatures)
             .draw_indexed;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            self.list.as_mut().unwrap().ExecuteIndirect(
                 cmd_signature,
                 draw_count,
                 &buffer.resource,
@@ -1553,7 +1553,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) {
         unsafe { self.prepare_draw(0, 0) };
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            self.list.as_mut().unwrap().ExecuteIndirect(
                 &self.shared.cmd_signatures.draw,
                 max_count,
                 &buffer.resource,
@@ -1573,7 +1573,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) {
         unsafe { self.prepare_draw(0, 0) };
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            self.list.as_mut().unwrap().ExecuteIndirect(
                 &self.shared.cmd_signatures.draw_indexed,
                 max_count,
                 &buffer.resource,
@@ -1641,20 +1641,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
             // D3D12 requires full reset on signature change
             unsafe {
                 self.list
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .SetComputeRootSignature(pipeline.layout.signature.as_ref())
             };
             self.reset_signature(&pipeline.layout);
         };
-        let list = self.list.as_ref().unwrap();
+        let list = self.list.as_mut().unwrap();
 
         unsafe { list.SetPipelineState(&pipeline.raw) }
     }
 
     unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
         self.prepare_dispatch(count);
-        unsafe { self.list.as_ref().unwrap().Dispatch(x, y, z) }
+        unsafe { self.list.as_mut().unwrap().Dispatch(x, y, z) }
     }
 
     unsafe fn dispatch_workgroups_indirect(
@@ -1684,7 +1684,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| &self.shared.cmd_signatures)
             .dispatch;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            self.list.as_mut().unwrap().ExecuteIndirect(
                 cmd_signature,
                 1,
                 &buffer.resource,
