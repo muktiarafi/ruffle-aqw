@@ -1440,3 +1440,60 @@ pub fn error_name(code: u32) -> &'static str {
         _ => "an unknown GL error",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_maps_known_attachments_and_rejects_out_of_range() {
+        assert_eq!(
+            points(glow::DEPTH_STENCIL_ATTACHMENT),
+            Some(&[DEPTH, STENCIL][..])
+        );
+        assert_eq!(points(glow::DEPTH_ATTACHMENT), Some(&[DEPTH][..]));
+        assert_eq!(points(glow::STENCIL_ATTACHMENT), Some(&[STENCIL][..]));
+        assert_eq!(points(glow::COLOR_ATTACHMENT0), Some(&[0][..]));
+        assert_eq!(points(glow::COLOR_ATTACHMENT0 + 31), Some(&[31][..]));
+        assert_eq!(points(glow::COLOR_ATTACHMENT0 + 32), None);
+        assert_eq!(points(0), None);
+    }
+
+    #[test]
+    fn same_deduplicates_only_when_skip_enabled() {
+        let mut slot = None;
+        assert!(!same(true, &mut slot, 7));
+        assert_eq!(slot, Some(7));
+        assert!(same(true, &mut slot, 7));
+        assert!(!same(false, &mut slot, 7));
+        assert!(!same(true, &mut slot, 9));
+        assert_eq!(slot, Some(9));
+    }
+
+    #[test]
+    fn same_faces_tracks_front_back_and_both() {
+        let mut slots = [None, None];
+        assert!(!Replay::same_faces(true, &mut slots, glow::FRONT, 1u32));
+        assert!(Replay::same_faces(true, &mut slots, glow::FRONT, 1u32));
+        assert!(!Replay::same_faces(
+            true,
+            &mut slots,
+            glow::FRONT_AND_BACK,
+            1u32
+        ));
+        assert!(Replay::same_faces(true, &mut slots, glow::BACK, 1u32));
+        assert!(Replay::same_faces(
+            true,
+            &mut slots,
+            glow::FRONT_AND_BACK,
+            1u32
+        ));
+    }
+
+    #[test]
+    fn error_name_covers_standard_and_unknown_codes() {
+        assert_eq!(error_name(glow::INVALID_ENUM), "GL_INVALID_ENUM");
+        assert_eq!(error_name(glow::OUT_OF_MEMORY), "GL_OUT_OF_MEMORY");
+        assert_eq!(error_name(0xDEAD), "an unknown GL error");
+    }
+}
