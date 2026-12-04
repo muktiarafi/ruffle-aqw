@@ -1257,6 +1257,10 @@ mod totals {
 /// Counts a context lock on this thread and the time it `waited` for it (`RUFFLE_GL_STATS`
 /// only).
 #[inline]
+#[cfg_attr(
+    any(windows, webgl),
+    allow(dead_code, reason = "only EGL locks the context")
+)]
 pub(super) fn note_lock(waited: core::time::Duration) {
     #[cfg(gles_with_std)]
     if stats_enabled() {

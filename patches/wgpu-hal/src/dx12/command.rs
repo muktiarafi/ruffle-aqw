@@ -831,7 +831,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                             src: &super::Texture,
                             dst: &super::Buffer,
                             r: crate::BufferTextureCopy| {
-            let list = this.list.as_ref().unwrap();
+            let list = this.list.as_mut().unwrap();
 
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { borrow_interface_temporarily(&src.resource) },
