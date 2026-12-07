@@ -8,8 +8,9 @@
 //!
 //! Instead, the encoder records the calls it would make into a [`Recorder`] (cheap, no driver
 //! work), and `CommandEncoder::merge_command_buffers` replays a run of recorded buffers, in
-//! order, into one real command list. The GPU gets the same calls in the same order; only
-//! redundant `SetDescriptorHeaps` calls between passes are skipped.
+//! order, into one real command list. The GPU gets the same calls in the same order; redundant
+//! inter-pass state binds (descriptor heaps, root signatures, pipeline state, topology, stencil
+//! ref, single viewport/scissor) are skipped via [`ReplayState`].
 //!
 //! Keep fixed-size arguments inline. The encoder emits one vertex view, viewport or
 //! scissor per call and a pair of heaps. The target list fits the existing attachment
@@ -18,7 +19,7 @@
 //! as they were for the real list; other objects are cloned (AddRef).
 #![allow(non_snake_case)]
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{ffi, mem::ManuallyDrop, ptr};
 
 use windows::core::Interface as _;
@@ -31,36 +32,85 @@ use windows::Win32::{
     Graphics::{Direct3D, Direct3D12, Dxgi},
 };
 
+pub(super) struct CopyBufferRegionOp {
+    dst: Direct3D12::ID3D12Resource,
+    dst_offset: u64,
+    src: Direct3D12::ID3D12Resource,
+    src_offset: u64,
+    size: u64,
+}
+
+pub(super) struct CopyTextureRegionOp {
+    dst: ManuallyDrop<Direct3D12::D3D12_TEXTURE_COPY_LOCATION>,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: ManuallyDrop<Direct3D12::D3D12_TEXTURE_COPY_LOCATION>,
+    src_box: Option<Direct3D12::D3D12_BOX>,
+}
+
+pub(super) struct ResolveQueryDataOp {
+    heap: Direct3D12::ID3D12QueryHeap,
+    ty: Direct3D12::D3D12_QUERY_TYPE,
+    start: u32,
+    count: u32,
+    dst: Direct3D12::ID3D12Resource,
+    offset: u64,
+}
+
+pub(super) struct RenderTargetsOp {
+    rtvs: Targets,
+    dsv: Option<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+pub(super) struct ClearRtvRectsOp {
+    rtv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    color: [f32; 4],
+    rects: Box<[Foundation::RECT]>,
+}
+
+pub(super) struct ClearDsvRectsOp {
+    dsv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    flags: Direct3D12::D3D12_CLEAR_FLAGS,
+    depth: f32,
+    stencil: u8,
+    rects: Box<[Foundation::RECT]>,
+}
+
+pub(super) struct ResolveSubresourceOp {
+    dst: Direct3D12::ID3D12Resource,
+    dst_sub: u32,
+    src: Direct3D12::ID3D12Resource,
+    src_sub: u32,
+    format: Dxgi::Common::DXGI_FORMAT,
+}
+
+pub(super) struct ExecuteIndirectOp {
+    signature: Direct3D12::ID3D12CommandSignature,
+    max_count: u32,
+    args: Direct3D12::ID3D12Resource,
+    args_offset: u64,
+    count: Option<Direct3D12::ID3D12Resource>,
+    count_offset: u64,
+}
+
 pub(super) enum Op {
-    BeginEvent(Vec<u8>),
+    BeginEvent(Box<[u8]>),
     EndEvent,
-    SetMarker(Vec<u8>),
+    SetMarker(Box<[u8]>),
     SetDescriptorHeaps(Heaps),
-    VertexBuffers(u32, Direct3D12::D3D12_VERTEX_BUFFER_VIEW),
+    VertexBuffer(u32, Direct3D12::D3D12_VERTEX_BUFFER_VIEW),
     GraphicsConstant(u32, u32, u32),
     ComputeConstant(u32, u32, u32),
     GraphicsTable(u32, Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE),
     ComputeTable(u32, Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE),
     GraphicsCbv(u32, u64),
     ComputeCbv(u32, u64),
-    /// Bitwise copies: they don't own their resource references.
-    Barriers(Vec<ManuallyDrop<Direct3D12::D3D12_RESOURCE_BARRIER>>),
-    CopyBufferRegion {
-        dst: Direct3D12::ID3D12Resource,
-        dst_offset: u64,
-        src: Direct3D12::ID3D12Resource,
-        src_offset: u64,
-        size: u64,
-    },
+    /// `(start, len)` into [`RecordedOps::barriers`].
+    Barriers(u32, u32),
+    CopyBufferRegion(Box<CopyBufferRegionOp>),
     /// Bitwise copies of the locations: they don't own their resource references.
-    CopyTextureRegion {
-        dst: ManuallyDrop<Direct3D12::D3D12_TEXTURE_COPY_LOCATION>,
-        x: u32,
-        y: u32,
-        z: u32,
-        src: ManuallyDrop<Direct3D12::D3D12_TEXTURE_COPY_LOCATION>,
-        src_box: Option<Direct3D12::D3D12_BOX>,
-    },
+    CopyTextureRegion(Box<CopyTextureRegionOp>),
     BeginQuery(
         Direct3D12::ID3D12QueryHeap,
         Direct3D12::D3D12_QUERY_TYPE,
@@ -71,39 +121,27 @@ pub(super) enum Op {
         Direct3D12::D3D12_QUERY_TYPE,
         u32,
     ),
-    ResolveQueryData {
-        heap: Direct3D12::ID3D12QueryHeap,
-        ty: Direct3D12::D3D12_QUERY_TYPE,
-        start: u32,
-        count: u32,
-        dst: Direct3D12::ID3D12Resource,
-        offset: u64,
+    ResolveQueryData(Box<ResolveQueryDataOp>),
+    /// Inline fast path for `count <= 1` render targets.
+    RenderTarget {
+        rtv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        dsv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        has_rtv: bool,
+        has_dsv: bool,
     },
-    RenderTargets {
-        rtvs: Targets,
-        dsv: Option<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    RenderTargets(Box<RenderTargetsOp>),
+    ClearRtv(Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE, [f32; 4]),
+    ClearRtvRects(Box<ClearRtvRectsOp>),
+    ClearDsv {
+        dsv: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        flags: Direct3D12::D3D12_CLEAR_FLAGS,
+        depth: f32,
+        stencil: u8,
     },
-    ClearRtv(
-        Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
-        [f32; 4],
-        Option<Vec<Foundation::RECT>>,
-    ),
-    ClearDsv(
-        Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
-        Direct3D12::D3D12_CLEAR_FLAGS,
-        f32,
-        u8,
-        Option<Vec<Foundation::RECT>>,
-    ),
-    Viewports(Direct3D12::D3D12_VIEWPORT),
-    Scissors(Foundation::RECT),
-    ResolveSubresource {
-        dst: Direct3D12::ID3D12Resource,
-        dst_sub: u32,
-        src: Direct3D12::ID3D12Resource,
-        src_sub: u32,
-        format: Dxgi::Common::DXGI_FORMAT,
-    },
+    ClearDsvRects(Box<ClearDsvRectsOp>),
+    Viewport(Direct3D12::D3D12_VIEWPORT),
+    Scissor(Foundation::RECT),
+    ResolveSubresource(Box<ResolveSubresourceOp>),
     GraphicsRootSignature(Option<Direct3D12::ID3D12RootSignature>),
     ComputeRootSignature(Option<Direct3D12::ID3D12RootSignature>),
     PipelineState(Direct3D12::ID3D12PipelineState),
@@ -114,14 +152,37 @@ pub(super) enum Op {
     Draw(u32, u32, u32, u32),
     DrawIndexed(u32, u32, u32, i32, u32),
     Dispatch(u32, u32, u32),
-    ExecuteIndirect {
-        signature: Direct3D12::ID3D12CommandSignature,
-        max_count: u32,
-        args: Direct3D12::ID3D12Resource,
-        args_offset: u64,
-        count: Option<Direct3D12::ID3D12Resource>,
-        count_offset: u64,
-    },
+    ExecuteIndirect(Box<ExecuteIndirectOp>),
+}
+
+// Turu (R4): guard against silently re-bloating `Op` (was ~160 bytes before boxing rare variants).
+const _: () = assert!(size_of::<Op>() <= 32);
+
+/// Turu (R4): recorded ops paired with their recycled barrier side buffer.
+#[derive(Default)]
+pub(super) struct RecordedOps {
+    ops: Vec<Op>,
+    /// Bitwise copies: they don't own their resource references.
+    barriers: Vec<ManuallyDrop<Direct3D12::D3D12_RESOURCE_BARRIER>>,
+}
+
+impl RecordedOps {
+    pub(super) fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(super) fn ops_capacity(&self) -> usize {
+        self.ops.capacity()
+    }
+
+    pub(super) fn barriers_capacity(&self) -> usize {
+        self.barriers.capacity()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ops.clear();
+        self.barriers.clear();
+    }
 }
 
 /// Records the calls the encoder makes, in order (see the module docs).
@@ -132,36 +193,40 @@ pub(super) enum Op {
 /// valid for reads of the specified length, and resources referenced via raw pointers in
 /// `ResourceBarrier` / `CopyTextureRegion` must stay alive until GPU execution completes.
 pub(super) struct Recorder {
-    ops: Vec<Op>,
+    recorded: RecordedOps,
 }
 
-// SAFETY: the COM objects `Op` holds are free-threaded; `Recorder` inherits `Send`/`Sync`
-// from `Vec<Op>` and only mutates through `&mut self`.
+// SAFETY: the COM objects `Op` holds are free-threaded; `Recorder` and `RecordedOps` only
+// mutate through `&mut self`.
 unsafe impl Send for Op {}
 unsafe impl Sync for Op {}
+unsafe impl Send for RecordedOps {}
+unsafe impl Sync for RecordedOps {}
 
-fn marker_bytes(data: Option<*const ffi::c_void>, size: u32) -> Vec<u8> {
+fn marker_bytes(data: Option<*const ffi::c_void>, size: u32) -> Box<[u8]> {
     match data {
         // SAFETY: the caller passes `size` readable bytes, as for the real call.
         Some(data) if size > 0 => unsafe {
-            core::slice::from_raw_parts(data.cast::<u8>(), size as usize).to_vec()
+            core::slice::from_raw_parts(data.cast::<u8>(), size as usize)
+                .to_vec()
+                .into_boxed_slice()
         },
-        _ => Vec::new(),
+        _ => Box::new([]),
     }
 }
 
 impl Recorder {
-    pub(super) fn new(ops: Vec<Op>) -> Self {
-        Self { ops }
+    pub(super) fn new(recorded: RecordedOps) -> Self {
+        Self { recorded }
     }
 
-    pub(super) fn into_ops(self) -> Vec<Op> {
-        self.ops
+    pub(super) fn into_ops(self) -> RecordedOps {
+        self.recorded
     }
 
     #[inline]
     fn push(&mut self, op: Op) {
-        self.ops.push(op);
+        self.recorded.ops.push(op);
     }
 
     pub(super) unsafe fn BeginEvent(
@@ -191,7 +256,7 @@ impl Recorder {
         start: u32,
         view: Direct3D12::D3D12_VERTEX_BUFFER_VIEW,
     ) {
-        self.push(Op::VertexBuffers(start, view));
+        self.push(Op::VertexBuffer(start, view));
     }
     pub(super) unsafe fn SetGraphicsRoot32BitConstant(
         &mut self,
@@ -233,12 +298,17 @@ impl Recorder {
         &mut self,
         barriers: &[Direct3D12::D3D12_RESOURCE_BARRIER],
     ) {
-        // SAFETY: bitwise copies, never dropped (no reference counts change), see `Op::Barriers`.
-        let copies = barriers
-            .iter()
-            .map(|barrier| ManuallyDrop::new(unsafe { ptr::read(barrier) }))
-            .collect();
-        self.push(Op::Barriers(copies));
+        if barriers.is_empty() {
+            return;
+        }
+        let start = self.recorded.barriers.len() as u32;
+        // SAFETY: bitwise copies, never dropped (no reference counts change), see `RecordedOps`.
+        self.recorded.barriers.extend(
+            barriers
+                .iter()
+                .map(|barrier| ManuallyDrop::new(unsafe { ptr::read(barrier) })),
+        );
+        self.push(Op::Barriers(start, barriers.len() as u32));
     }
     pub(super) unsafe fn CopyBufferRegion(
         &mut self,
@@ -248,13 +318,13 @@ impl Recorder {
         src_offset: u64,
         size: u64,
     ) {
-        self.push(Op::CopyBufferRegion {
+        self.push(Op::CopyBufferRegion(Box::new(CopyBufferRegionOp {
             dst: dst.clone(),
             dst_offset,
             src: src.clone(),
             src_offset,
             size,
-        });
+        })));
     }
     pub(super) unsafe fn CopyTextureRegion(
         &mut self,
@@ -267,14 +337,14 @@ impl Recorder {
     ) {
         // SAFETY: valid pointers from the caller; bitwise copies, see `Op::CopyTextureRegion`.
         unsafe {
-            self.push(Op::CopyTextureRegion {
+            self.push(Op::CopyTextureRegion(Box::new(CopyTextureRegionOp {
                 dst: ManuallyDrop::new(ptr::read(dst)),
                 x,
                 y,
                 z,
                 src: ManuallyDrop::new(ptr::read(src)),
                 src_box: src_box.map(|b| *b),
-            });
+            })));
         }
     }
     pub(super) unsafe fn BeginQuery(
@@ -302,14 +372,14 @@ impl Recorder {
         dst: &Direct3D12::ID3D12Resource,
         offset: u64,
     ) {
-        self.push(Op::ResolveQueryData {
+        self.push(Op::ResolveQueryData(Box::new(ResolveQueryDataOp {
             heap: heap.clone(),
             ty,
             start,
             count,
             dst: dst.clone(),
             offset,
-        });
+        })));
     }
     pub(super) unsafe fn OMSetRenderTargets(
         &mut self,
@@ -317,8 +387,18 @@ impl Recorder {
         dsv: Option<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
     ) {
         // The encoder supplies one handle per attachment, including null attachments.
+        if rtvs.len() <= 1 {
+            let rtv = rtvs.first().copied();
+            self.push(Op::RenderTarget {
+                rtv: rtv.unwrap_or_default(),
+                dsv: dsv.unwrap_or_default(),
+                has_rtv: rtv.is_some(),
+                has_dsv: dsv.is_some(),
+            });
+            return;
+        }
         let rtvs = rtvs.iter().copied().collect();
-        self.push(Op::RenderTargets { rtvs, dsv });
+        self.push(Op::RenderTargets(Box::new(RenderTargetsOp { rtvs, dsv })));
     }
     pub(super) unsafe fn ClearRenderTargetView(
         &mut self,
@@ -326,7 +406,14 @@ impl Recorder {
         color: &[f32; 4],
         rects: Option<&[Foundation::RECT]>,
     ) {
-        self.push(Op::ClearRtv(rtv, *color, rects.map(<[_]>::to_vec)));
+        match rects {
+            None => self.push(Op::ClearRtv(rtv, *color)),
+            Some(rects) => self.push(Op::ClearRtvRects(Box::new(ClearRtvRectsOp {
+                rtv,
+                color: *color,
+                rects: rects.to_vec().into_boxed_slice(),
+            }))),
+        }
     }
     pub(super) unsafe fn ClearDepthStencilView(
         &mut self,
@@ -336,19 +423,27 @@ impl Recorder {
         stencil: u8,
         rects: Option<&[Foundation::RECT]>,
     ) {
-        self.push(Op::ClearDsv(
-            dsv,
-            flags,
-            depth,
-            stencil,
-            rects.map(<[_]>::to_vec),
-        ));
+        match rects {
+            None => self.push(Op::ClearDsv {
+                dsv,
+                flags,
+                depth,
+                stencil,
+            }),
+            Some(rects) => self.push(Op::ClearDsvRects(Box::new(ClearDsvRectsOp {
+                dsv,
+                flags,
+                depth,
+                stencil,
+                rects: rects.to_vec().into_boxed_slice(),
+            }))),
+        }
     }
     pub(super) unsafe fn RSSetViewports(&mut self, viewport: Direct3D12::D3D12_VIEWPORT) {
-        self.push(Op::Viewports(viewport));
+        self.push(Op::Viewport(viewport));
     }
     pub(super) unsafe fn RSSetScissorRects(&mut self, rect: Foundation::RECT) {
-        self.push(Op::Scissors(rect));
+        self.push(Op::Scissor(rect));
     }
     pub(super) unsafe fn ResolveSubresource(
         &mut self,
@@ -358,13 +453,13 @@ impl Recorder {
         src_sub: u32,
         format: Dxgi::Common::DXGI_FORMAT,
     ) {
-        self.push(Op::ResolveSubresource {
+        self.push(Op::ResolveSubresource(Box::new(ResolveSubresourceOp {
             dst: dst.clone(),
             dst_sub,
             src: src.clone(),
             src_sub,
             format,
-        });
+        })));
     }
     pub(super) unsafe fn SetGraphicsRootSignature(
         &mut self,
@@ -438,14 +533,14 @@ impl Recorder {
         count_offset: u64,
     ) {
         let count = count.into();
-        self.push(Op::ExecuteIndirect {
+        self.push(Op::ExecuteIndirect(Box::new(ExecuteIndirectOp {
             signature: signature.clone(),
             max_count,
             args: args.clone(),
             args_offset,
             count: count.cloned(),
             count_offset,
-        });
+        })));
     }
 }
 
@@ -453,23 +548,48 @@ impl Recorder {
 #[derive(Default)]
 pub(super) struct ReplayState {
     heaps: Option<[usize; 2]>,
+    graphics_root_sig: Option<usize>,
+    compute_root_sig: Option<usize>,
+    pipeline: Option<usize>,
+    topology: Option<Direct3D::D3D_PRIMITIVE_TOPOLOGY>,
+    stencil_ref: Option<u32>,
+    viewport: Option<[u32; 6]>,
+    scissor: Option<[i32; 4]>,
 }
 
-/// Plays `ops` into `list`, in order. Consecutive passes in one list only need their
-/// descriptor heaps set once: setting the same heaps again, or unsetting them at the end of a
-/// pass, is skipped (changing heaps can be expensive on some GPUs).
+#[inline]
+fn viewport_bits(vp: &Direct3D12::D3D12_VIEWPORT) -> [u32; 6] {
+    [
+        vp.TopLeftX.to_bits(),
+        vp.TopLeftY.to_bits(),
+        vp.Width.to_bits(),
+        vp.Height.to_bits(),
+        vp.MinDepth.to_bits(),
+        vp.MaxDepth.to_bits(),
+    ]
+}
+
+#[inline]
+fn scissor_key(r: &Foundation::RECT) -> [i32; 4] {
+    [r.left, r.top, r.right, r.bottom]
+}
+
+/// Plays `recorded` into `list`, in order. Consecutive passes in one list skip redundant
+/// state binds (descriptor heaps, root signatures, pipeline state, topology, stencil ref,
+/// single viewport/scissor) tracked in `state`.
 ///
 /// # Safety
 ///
 /// `list` must be an open `ID3D12GraphicsCommandList`, and every resource referenced by raw
-/// pointer in `ops` (barriers and texture copy locations) must remain alive until GPU execution
-/// of `list` completes.
+/// pointer in `recorded` (barriers and texture copy locations) must remain alive until GPU
+/// execution of `list` completes.
 pub(super) unsafe fn replay(
-    ops: &mut Vec<Op>,
+    recorded: &mut RecordedOps,
     list: &Direct3D12::ID3D12GraphicsCommandList,
     state: &mut ReplayState,
 ) {
-    for op in ops.drain(..) {
+    let barriers = &recorded.barriers;
+    for op in recorded.ops.drain(..) {
         // SAFETY: the same calls with the same arguments the encoder would have made directly.
         unsafe {
             match op {
@@ -493,7 +613,7 @@ pub(super) unsafe fn replay(
                         state.heaps = Some(raw);
                     }
                 }
-                Op::VertexBuffers(start, view) => {
+                Op::VertexBuffer(start, view) => {
                     list.IASetVertexBuffers(start, Some(core::slice::from_ref(&view)))
                 }
                 Op::GraphicsConstant(i, v, o) => list.SetGraphicsRoot32BitConstant(i, v, o),
@@ -502,95 +622,128 @@ pub(super) unsafe fn replay(
                 Op::ComputeTable(i, t) => list.SetComputeRootDescriptorTable(i, t),
                 Op::GraphicsCbv(i, a) => list.SetGraphicsRootConstantBufferView(i, a),
                 Op::ComputeCbv(i, a) => list.SetComputeRootConstantBufferView(i, a),
-                Op::Barriers(barriers) => {
+                Op::Barriers(start, len) => {
+                    let slice = &barriers[start as usize..(start + len) as usize];
                     // `ManuallyDrop<T>` has the same layout as `T`.
                     let raw: &[Direct3D12::D3D12_RESOURCE_BARRIER] =
-                        core::slice::from_raw_parts(barriers.as_ptr().cast(), barriers.len());
+                        core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len());
                     list.ResourceBarrier(raw);
                 }
-                Op::CopyBufferRegion {
-                    dst,
-                    dst_offset,
-                    src,
-                    src_offset,
-                    size,
-                } => list.CopyBufferRegion(&dst, dst_offset, &src, src_offset, size),
-                Op::CopyTextureRegion {
-                    dst,
-                    x,
-                    y,
-                    z,
-                    src,
-                    src_box,
-                } => list.CopyTextureRegion(
-                    &*dst,
-                    x,
-                    y,
-                    z,
-                    &*src,
-                    src_box.as_ref().map(ptr::from_ref),
+                Op::CopyBufferRegion(op) => {
+                    list.CopyBufferRegion(&op.dst, op.dst_offset, &op.src, op.src_offset, op.size)
+                }
+                Op::CopyTextureRegion(op) => list.CopyTextureRegion(
+                    &*op.dst,
+                    op.x,
+                    op.y,
+                    op.z,
+                    &*op.src,
+                    op.src_box.as_ref().map(ptr::from_ref),
                 ),
                 Op::BeginQuery(heap, ty, index) => list.BeginQuery(&heap, ty, index),
                 Op::EndQuery(heap, ty, index) => list.EndQuery(&heap, ty, index),
-                Op::ResolveQueryData {
-                    heap,
-                    ty,
-                    start,
-                    count,
-                    dst,
-                    offset,
-                } => list.ResolveQueryData(&heap, ty, start, count, &dst, offset),
-                Op::RenderTargets { rtvs, dsv } => list.OMSetRenderTargets(
-                    rtvs.len() as u32,
-                    (!rtvs.is_empty()).then(|| rtvs.as_ptr()),
+                Op::ResolveQueryData(op) => {
+                    list.ResolveQueryData(&op.heap, op.ty, op.start, op.count, &op.dst, op.offset)
+                }
+                Op::RenderTarget {
+                    rtv,
+                    dsv,
+                    has_rtv,
+                    has_dsv,
+                } => list.OMSetRenderTargets(
+                    u32::from(has_rtv),
+                    has_rtv.then(|| ptr::from_ref(&rtv)),
                     false,
-                    dsv.as_ref().map(ptr::from_ref),
+                    has_dsv.then(|| ptr::from_ref(&dsv)),
                 ),
-                Op::ClearRtv(rtv, color, rects) => {
-                    list.ClearRenderTargetView(rtv, &color, rects.as_deref())
+                Op::RenderTargets(op) => list.OMSetRenderTargets(
+                    op.rtvs.len() as u32,
+                    Some(op.rtvs.as_ptr()),
+                    false,
+                    op.dsv.as_ref().map(ptr::from_ref),
+                ),
+                Op::ClearRtv(rtv, color) => list.ClearRenderTargetView(rtv, &color, None),
+                Op::ClearRtvRects(op) => {
+                    list.ClearRenderTargetView(op.rtv, &op.color, Some(&op.rects))
                 }
-                Op::ClearDsv(dsv, flags, depth, stencil, rects) => {
-                    list.ClearDepthStencilView(dsv, flags, depth, stencil, rects.as_deref())
+                Op::ClearDsv {
+                    dsv,
+                    flags,
+                    depth,
+                    stencil,
+                } => list.ClearDepthStencilView(dsv, flags, depth, stencil, None),
+                Op::ClearDsvRects(op) => list.ClearDepthStencilView(
+                    op.dsv,
+                    op.flags,
+                    op.depth,
+                    op.stencil,
+                    Some(&op.rects),
+                ),
+                Op::Viewport(vp) => {
+                    let key = viewport_bits(&vp);
+                    if state.viewport != Some(key) {
+                        list.RSSetViewports(core::slice::from_ref(&vp));
+                        state.viewport = Some(key);
+                    }
                 }
-                Op::Viewports(viewport) => list.RSSetViewports(core::slice::from_ref(&viewport)),
-                Op::Scissors(rect) => list.RSSetScissorRects(core::slice::from_ref(&rect)),
-                Op::ResolveSubresource {
-                    dst,
-                    dst_sub,
-                    src,
-                    src_sub,
-                    format,
-                } => list.ResolveSubresource(&dst, dst_sub, &src, src_sub, format),
+                Op::Scissor(rect) => {
+                    let key = scissor_key(&rect);
+                    if state.scissor != Some(key) {
+                        list.RSSetScissorRects(core::slice::from_ref(&rect));
+                        state.scissor = Some(key);
+                    }
+                }
+                Op::ResolveSubresource(op) => {
+                    list.ResolveSubresource(&op.dst, op.dst_sub, &op.src, op.src_sub, op.format)
+                }
                 Op::GraphicsRootSignature(signature) => {
-                    list.SetGraphicsRootSignature(signature.as_ref())
+                    let raw = signature.as_ref().map_or(0, |s| s.as_raw() as usize);
+                    if state.graphics_root_sig != Some(raw) {
+                        list.SetGraphicsRootSignature(signature.as_ref());
+                        state.graphics_root_sig = Some(raw);
+                    }
                 }
                 Op::ComputeRootSignature(signature) => {
-                    list.SetComputeRootSignature(signature.as_ref())
+                    let raw = signature.as_ref().map_or(0, |s| s.as_raw() as usize);
+                    if state.compute_root_sig != Some(raw) {
+                        list.SetComputeRootSignature(signature.as_ref());
+                        state.compute_root_sig = Some(raw);
+                    }
                 }
-                Op::PipelineState(pipeline) => list.SetPipelineState(&pipeline),
-                Op::Topology(topology) => list.IASetPrimitiveTopology(topology),
+                Op::PipelineState(pipeline) => {
+                    let raw = pipeline.as_raw() as usize;
+                    if state.pipeline != Some(raw) {
+                        list.SetPipelineState(&pipeline);
+                        state.pipeline = Some(raw);
+                    }
+                }
+                Op::Topology(topology) => {
+                    if state.topology != Some(topology) {
+                        list.IASetPrimitiveTopology(topology);
+                        state.topology = Some(topology);
+                    }
+                }
                 Op::IndexBuffer(view) => list.IASetIndexBuffer(view.as_ref().map(ptr::from_ref)),
-                Op::StencilRef(value) => list.OMSetStencilRef(value),
+                Op::StencilRef(value) => {
+                    if state.stencil_ref != Some(value) {
+                        list.OMSetStencilRef(value);
+                        state.stencil_ref = Some(value);
+                    }
+                }
                 Op::BlendFactor(color) => list.OMSetBlendFactor(color.as_ref()),
                 Op::Draw(a, b, c, d) => list.DrawInstanced(a, b, c, d),
                 Op::DrawIndexed(a, b, c, d, e) => list.DrawIndexedInstanced(a, b, c, d, e),
                 Op::Dispatch(x, y, z) => list.Dispatch(x, y, z),
-                Op::ExecuteIndirect {
-                    signature,
-                    max_count,
-                    args,
-                    args_offset,
-                    count,
-                    count_offset,
-                } => list.ExecuteIndirect(
-                    &signature,
-                    max_count,
-                    &args,
-                    args_offset,
-                    count.as_ref(),
-                    count_offset,
+                Op::ExecuteIndirect(op) => list.ExecuteIndirect(
+                    &op.signature,
+                    op.max_count,
+                    &op.args,
+                    op.args_offset,
+                    op.count.as_ref(),
+                    op.count_offset,
                 ),
             }
         }
     }
+    recorded.barriers.clear();
 }
