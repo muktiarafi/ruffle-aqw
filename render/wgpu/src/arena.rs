@@ -103,6 +103,16 @@ impl DeferredRanges {
         std::mem::take(&mut self.slots[self.current])
     }
 
+    /// Turu: whether nothing waits.
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Vec::is_empty)
+    }
+
+    /// Turu: everything that waits, whatever its frame.
+    fn take_all(&mut self) -> Vec<FreedRange> {
+        self.slots.iter_mut().flat_map(std::mem::take).collect()
+    }
+
     fn recycle(&mut self, empty: Vec<FreedRange>) {
         debug_assert!(empty.is_empty() && self.slots[self.current].is_empty());
         // Reuse small lists. Release storage from a large unload immediately.
@@ -429,6 +439,28 @@ impl BufferArena {
             inner.release(chunk, range);
         }
         inner.pending.recycle(ready);
+    }
+
+    /// AQW build (Turu): whether any freed ranges are waiting in `pending`.
+    pub fn has_pending(&self) -> bool {
+        !self.inner.lock().expect("arena lock").pending.is_empty()
+    }
+
+    /// AQW build (Turu): drains every pending release immediately, freeing empty GPU chunks.
+    ///
+    /// Call only after every recorded command referencing this arena has been submitted and the
+    /// GPU has finished executing them (e.g. `ActiveFrame::submit_direct` followed by
+    /// `release_gpu_memory`). Needed for `aqw_trim_memory` on hidden tabs that do not render
+    /// frames (and thus never call `end_frame`) as well as immediate VRAM reclamation under
+    /// pressure (Sentry TURU-DESKTOP-6).
+    pub fn release_all_pending(&self) -> usize {
+        let mut inner = self.inner.lock().expect("arena lock");
+        let pending = inner.pending.take_all();
+        let count = pending.len();
+        for (chunk, range) in pending {
+            inner.release(chunk, range);
+        }
+        count
     }
 
     /// (chunks, reserved bytes, used bytes), for the perf log.
