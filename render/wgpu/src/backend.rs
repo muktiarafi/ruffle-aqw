@@ -421,7 +421,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         // AQW build: on DirectX 12, build the render pipelines in the background now.
         descriptors.warm_up(target.format());
 
-        crate::surface::set_stage_edge_mode(StageQuality::Low);
+        // charpage-api: don't flip the process-wide edge mode to Low here — concurrent workers
+        // share it while rendering at High, and `PlayerBuilder::build` calls `set_quality` right
+        // after.
         let surface = Surface::new(
             &descriptors,
             StageQuality::Low,
