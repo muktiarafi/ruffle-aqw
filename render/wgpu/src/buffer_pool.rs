@@ -152,7 +152,10 @@ impl TexturePool {
             sample_count,
         };
         INTEGRATED.get_or_init(|| {
-            descriptors.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+            matches!(
+                descriptors.adapter.get_info().device_type,
+                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+            )
         });
         // AQW build: on a GPU that's out of memory (2 GB laptop cards in crowded AQW rooms) the
         // new texture is invalid, and using it was a fatal error. Free this pool's idle
