@@ -246,16 +246,65 @@ mod tests {
             ComplexBlend::Overlay,
             ComplexBlend::HardLight,
         ] {
-            let source = super::blend_page_source(super::blend_source(blend));
-            let full = format!("{common}\nconst max_transforms = 64;\n{source}");
+            for (kind, source) in [
+                ("plain", super::blend_source(blend).to_string()),
+                ("page", super::blend_page_source(super::blend_source(blend))),
+            ] {
+                let full = format!("{common}\nconst max_transforms = 64;\n{source}");
+                let module = naga::front::wgsl::parse_str(&full)
+                    .unwrap_or_else(|e| panic!("{blend:?} ({kind}): {}", e.emit_to_string(&full)));
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{blend:?} ({kind}): {e:?}"));
+            }
+        }
+    }
+
+    /// Turu: the filter shaders compile and validate with naga.
+    #[test]
+    fn filter_shaders_validate() {
+        let common = ruffle_render::shader_source::SHADER_FILTER_COMMON;
+        for (name, source, needs_common) in [
+            (
+                "color_matrix",
+                include_str!("../shaders/filter/color_matrix.wgsl"),
+                true,
+            ),
+            ("blur", include_str!("../shaders/filter/blur.wgsl"), true),
+            ("glow", include_str!("../shaders/filter/glow.wgsl"), true),
+            ("bevel", include_str!("../shaders/filter/bevel.wgsl"), true),
+            (
+                "displacement_map",
+                include_str!("../shaders/filter/displacement_map.wgsl"),
+                true,
+            ),
+            (
+                "batch_blur",
+                include_str!("../shaders/filter/batch_blur.wgsl"),
+                false,
+            ),
+            (
+                "batch_glow",
+                include_str!("../shaders/filter/batch_glow.wgsl"),
+                false,
+            ),
+        ] {
+            let full = if needs_common {
+                format!("{common}\n{source}")
+            } else {
+                source.to_string()
+            };
             let module = naga::front::wgsl::parse_str(&full)
-                .unwrap_or_else(|e| panic!("{blend:?}: {}", e.emit_to_string(&full)));
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&full)));
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             )
             .validate(&module)
-            .unwrap_or_else(|e| panic!("{blend:?}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
     }
 
