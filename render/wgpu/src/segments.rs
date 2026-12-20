@@ -243,7 +243,11 @@ pub fn finish_in_batches(
 ) -> Vec<wgpu::CommandBuffer> {
     while segments.len() > SEGMENTS_PER_SUBMIT {
         let rest = segments.split_off(SEGMENTS_PER_SUBMIT);
-        descriptors.queue.submit(finish_encoders(segments));
+        let command_buffers = finish_encoders(segments);
+        // Turu: hold the render-thread submit gate around early-batch submits so they cannot
+        // overlap `surface.configure()` (see `render_thread::submitting`).
+        let _gate = crate::render_thread::submitting();
+        descriptors.queue.submit(command_buffers);
         segments = rest;
     }
     finish_encoders(segments)

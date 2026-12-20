@@ -1214,6 +1214,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             crate::perf_counters::LAYER_POOL_TAKE,
             crate::perf_counters::LAYER_POOL_NEW,
         );
+        // Turu: keep `offscreen_texture_pool` sharing `texture_pool`'s `LayerCache` across
+        // viewport resizes so `end_picture`, `aqw_trim_memory`, and stats still cover offscreen
+        // blend layers instead of leaving them orphaned in the old cache.
+        self.offscreen_texture_pool
+            .share_layer_cache(&self.texture_pool);
     }
 
     fn create_context3d(

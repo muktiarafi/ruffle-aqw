@@ -41,6 +41,10 @@ fn find_t(uv: vec2<f32>) -> f32 {
         let uv = uv * 2.0 - 1.0;
         var d: vec2<f32> = vec2<f32>(gradient.focal_point, 0.0) - uv;
         let l = length(d);
+        // Turu: avoid `0.0 / 0.0` NaN when a fragment lands directly on the focal point.
+        if (l == 0.0) {
+            return 0.0;
+        }
         d = d / l;
         return l / (sqrt(1.0 - gradient.focal_point * gradient.focal_point * d.y * d.y) + gradient.focal_point * d.x);
     }

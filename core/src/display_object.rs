@@ -162,13 +162,18 @@ pub struct BitmapCache {
     /// Turu: last SWF frame (`interp::frame()`) that evaluated `auto_redraw_streak`, so
     /// interpolated in-between pictures don't count multiple times per SWF frame.
     auto_last_frame: u64,
+
+    /// Turu: last SWF frame (`interp::frame()`) an `auto_blend` cache was allocated or redrawn;
+    /// once it stays clean for `AUTO_BLEND_STABLE_FRAMES`, thrash backoff resets.
+    auto_clean_since: u64,
 }
 
 /// Turu: per-object settling and cooldown state for automatic complex-blend bitmap caching.
 #[derive(Clone, Debug)]
 struct AutoBlendState {
     settle: u8,
-    cooldown: u8,
+    cooldown: u16,
+    thrash_count: u8,
     last_frame: u64,
     settle_matrix: Option<[f32; 4]>,
 }
@@ -178,6 +183,7 @@ impl Default for AutoBlendState {
         Self {
             settle: 0,
             cooldown: 0,
+            thrash_count: 0,
             last_frame: u64::MAX,
             settle_matrix: None,
         }
@@ -190,9 +196,18 @@ impl AutoBlendState {
         self.settle_matrix = None;
     }
 
+    fn reset_backoff(&mut self) {
+        self.thrash_count = 0;
+    }
+
     fn enter_cooldown(&mut self, swf_frame: u64) {
         self.reset_settle();
-        self.cooldown = AUTO_BLEND_COOLDOWN_FRAMES;
+        let shift = self.thrash_count.min(AUTO_BLEND_MAX_BACKOFF_SHIFT);
+        self.cooldown = AUTO_BLEND_COOLDOWN_FRAMES << shift;
+        self.thrash_count = self
+            .thrash_count
+            .saturating_add(1)
+            .min(AUTO_BLEND_MAX_BACKOFF_SHIFT);
         self.last_frame = swf_frame;
     }
 
@@ -255,8 +270,14 @@ fn required_settle_frames(complex_count: usize) -> u8 {
 }
 /// Turu: consecutive redraws before an auto-cached container drops its cache and backs off.
 const AUTO_BLEND_MAX_REDRAW_STREAK: u8 = 4;
-/// Turu: frames to wait before re-evaluating an auto-cached container after thrashing.
-const AUTO_BLEND_COOLDOWN_FRAMES: u8 = 30;
+/// Turu: base frames to wait before re-evaluating an auto-cached container after thrashing.
+const AUTO_BLEND_COOLDOWN_FRAMES: u16 = 30;
+/// Turu: maximum power-of-two backoff shift for repeated auto-blend thrashing
+/// (`30 -> 60 -> 120 -> 240 -> 480` SWF frames, ~20 s at 24 FPS) so continuously animating
+/// clips don't oscillate in and out of bitmap caching every ~1.25 s.
+const AUTO_BLEND_MAX_BACKOFF_SHIFT: u8 = 4;
+/// Turu: SWF frames an `auto_blend` cache must stay clean before resetting thrash backoff.
+const AUTO_BLEND_STABLE_FRAMES: u64 = 30;
 /// Turu: maximum width/height (pixels) eligible for auto blend caching.
 const AUTO_BLEND_MAX_DIM: f64 = 1024.0;
 
@@ -555,6 +576,43 @@ impl BitmapCache {
         // without reserving an extra field for.
         self.matrix_a = f32::NAN;
         self.aqw_changed_frame = interp::frame();
+    }
+
+    /// Turu: advances per-SWF-frame redraw/stability tracking for an `auto_blend` cache.
+    /// Returns `(drop_with_cooldown, reset_backoff)`.
+    fn record_auto_blend_frame(
+        &mut self,
+        swf_frame: u64,
+        had_bitmap: bool,
+        dirty: bool,
+        shapes_pending: bool,
+    ) -> (bool, bool) {
+        if !self.auto_blend || swf_frame == self.auto_last_frame {
+            return (false, false);
+        }
+        self.auto_last_frame = swf_frame;
+        let was_stable = had_bitmap
+            && self.auto_clean_since != u64::MAX
+            && swf_frame.saturating_sub(self.auto_clean_since) >= AUTO_BLEND_STABLE_FRAMES;
+        if dirty {
+            if was_stable {
+                // Clean for at least `AUTO_BLEND_STABLE_FRAMES` (including frames skipped under
+                // `lean_render`), so any prior redraw streak or backoff no longer applies.
+                self.auto_redraw_streak = 0;
+            }
+            // Don't count the initial texture allocation or deferred shape completion as thrashing.
+            let drop = if had_bitmap && !shapes_pending {
+                self.auto_redraw_streak = self.auto_redraw_streak.saturating_add(1);
+                self.auto_redraw_streak >= AUTO_BLEND_MAX_REDRAW_STREAK
+            } else {
+                false
+            };
+            self.auto_clean_since = swf_frame;
+            (drop, was_stable)
+        } else {
+            self.auto_redraw_streak = 0;
+            (false, was_stable)
+        }
     }
 
     fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
@@ -2361,6 +2419,7 @@ pub fn render_base<'gc>(
         let oversize_matrix = base_transform.matrix;
         // Turu: an automatic cache that is redrawn all the time, or can't be made, is given up.
         let mut drop_auto = false;
+        let mut auto_stable = false;
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let base_transform = cache_transform;
             let bounds = stabilize_cache_bounds(cache, bounds, &base_transform.matrix);
@@ -2443,15 +2502,14 @@ pub fn render_base<'gc>(
                         .aqw_part
                         .is_some_and(|part| view.is_none_or(|view| !part.covers(view, &filters)));
                 let redraw = redraw || part_missing;
-                if cache.auto_blend && !dry && swf_frame != cache.auto_last_frame {
-                    cache.auto_last_frame = swf_frame;
-                    if !redraw {
-                        cache.auto_redraw_streak = 0;
-                    } else if cache.bitmap.is_some() && !shapes_pending {
-                        // (The first picture, and shapes that got ready, aren't thrashing.)
-                        cache.auto_redraw_streak = cache.auto_redraw_streak.saturating_add(1);
-                        drop_auto = cache.auto_redraw_streak >= AUTO_BLEND_MAX_REDRAW_STREAK;
-                    }
+                if !dry {
+                    let had_bitmap = cache.bitmap.is_some();
+                    (drop_auto, auto_stable) = cache.record_auto_blend_frame(
+                        swf_frame,
+                        had_bitmap,
+                        redraw,
+                        shapes_pending,
+                    );
                 }
                 if dry {
                     if redraw {
@@ -2575,6 +2633,9 @@ pub fn render_base<'gc>(
                 cache.clear();
                 cache_info = None;
             }
+        }
+        if auto_stable {
+            this.base().cell.borrow_mut().auto_blend.reset_backoff();
         }
         if drop_auto {
             this.base().drop_auto_blend_cache(Some(swf_frame));
@@ -2811,6 +2872,7 @@ pub fn render_base<'gc>(
                         cell.cache = Some(Box::new(BitmapCache {
                             auto_blend: true,
                             auto_last_frame: u64::MAX,
+                            auto_clean_since: u64::MAX,
                             ..Default::default()
                         }));
                         needs_replay_changed = true;
@@ -6846,6 +6908,97 @@ mod auto_blend_cache_tests {
         // Full threshold (>= 4 complex blends) still settles in 2 SWF frames.
         assert!(!state.record_eligible(20, rot, AUTO_BLEND_THRESHOLD));
         assert!(state.record_eligible(21, rot, AUTO_BLEND_THRESHOLD));
+    }
+
+    #[test]
+    fn auto_blend_cooldown_backs_off_exponentially_and_resets_after_stability() {
+        let mut state = AutoBlendState::default();
+        let expected = [
+            AUTO_BLEND_COOLDOWN_FRAMES,
+            AUTO_BLEND_COOLDOWN_FRAMES << 1,
+            AUTO_BLEND_COOLDOWN_FRAMES << 2,
+            AUTO_BLEND_COOLDOWN_FRAMES << 3,
+            AUTO_BLEND_COOLDOWN_FRAMES << AUTO_BLEND_MAX_BACKOFF_SHIFT,
+            AUTO_BLEND_COOLDOWN_FRAMES << AUTO_BLEND_MAX_BACKOFF_SHIFT,
+        ];
+        for (i, &want) in expected.iter().enumerate() {
+            state.enter_cooldown(10 + i as u64);
+            assert_eq!(state.cooldown, want, "thrash #{i}");
+        }
+
+        // Once an auto_blend cache stays clean for `AUTO_BLEND_STABLE_FRAMES`, backoff resets.
+        state.reset_backoff();
+        state.enter_cooldown(100);
+        assert_eq!(state.cooldown, AUTO_BLEND_COOLDOWN_FRAMES);
+
+        // Exercise `BitmapCache::record_auto_blend_frame`.
+        let mut cache = BitmapCache {
+            auto_blend: true,
+            auto_last_frame: u64::MAX,
+            auto_clean_since: u64::MAX,
+            ..Default::default()
+        };
+        // Initial allocation does not count as thrashing.
+        assert_eq!(
+            cache.record_auto_blend_frame(10, false, true, false),
+            (false, false)
+        );
+        // Same SWF frame (interpolated in-between picture) is ignored.
+        assert_eq!(
+            cache.record_auto_blend_frame(10, true, true, false),
+            (false, false)
+        );
+        // Deferred shape completion does not increment the thrash streak.
+        assert_eq!(
+            cache.record_auto_blend_frame(11, true, true, true),
+            (false, false)
+        );
+        assert_eq!(cache.auto_redraw_streak, 0);
+        // Three redraws accumulate streak without dropping yet.
+        assert_eq!(
+            cache.record_auto_blend_frame(12, true, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            cache.record_auto_blend_frame(13, true, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            cache.record_auto_blend_frame(14, true, true, false),
+            (false, false)
+        );
+        assert_eq!(cache.auto_redraw_streak, 3);
+        // After >= `AUTO_BLEND_STABLE_FRAMES` clean frames (even skipped under lean_render),
+        // a single redraw resets the old streak and signals backoff reset instead of dropping.
+        assert_eq!(
+            cache.record_auto_blend_frame(14 + AUTO_BLEND_STABLE_FRAMES, true, true, false),
+            (false, true)
+        );
+        assert_eq!(cache.auto_redraw_streak, 1);
+        // Clean walk after `AUTO_BLEND_STABLE_FRAMES` also signals backoff reset.
+        assert_eq!(
+            cache.record_auto_blend_frame(14 + AUTO_BLEND_STABLE_FRAMES * 2, true, false, false),
+            (false, true)
+        );
+        assert_eq!(cache.auto_redraw_streak, 0);
+        // Consecutive redraws reaching `AUTO_BLEND_MAX_REDRAW_STREAK` drop the cache.
+        let base = 200;
+        assert_eq!(
+            cache.record_auto_blend_frame(base, true, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            cache.record_auto_blend_frame(base + 1, true, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            cache.record_auto_blend_frame(base + 2, true, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            cache.record_auto_blend_frame(base + 3, true, true, false),
+            (true, false)
+        );
     }
 
     #[test]

@@ -43,14 +43,22 @@ fn main_vertex(in: VertexInput, instance: Instance) -> VertexOutput {
     return VertexOutput(pos, p, instance.to_r, instance.to_g, instance.to_b, instance.to_a, instance.extra);
 }
 
+// `src`: its color not multiplied by its alpha.
 fn channel(src: vec4<f32>, to: vec4<f32>, extra: f32) -> f32 {
-    return clamp((to.x * src.r / src.a) + (to.y * src.g / src.a) + (to.z * src.b / src.a) + (to.w * src.a) + (extra / 255.0), 0.0, 1.0);
+    return clamp((to.x * src.r) + (to.y * src.g) + (to.z * src.b) + (to.w * src.a) + (extra / 255.0), 0.0, 1.0);
 }
 
 @fragment
 fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // (Nearest, at a texel's center: never a texel of the next slot.)
-    let src = textureSampleLevel(texture, texture_sampler, in.uv, 0.0);
+    var src = textureSampleLevel(texture, texture_sampler, in.uv, 0.0);
+    // Turu: guard `src.a > 0.0` as `color_matrix.wgsl` does; `0.0 / 0.0` is NaN, which `clamp`
+    // may keep (white on Mali Vulkan).
+    if (src.a > 0.0) {
+        src = vec4<f32>(src.rgb / src.a, src.a);
+    } else {
+        src = vec4<f32>(0.0);
+    }
     let color = vec4<f32>(
         channel(src, in.to_r, in.extra.x),
         channel(src, in.to_g, in.extra.y),
