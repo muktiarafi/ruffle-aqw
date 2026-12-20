@@ -603,6 +603,11 @@ impl FilterBatch {
         render_pass.draw_indexed(0..6, 0, 0..count as u32);
     }
 
+    /// Turu: whether blurs are made with running sums (see `super::blur_sums`).
+    pub fn blur_sums(&self, descriptors: &Descriptors) -> bool {
+        self.sums.enabled(descriptors, Channels::All)
+    }
+
     /// What a glow's blur is made with. (`RUFFLE_COLOR_GLOWS`, a file `color-glows` next to
     /// the player: all channels, as before.)
     pub fn glow_channels(&self, descriptors: &Descriptors) -> Channels {

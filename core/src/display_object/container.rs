@@ -534,7 +534,9 @@ pub trait TDisplayObjectContainer<'gc>:
                 let (prev_clip_depth, clip_child) = clip_depth_stack.pop().unwrap();
                 clip_depth = prev_clip_depth;
                 context.commands.deactivate_mask();
+                context.stencil_mask_depth += 1;
                 clip_child.render(context);
+                context.stencil_mask_depth -= 1;
                 context.commands.pop_mask();
             }
             if child.clip_depth() > 0 && child.allow_as_mask() {
@@ -542,7 +544,9 @@ pub trait TDisplayObjectContainer<'gc>:
                 clip_depth_stack.push((clip_depth, child));
                 clip_depth = child.clip_depth();
                 context.commands.push_mask();
+                context.stencil_mask_depth += 1;
                 child.render(context);
+                context.stencil_mask_depth -= 1;
                 context.commands.activate_mask();
             } else if child.visible() || context.commands.drawing_mask() {
                 // Either a normal visible child, or a descendant of a mask object
@@ -555,7 +559,9 @@ pub trait TDisplayObjectContainer<'gc>:
         // Pop any remaining masks.
         for (_, clip_child) in clip_depth_stack.into_iter().rev() {
             context.commands.deactivate_mask();
+            context.stencil_mask_depth += 1;
             clip_child.render(context);
+            context.stencil_mask_depth -= 1;
             context.commands.pop_mask();
         }
     }

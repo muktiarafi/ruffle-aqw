@@ -626,6 +626,14 @@ pub struct RenderContext<'a, 'gc> {
     /// AQW build: what is in the cached pictures on stage, recorded (see `replay::layers`).
     /// `None` where nothing is drawn from it (a snapshot, a check).
     pub layers: Option<Box<crate::display_object::replay::layers::Layers<'gc>>>,
+
+    /// Turu: nesting depth of active stencil-mask draws (preserved across `std::mem::take` of
+    /// `commands` for nested blends so transparent cached children still write stencil geometry).
+    pub stencil_mask_depth: u32,
+
+    /// Turu: nesting depth of enclosing `Alpha`, `Erase`, or `Shader` blends where skipping a
+    /// transparent cached child could drop the blend or alter shader/mask output.
+    pub alpha_or_shader_blend_depth: u32,
 }
 
 impl<'gc> RenderContext<'_, 'gc> {

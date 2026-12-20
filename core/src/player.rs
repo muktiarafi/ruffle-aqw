@@ -2743,6 +2743,8 @@ impl Player {
                 is_offscreen: false,
                 use_bitmap_cache: true,
                 stage,
+                stencil_mask_depth: 0,
+                alpha_or_shader_blend_depth: 0,
             };
 
             // AQW build: shapes this frame draws for the first time are tessellated together,

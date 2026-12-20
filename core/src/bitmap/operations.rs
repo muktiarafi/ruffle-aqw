@@ -1485,6 +1485,11 @@ pub fn draw<'gc>(
         is_offscreen: true,
         use_bitmap_cache: false,
         stage: context.stage,
+        stencil_mask_depth: 0,
+        alpha_or_shader_blend_depth: u32::from(matches!(
+            blend_mode,
+            BlendMode::Alpha | BlendMode::Erase
+        )),
     };
 
     // Make the screen opacity match the opacity of this bitmap
@@ -1583,6 +1588,11 @@ pub fn draw<'gc>(
                 is_offscreen: true,
                 use_bitmap_cache: false,
                 stage: context.stage,
+                stencil_mask_depth: 0,
+                alpha_or_shader_blend_depth: u32::from(matches!(
+                    blend_mode,
+                    BlendMode::Alpha | BlendMode::Erase
+                )),
             };
             // (The clip rectangle is in the bitmap's pixels: larger with the copy.)
             let clip_mat = clip_rect.as_ref().map(|clip_rect| Matrix {

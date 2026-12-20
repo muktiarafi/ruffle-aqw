@@ -1569,6 +1569,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let cache_timer =
             crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::CACHE_DRAWS);
         let mut batch = crate::cache_batch::CacheBatch::default();
+        let sums = self.descriptors.filters.batch.blur_sums(&self.descriptors);
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
             // AQW build: drawn into below (now, batched, or cleared): see `Texture::written`.
@@ -1580,7 +1581,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             );
             // AQW build: batched filter redraws (see `cache_batch`).
             let size = (texture.texture.width(), texture.texture.height());
-            if let Some(signature) = crate::cache_batch::signature(&entry, size.0, size.1) {
+            if let Some(signature) = crate::cache_batch::signature(&entry, size.0, size.1, sums) {
                 batch.add(signature, entry, size);
                 if batch.len() >= 4 * crate::filters::batch::MAX_SLOTS {
                     self.flush_cache_batch(&mut batch);

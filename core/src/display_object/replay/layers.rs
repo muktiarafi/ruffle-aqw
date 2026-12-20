@@ -264,6 +264,8 @@ pub(crate) fn draw<'gc>(object: DisplayObject<'gc>, context: &mut RenderContext<
         is_offscreen: context.is_offscreen,
         use_bitmap_cache: context.use_bitmap_cache,
         stage: context.stage,
+        stencil_mask_depth: context.stencil_mask_depth,
+        alpha_or_shader_blend_depth: context.alpha_or_shader_blend_depth,
     };
     object.render_self(&mut recording);
     let layers = recording.layers.take();
@@ -459,7 +461,7 @@ impl Outline {
         for filter in part.filters.iter().flatten() {
             let mut filter = filter.clone();
             filter.scale(view.a, view.d);
-            bounds = filter.calculate_dest_rect(bounds);
+            bounds = crate::display_object::render_filter_dest_rect(&filter, bounds);
         }
         bounds
     }

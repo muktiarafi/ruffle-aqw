@@ -76,7 +76,13 @@ pub struct Group {
 }
 
 /// The filter chain of `entry` if it can be batched (see the module docs).
-pub fn signature(entry: &BitmapCacheEntry, width: u32, height: u32) -> Option<Signature> {
+/// (`sums`: whether running sums make this card's blurs, see `filters::blur_sums`.)
+pub fn signature(
+    entry: &BitmapCacheEntry,
+    width: u32,
+    height: u32,
+    sums: bool,
+) -> Option<Signature> {
     if !enabled()
         || (entry.filters.is_empty() && !(wide() && width * height <= MAX_PLAIN_PIXELS))
         || entry.clear.a != 0
@@ -88,13 +94,20 @@ pub fn signature(entry: &BitmapCacheEntry, width: u32, height: u32) -> Option<Si
     {
         return None;
     }
+    // Turu: leave large-radius blurs unbatched so they use `BlurFilter::apply`'s multi-scale
+    // downsample path instead of `batch_blur.wgsl`'s full-res O(N) loop. (Running sums cost the
+    // same however wide the blur is.)
+    let too_wide = |blur: &swf::BlurFilter| {
+        crate::filters::blur::should_downsample(blur, width, height)
+            && !(sums && blur.blur_x > swf::Fixed16::ONE && blur.blur_y > swf::Fixed16::ONE)
+    };
     entry
         .filters
         .iter()
         .map(|filter| match filter {
-            Filter::BlurFilter(_) => Some(BLUR),
-            Filter::GlowFilter(_) => Some(GLOW),
-            Filter::DropShadowFilter(_) => Some(SHADOW),
+            Filter::BlurFilter(f) => (!too_wide(f)).then_some(BLUR),
+            Filter::GlowFilter(f) => (!too_wide(&f.inner_blur_filter())).then_some(GLOW),
+            Filter::DropShadowFilter(f) => (!too_wide(&f.inner_blur_filter())).then_some(SHADOW),
             Filter::ColorMatrixFilter(_) if wide() => Some(COLOR_MATRIX),
             _ => None,
         })
@@ -364,5 +377,32 @@ mod tests {
             .map(|group| (group.round, group.entries[0].1))
             .collect();
         assert_eq!(rounds, [(0, (1, 1)), (1, (1, 1)), (2, (2, 2))]);
+    }
+
+    #[test]
+    fn signature_defers_large_blurs_to_multiscale_path() {
+        let filtered = |filter| {
+            let mut entry = entry(&handle(), &[]);
+            entry.filters = vec![filter];
+            entry
+        };
+        let large_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(142.0),
+            blur_y: swf::Fixed16::from_f32(142.0),
+            flags: swf::BlurFilterFlags::from_passes(3),
+        });
+        let entry = filtered(large_blur);
+        assert_eq!(signature(&entry, 512, 512, false), None);
+        // Running sums don't mind a wide blur.
+        assert!(signature(&entry, 512, 512, true).is_some());
+
+        let large_glow = Filter::GlowFilter(swf::GlowFilter {
+            color: swf::Color::WHITE,
+            blur_x: swf::Fixed16::from_f32(64.0),
+            blur_y: swf::Fixed16::from_f32(64.0),
+            strength: swf::Fixed8::ONE,
+            flags: swf::GlowFilterFlags::from_passes(2),
+        });
+        assert_eq!(signature(&filtered(large_glow), 512, 512, false), None);
     }
 }

@@ -668,7 +668,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         if include_own_filters {
             for mut filter in self.filters().iter().cloned() {
                 filter.scale(view_matrix.a, view_matrix.d);
-                bounds = filter.calculate_dest_rect(bounds);
+                bounds = crate::display_object::render_filter_dest_rect(&filter, bounds);
             }
         }
 

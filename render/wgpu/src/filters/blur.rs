@@ -10,6 +10,50 @@ use swf::BlurFilter as BlurFilterArgs;
 use wgpu::util::StagingBelt;
 use wgpu::{BufferSlice, CommandEncoder, RenderPipeline, TextureView};
 
+/// Turu: blur widths above this (in pixels) downsample per axis before running the separable box
+/// blur and bilinear-upsample back (`RUFFLE_NO_FAST_BLUR=1` disables it). At 24 px the full-res
+/// shader only takes 13 texture samples/pixel; at 255 px it takes 128 samples/pixel over huge
+/// textures, stalling desktop and mobile GPUs.
+const FAST_BLUR_THRESHOLD: f32 = 24.0;
+const MIN_DOWNSAMPLED_DIM: u32 = 32;
+
+pub(crate) fn fast_blur_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_NO_FAST_BLUR").is_none())
+}
+
+/// Turu: computes the power-of-two downsample factor (1, 2, 4, or 8) for one axis of a blur pass.
+/// Caps 1-pass box blurs at 4x (sharper box edge) and allows 8x for multi-pass blurs (smooth
+/// tent/cubic B-spline response), while keeping the downsampled dimension >= `MIN_DOWNSAMPLED_DIM`.
+pub(crate) fn axis_downsample_factor(blur: f32, passes: u8, dim: u32) -> u32 {
+    if !fast_blur_enabled() || passes == 0 || dim < MIN_DOWNSAMPLED_DIM * 2 {
+        return 1;
+    }
+    let full = blur.min(255.0);
+    let max_ds = if passes >= 2 { 8 } else { 4 };
+    let mut ds = if full > 120.0 {
+        8
+    } else if full > 56.0 {
+        4
+    } else if full > FAST_BLUR_THRESHOLD {
+        2
+    } else {
+        1
+    }
+    .min(max_ds);
+    while ds > 1 && dim / ds < MIN_DOWNSAMPLED_DIM {
+        ds /= 2;
+    }
+    ds
+}
+
+/// Turu: true when `BlurFilter::apply` will take the multi-scale downsample path for this filter.
+pub(crate) fn should_downsample(filter: &BlurFilterArgs, width: u32, height: u32) -> bool {
+    let passes = filter.num_passes();
+    axis_downsample_factor(filter.blur_x.to_f32(), passes, width) > 1
+        || axis_downsample_factor(filter.blur_y.to_f32(), passes, height) > 1
+}
+
 /// This is a 1:1 match of `struct Filter` in `blur.wgsl`. See that, and the usage below, for more info.
 /// Since WebGL requires 16 byte struct size (alignment), some of these fields (namely m2 and last_weight)
 /// are passed in precomputed, even though they are trivial to get (addition/multiplication by constant).
@@ -214,16 +258,69 @@ impl BlurFilter {
         .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
 
         let source_view = source.texture.create_view(&Default::default());
-        for _ in 0..(filter.num_passes() as usize) {
+
+        // Turu: for large blur radii on full-texture single-sampled sources (all CAB/filter
+        // paths), step down 2x per pass with hardware bilinear filtering, run the separable box
+        // blur at reduced resolution, and bilinear-upsample back. Reduces GPU work by ~64-500x.
+        let num_passes = filter.num_passes();
+        let is_full_texture = source.point == (0, 0)
+            && source.size == (source.texture.width(), source.texture.height());
+        let blur_x = filter.blur_x.to_f32().min(255.0);
+        let blur_y = filter.blur_y.to_f32().min(255.0);
+        let (ds_x, ds_y) = if is_full_texture && sample_count == 1 {
+            (
+                axis_downsample_factor(blur_x, num_passes, source.size.0),
+                axis_downsample_factor(blur_y, num_passes, source.size.1),
+            )
+        } else {
+            (1, 1)
+        };
+        let downsampled = ds_x > 1 || ds_y > 1;
+        // What the blur is made at.
+        let (mut width, mut height) = source.size;
+        let (mut left_x, mut left_y) = (ds_x, ds_y);
+        while left_x > 1 || left_y > 1 {
+            if left_x > 1 {
+                left_x /= 2;
+                width = width.div_ceil(2).max(1);
+            }
+            if left_y > 1 {
+                left_y /= 2;
+                height = height.div_ceil(2).max(1);
+            }
+            let reduced = CommandTarget::new(
+                descriptors,
+                texture_pool,
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                format,
+                sample_count,
+                RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                draw_encoder,
+            );
+            let from = previous
+                .as_ref()
+                .map_or(&source_view, |target: &CommandTarget| target.color_view());
+            Self::blit_linear(
+                descriptors,
+                format,
+                sample_count,
+                &reduced,
+                from,
+                draw_encoder,
+            );
+            previous = Some(reduced);
+        }
+        let strength_x = blur_x * width as f32 / source.size.0 as f32;
+        let strength_y = blur_y * height as f32 / source.size.1 as f32;
+
+        for _ in 0..(num_passes as usize) {
             for i in 0..2 {
                 let horizontal = i % 2 == 0;
-                let strength = if horizontal {
-                    filter.blur_x.to_f32()
-                } else {
-                    filter.blur_y.to_f32()
-                };
-                // Full width of the kernel (left edge to right edge)
-                let full_size = strength.min(255.0);
+                let full_size = if horizontal { strength_x } else { strength_y };
                 if full_size <= 1.0 {
                     // A width of 1 or less is a noop (it'd just sample itself and nothing else)
                     continue;
@@ -252,8 +349,8 @@ impl BlurFilter {
                         descriptors,
                         texture_pool,
                         wgpu::Extent3d {
-                            width: source.size.0,
-                            height: source.size.1,
+                            width,
+                            height,
                             depth_or_array_layers: 1,
                         },
                         format,
@@ -324,7 +421,76 @@ impl BlurFilter {
             }
         }
 
-        previous
+        if !downsampled {
+            return previous;
+        }
+        let output = CommandTarget::new(
+            descriptors,
+            texture_pool,
+            wgpu::Extent3d {
+                width: source.size.0,
+                height: source.size.1,
+                depth_or_array_layers: 1,
+            },
+            format,
+            sample_count,
+            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+            draw_encoder,
+        );
+        Self::blit_linear(
+            descriptors,
+            format,
+            sample_count,
+            &output,
+            previous.as_ref()?.color_view(),
+            draw_encoder,
+        );
+        Some(output)
+    }
+
+    /// Turu: bilinear full-quad copy used for multi-scale blur downsample/upsample steps.
+    fn blit_linear(
+        descriptors: &Descriptors,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        destination: &CommandTarget,
+        source: &TextureView,
+        draw_encoder: &mut CommandEncoder,
+    ) {
+        let copy_bind_group = descriptors
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                layout: &descriptors.bind_layouts.bitmap,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(
+                            descriptors.bitmap_samplers.get_sampler(false, true),
+                        ),
+                    },
+                ],
+                label: create_debug_label!("Blur linear blit bind group").as_deref(),
+            });
+        let pipeline = descriptors.copy_pipeline(format, sample_count);
+        crate::perf_counters::inc(crate::perf_counters::RENDER_PASS);
+        let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: create_debug_label!("Blur linear blit").as_deref(),
+            color_attachments: &[destination.color_attachments()],
+            ..Default::default()
+        });
+        render_pass.set_pipeline(&pipeline);
+        render_pass.set_bind_group(0, destination.globals().bind_group(), &[]);
+        render_pass.set_bind_group(2, &copy_bind_group, &[]);
+        render_pass.set_vertex_buffer(0, descriptors.quad.vertices_pos_uv.slice(..));
+        render_pass.set_index_buffer(
+            descriptors.quad.indices.slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
+        render_pass.draw_indexed(0..6, 0, 0..1);
     }
 
     fn render_with_uniform_buffers(
@@ -375,5 +541,51 @@ impl BlurFilter {
             wgpu::IndexFormat::Uint32,
         );
         render_pass.draw_indexed(0..6, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swf::{BlurFilterFlags, Fixed16};
+
+    #[test]
+    fn axis_downsample_factor_scales_by_blur_passes_and_dim() {
+        // Small blurs stay at full resolution.
+        assert_eq!(axis_downsample_factor(0.0, 3, 1024), 1);
+        assert_eq!(axis_downsample_factor(10.0, 3, 1024), 1);
+        assert_eq!(axis_downsample_factor(24.0, 3, 1024), 1);
+        // Zero passes never downsample.
+        assert_eq!(axis_downsample_factor(255.0, 0, 1024), 1);
+        // Progressive steps for multi-pass blurs.
+        assert_eq!(axis_downsample_factor(32.0, 3, 1024), 2);
+        assert_eq!(axis_downsample_factor(80.0, 3, 1024), 4);
+        assert_eq!(axis_downsample_factor(142.0, 3, 1024), 8);
+        assert_eq!(axis_downsample_factor(255.0, 2, 1024), 8);
+        // 1-pass box blur caps at 4x to keep sharper box edges.
+        assert_eq!(axis_downsample_factor(255.0, 1, 1024), 4);
+        // Never shrinks below MIN_DOWNSAMPLED_DIM.
+        assert_eq!(axis_downsample_factor(255.0, 3, 128), 4);
+        assert_eq!(axis_downsample_factor(255.0, 3, 64), 2);
+        assert_eq!(axis_downsample_factor(255.0, 3, 48), 1);
+    }
+
+    #[test]
+    fn should_downsample_handles_isotropic_and_1d_blurs() {
+        let small = BlurFilterArgs {
+            blur_x: Fixed16::from_f32(12.0),
+            blur_y: Fixed16::from_f32(12.0),
+            flags: BlurFilterFlags::from_passes(3),
+        };
+        assert!(!should_downsample(&small, 512, 512));
+
+        let horizontal = BlurFilterArgs {
+            blur_x: Fixed16::from_f32(128.0),
+            blur_y: Fixed16::from_f32(0.0),
+            flags: BlurFilterFlags::from_passes(3),
+        };
+        assert!(should_downsample(&horizontal, 512, 128));
+        assert_eq!(axis_downsample_factor(0.0, 3, 128), 1);
+        assert_eq!(axis_downsample_factor(128.0, 3, 512), 8);
     }
 }

@@ -2266,6 +2266,10 @@ fn run<'gc>(
                 maskers,
             } => {
                 let saved = context.commands.maskers();
+                let in_mask = *maskers > 0;
+                if in_mask {
+                    context.stencil_mask_depth += 1;
+                }
                 context.commands.set_maskers(*maskers);
                 context.transform_stack.push_absolute(drawn.get(*node));
                 // As a walk does before it draws an object (`pre_render`): its "cache
@@ -2292,6 +2296,9 @@ fn run<'gc>(
                 render_base(island, context, options.clone());
                 context.transform_stack.pop();
                 context.commands.set_maskers(saved);
+                if in_mask {
+                    context.stencil_mask_depth -= 1;
+                }
             }
             Op::Nest {
                 ops,
@@ -2303,7 +2310,25 @@ fn run<'gc>(
                 // As with the main picture, this is a capacity hint only.
                 // A live island may draw more or fewer commands this time.
                 context.commands.commands.reserve_exact(*commands);
+                let in_mask = *maskers > 0;
+                let in_alpha_or_shader = matches!(
+                    mode,
+                    RenderBlendMode::Builtin(swf::BlendMode::Alpha | swf::BlendMode::Erase)
+                        | RenderBlendMode::Shader(_)
+                );
+                if in_mask {
+                    context.stencil_mask_depth += 1;
+                }
+                if in_alpha_or_shader {
+                    context.alpha_or_shader_blend_depth += 1;
+                }
                 let result = run(ops, objects, drawn, context);
+                if in_alpha_or_shader {
+                    context.alpha_or_shader_blend_depth -= 1;
+                }
+                if in_mask {
+                    context.stencil_mask_depth -= 1;
+                }
                 let sub = std::mem::replace(&mut context.commands, outer);
                 result?;
                 if !sub.is_empty() {
