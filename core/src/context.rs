@@ -617,6 +617,14 @@ pub struct RenderContext<'a, 'gc> {
 
     /// AQW build: records the walk for frame interpolation's next pictures (see `replay`).
     pub recorder: Option<&'a mut crate::display_object::replay::Recorder<'gc>>,
+
+    /// Turu: nesting depth of active stencil-mask draws (preserved across `std::mem::take` of
+    /// `commands` for nested blends so transparent cached children still write stencil geometry).
+    pub stencil_mask_depth: u32,
+
+    /// Turu: nesting depth of enclosing `Alpha`, `Erase`, or `Shader` blends where skipping a
+    /// transparent cached child could drop the blend or alter shader/mask output.
+    pub alpha_or_shader_blend_depth: u32,
 }
 
 impl<'gc> RenderContext<'_, 'gc> {

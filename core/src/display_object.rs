@@ -263,6 +263,110 @@ fn is_unsafe_auto_blend(mode: &RenderBlendMode) -> bool {
     )
 }
 
+/// Turu: true when a cached display object's accumulated color transform makes its rendered bitmap
+/// completely transparent (`a == 0` for every pixel in `bitmap.wgsl`) under a blend mode where a
+/// transparent source is a no-op. Skipping cache rebuilds and draws avoids re-filtering invisible
+/// objects (e.g. faded-out cape animations while walking).
+fn is_transparent_cache_skippable(
+    blend_mode: ExtendedBlendMode,
+    color_transform: &ColorTransform,
+) -> bool {
+    color_transform.a_multiply == Fixed8::ZERO
+        && color_transform.a_add == 0
+        && !matches!(
+            blend_mode,
+            ExtendedBlendMode::Alpha | ExtendedBlendMode::Erase | ExtendedBlendMode::Shader
+        )
+}
+
+/// Turu: physical maximum spread (in pixels) of `ruffle_render_wgpu`'s clamped 255-px box blur
+/// kernel, plus a small margin for multi-scale downsample/upsample rounding.
+fn blur_physical_margin_px(blur: swf::Fixed16, passes: u8) -> f64 {
+    let full = blur.to_f64().clamp(0.0, 255.0);
+    if full <= 1.0 || passes == 0 {
+        return 0.0;
+    }
+    let radius = ((full - 1.0) * 0.5).ceil();
+    // +8 px covers up to 8x multi-scale bilinear downsample/upsample rounding.
+    f64::from(passes) * radius + 8.0
+}
+
+fn expand_rect_with_blur(
+    source_rect: Rectangle<Twips>,
+    blur_x: swf::Fixed16,
+    blur_y: swf::Fixed16,
+    passes: u8,
+) -> Rectangle<Twips> {
+    let x = Twips::from_pixels(blur_physical_margin_px(blur_x, passes));
+    let y = Twips::from_pixels(blur_physical_margin_px(blur_y, passes));
+    Rectangle {
+        x_min: source_rect.x_min - x,
+        x_max: source_rect.x_max + x,
+        y_min: source_rect.y_min - y,
+        y_max: source_rect.y_max + y,
+    }
+}
+
+/// Turu: computes the render-cache destination rect for `filter`, intersecting
+/// `Filter::calculate_dest_rect` with the physical maximum reach of `blur.rs`'s 255-px kernel so
+/// large Retina/HiDPI blurs (e.g. `Blur(142, q=3)` scaled 2-3x) do not allocate 3-6 MP textures
+/// full of guaranteed transparent padding. Leaves `swf::BlurFilter::calculate_dest_rect` intact
+/// for AS3 `BitmapData.generateFilterRect`.
+pub(crate) fn render_filter_dest_rect(
+    filter: &Filter,
+    source_rect: Rectangle<Twips>,
+) -> Rectangle<Twips> {
+    let base = filter.calculate_dest_rect(source_rect);
+    if !source_rect.is_valid() || !base.is_valid() {
+        return base;
+    }
+    let tight = match filter {
+        Filter::BlurFilter(f) => {
+            expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes())
+        }
+        Filter::GlowFilter(f) => {
+            expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes())
+        }
+        Filter::DropShadowFilter(f) => {
+            let mut rect = expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes());
+            let distance = f.distance.to_f64();
+            let angle = f.angle.to_f64();
+            let x = Twips::from_pixels(angle.cos() * distance);
+            let y = Twips::from_pixels(angle.sin() * distance);
+            if x < Twips::ZERO {
+                rect.x_min += x;
+            } else {
+                rect.x_max += x;
+            }
+            if y < Twips::ZERO {
+                rect.y_min += y;
+            } else {
+                rect.y_max += y;
+            }
+            rect
+        }
+        Filter::BevelFilter(f) => {
+            let mut rect = expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes());
+            let distance = f.distance.to_f64();
+            let angle = f.angle.to_f64();
+            let x = Twips::from_pixels((angle.cos() * distance).abs());
+            let y = Twips::from_pixels((angle.sin() * distance).abs());
+            rect.x_min -= x;
+            rect.x_max += x;
+            rect.y_min -= y;
+            rect.y_max += y;
+            rect
+        }
+        _ => return base,
+    };
+    Rectangle {
+        x_min: base.x_min.max(tight.x_min),
+        x_max: base.x_max.min(tight.x_max),
+        y_min: base.y_min.max(tight.y_min),
+        y_max: base.y_max.min(tight.y_max),
+    }
+}
+
 fn scan_auto_blend_commands(
     commands: &[ruffle_render::commands::Command],
     mask_stencil_depth: &mut u32,
@@ -1455,8 +1559,35 @@ pub fn render_base<'gc>(
     };
 
     let swf_frame = interp::frame();
+    let entered_alpha_or_shader = original_commands.is_some()
+        && matches!(
+            blend_mode,
+            ExtendedBlendMode::Alpha | ExtendedBlendMode::Erase | ExtendedBlendMode::Shader
+        );
+    if entered_alpha_or_shader {
+        context.alpha_or_shader_blend_depth += 1;
+    }
+    // Turu: if an explicit cached object's accumulated color transform makes its output
+    // completely transparent under a no-op blend mode (outside any stencil-mask draw and outside
+    // any enclosing Alpha/Erase/Shader blend), skip both cache redraw/filtering and drawing it.
+    // Leaving any dirty flag intact ensures it redraws fresh the next time its alpha becomes
+    // non-zero. Internal `auto_blend` caches are excluded so their eligibility/drop lifecycle
+    // runs normally when `color_transform` leaves `IDENTITY`.
+    let skip_transparent_cache = context.use_bitmap_cache
+        && this.is_bitmap_cached()
+        && options.skip_masks
+        && context.stencil_mask_depth == 0
+        && !context.commands.drawing_mask()
+        && context.alpha_or_shader_blend_depth == 0
+        && is_transparent_cache_skippable(
+            blend_mode,
+            &context.transform_stack.transform().color_transform,
+        );
     let mut auto_cache_dropped = false;
-    let cache_info = if context.use_bitmap_cache && this.base().has_render_bitmap_cache() {
+    let cache_info = if !skip_transparent_cache
+        && context.use_bitmap_cache
+        && this.base().has_render_bitmap_cache()
+    {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
         let auto_render_mode_ok = !context.is_offscreen
@@ -1523,7 +1654,7 @@ pub fn render_base<'gc>(
                         for filter in &mut filters {
                             // Scaling is done by *stage view matrix* only, nothing in-between
                             filter.scale(stage_matrix.a, stage_matrix.d);
-                            filter_rect = filter.calculate_dest_rect(filter_rect);
+                            filter_rect = render_filter_dest_rect(filter, filter_rect);
                         }
                         let filter_rect = Rectangle {
                             x_min: filter_rect.x_min.to_pixels().floor() as i32,
@@ -1647,7 +1778,9 @@ pub fn render_base<'gc>(
     };
 
     // We can't hold `cache` (which will hold `base`), so this is split up
-    if let Some(cache_info) = cache_info {
+    if skip_transparent_cache {
+        // Nothing to draw; epilogue balances `original_commands`, `transform_stack`, and `replay`.
+    } else if let Some(cache_info) = cache_info {
         // In order to render an object to a texture, we need to draw its entire bounds.
         // Calculate the offset from tx/ty in order to accommodate any drawings that extend the bounds
         // negatively
@@ -1681,6 +1814,8 @@ pub fn render_base<'gc>(
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
+                stencil_mask_depth: 0,
+                alpha_or_shader_blend_depth: 0,
             };
             // AQW build: the cached objects walked inside this one list it as an ancestor
             // (see `deferred_shapes`).
@@ -1818,6 +1953,10 @@ pub fn render_base<'gc>(
         }
     }
 
+    if entered_alpha_or_shader {
+        context.alpha_or_shader_blend_depth -= 1;
+    }
+
     if let Some(original_commands) = original_commands {
         let nested_ops = if nested {
             context
@@ -1942,7 +2081,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     if let RenderMask::Stencil(m) = mask {
         context.commands.push_mask();
         context.transform_stack.push(&mask_transform);
+        context.stencil_mask_depth += 1;
         m.render_self(context);
+        context.stencil_mask_depth -= 1;
         context.transform_stack.pop();
         context.commands.activate_mask();
     }
@@ -2001,7 +2142,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     if let RenderMask::Stencil(m) = mask {
         context.commands.deactivate_mask();
         context.transform_stack.push(&mask_transform);
+        context.stencil_mask_depth += 1;
         m.render_self(context);
+        context.stencil_mask_depth -= 1;
         context.transform_stack.pop();
         context.commands.pop_mask();
     }
@@ -2177,7 +2320,7 @@ pub trait TDisplayObject<'gc>:
         if include_own_filters {
             for mut filter in self.filters().iter().cloned() {
                 filter.scale(view_matrix.a, view_matrix.d);
-                bounds = filter.calculate_dest_rect(bounds);
+                bounds = render_filter_dest_rect(&filter, bounds);
             }
         }
 
@@ -4909,5 +5052,111 @@ mod auto_blend_cache_tests {
             blend_cmd(swf::BlendMode::Overlay),
         ];
         assert_eq!(analyze_auto_blend_commands(&cmds), (0, false));
+    }
+
+    #[test]
+    fn transparent_cache_skip_respects_alpha_and_blend_mode() {
+        let zero_alpha = ColorTransform {
+            a_multiply: Fixed8::ZERO,
+            a_add: 0,
+            ..ColorTransform::IDENTITY
+        };
+        assert!(is_transparent_cache_skippable(
+            ExtendedBlendMode::Normal,
+            &zero_alpha
+        ));
+        assert!(is_transparent_cache_skippable(
+            ExtendedBlendMode::Add,
+            &zero_alpha
+        ));
+        assert!(is_transparent_cache_skippable(
+            ExtendedBlendMode::Multiply,
+            &zero_alpha
+        ));
+        assert!(!is_transparent_cache_skippable(
+            ExtendedBlendMode::Alpha,
+            &zero_alpha
+        ));
+        assert!(!is_transparent_cache_skippable(
+            ExtendedBlendMode::Erase,
+            &zero_alpha
+        ));
+        assert!(!is_transparent_cache_skippable(
+            ExtendedBlendMode::Shader,
+            &zero_alpha
+        ));
+
+        let non_zero_add = ColorTransform {
+            a_multiply: Fixed8::ZERO,
+            a_add: 1,
+            ..ColorTransform::IDENTITY
+        };
+        assert!(!is_transparent_cache_skippable(
+            ExtendedBlendMode::Normal,
+            &non_zero_add
+        ));
+        assert!(!is_transparent_cache_skippable(
+            ExtendedBlendMode::Normal,
+            &ColorTransform::IDENTITY
+        ));
+    }
+
+    #[test]
+    fn render_filter_dest_rect_tightens_oversized_blur_and_preserves_small_ones() {
+        let src = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels_i32(150),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels_i32(150),
+        };
+        // Scaled Retina Blur(142, 142, q=3) -> blur=283: clamped kernel reach is 3 * 127 + 8 = 389 px
+        // instead of PASS_SCALES[2] * 283 = 764 px per side.
+        let mut big_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(142.0),
+            blur_y: swf::Fixed16::from_f32(142.0),
+            flags: swf::BlurFilterFlags::from_passes(3),
+        });
+        big_blur.scale(2.0, 2.0);
+        let tightened = render_filter_dest_rect(&big_blur, src);
+        assert_eq!(tightened.x_min, Twips::from_pixels_i32(-389));
+        assert_eq!(tightened.x_max, Twips::from_pixels_i32(150 + 389));
+        assert_eq!(tightened.y_min, Twips::from_pixels_i32(-389));
+        assert_eq!(tightened.y_max, Twips::from_pixels_i32(150 + 389));
+
+        // Small blurs stay identical to upstream calculate_dest_rect.
+        let small_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(4.0),
+            blur_y: swf::Fixed16::from_f32(4.0),
+            flags: swf::BlurFilterFlags::from_passes(1),
+        });
+        assert_eq!(
+            render_filter_dest_rect(&small_blur, src),
+            small_blur.calculate_dest_rect(src)
+        );
+
+        // 1D blur avoids expanding the inactive axis.
+        let horizontal_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(100.0),
+            blur_y: swf::Fixed16::from_f32(1.0),
+            flags: swf::BlurFilterFlags::from_passes(3),
+        });
+        let h_rect = render_filter_dest_rect(&horizontal_blur, src);
+        assert_eq!(h_rect.y_min, src.y_min);
+        assert_eq!(h_rect.y_max, src.y_max);
+        assert_eq!(h_rect.x_min, Twips::from_pixels_i32(-(3 * 50 + 8)));
+
+        // DropShadow keeps its distance offset along with tightened blur margin.
+        let shadow = Filter::DropShadowFilter(swf::DropShadowFilter {
+            color: Color::BLACK,
+            blur_x: swf::Fixed16::from_f32(255.0),
+            blur_y: swf::Fixed16::from_f32(255.0),
+            angle: swf::Fixed16::ZERO,
+            distance: swf::Fixed16::from_f32(20.0),
+            strength: Fixed8::ONE,
+            flags: swf::DropShadowFilterFlags::from_passes(3),
+        });
+        let s_rect = render_filter_dest_rect(&shadow, src);
+        assert_eq!(s_rect.x_min, Twips::from_pixels_i32(-389));
+        assert_eq!(s_rect.x_max, Twips::from_pixels_i32(150 + 389 + 20));
     }
 }

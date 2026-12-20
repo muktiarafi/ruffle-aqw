@@ -67,9 +67,19 @@ pub fn signature(entry: &BitmapCacheEntry, width: u32, height: u32) -> Option<Ve
         .filters
         .iter()
         .map(|filter| match filter {
-            Filter::BlurFilter(_) => Some(BLUR),
-            Filter::GlowFilter(_) => Some(GLOW),
-            Filter::DropShadowFilter(_) => Some(SHADOW),
+            // Turu: leave large-radius blurs unbatched so they use `BlurFilter::apply`'s
+            // multi-scale downsample path instead of `batch_blur.wgsl`'s full-res O(N) loop.
+            Filter::BlurFilter(f) => {
+                (!crate::filters::blur::should_downsample(f, width, height)).then_some(BLUR)
+            }
+            Filter::GlowFilter(f) => {
+                (!crate::filters::blur::should_downsample(&f.inner_blur_filter(), width, height))
+                    .then_some(GLOW)
+            }
+            Filter::DropShadowFilter(f) => {
+                (!crate::filters::blur::should_downsample(&f.inner_blur_filter(), width, height))
+                    .then_some(SHADOW)
+            }
             _ => None,
         })
         .collect()
@@ -297,6 +307,29 @@ mod tests {
         });
         assert_eq!(
             signature(&dummy_entry(stage3d_cmds, vec![glow_filter()]), 64, 64),
+            None
+        );
+    }
+
+    #[test]
+    fn signature_defers_large_blurs_to_multiscale_path() {
+        let large_blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(142.0),
+            blur_y: swf::Fixed16::from_f32(142.0),
+            flags: swf::BlurFilterFlags::from_passes(3),
+        });
+        let entry = dummy_entry(CommandList::new(), vec![large_blur]);
+        assert_eq!(signature(&entry, 512, 512), None);
+
+        let large_glow = Filter::GlowFilter(swf::GlowFilter {
+            color: swf::Color::WHITE,
+            blur_x: swf::Fixed16::from_f32(64.0),
+            blur_y: swf::Fixed16::from_f32(64.0),
+            strength: swf::Fixed8::ONE,
+            flags: swf::GlowFilterFlags::from_passes(2),
+        });
+        assert_eq!(
+            signature(&dummy_entry(CommandList::new(), vec![large_glow]), 512, 512),
             None
         );
     }

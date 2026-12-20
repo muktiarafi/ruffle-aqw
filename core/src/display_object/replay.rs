@@ -1746,15 +1746,40 @@ fn run<'gc>(
                 maskers,
             } => {
                 let saved = context.commands.maskers();
+                let in_mask = *maskers > 0;
+                if in_mask {
+                    context.stencil_mask_depth += 1;
+                }
                 context.commands.set_maskers(*maskers);
                 context.transform_stack.push_absolute(drawn.get(*node));
                 render_base(objects[*object as usize], context, options.clone());
                 context.transform_stack.pop();
                 context.commands.set_maskers(saved);
+                if in_mask {
+                    context.stencil_mask_depth -= 1;
+                }
             }
             Op::Nest { ops, mode, maskers } => {
                 let outer = std::mem::take(&mut context.commands);
+                let in_mask = *maskers > 0;
+                let in_alpha_or_shader = matches!(
+                    mode,
+                    RenderBlendMode::Builtin(swf::BlendMode::Alpha | swf::BlendMode::Erase)
+                        | RenderBlendMode::Shader(_)
+                );
+                if in_mask {
+                    context.stencil_mask_depth += 1;
+                }
+                if in_alpha_or_shader {
+                    context.alpha_or_shader_blend_depth += 1;
+                }
                 let result = run(ops, objects, drawn, context);
+                if in_alpha_or_shader {
+                    context.alpha_or_shader_blend_depth -= 1;
+                }
+                if in_mask {
+                    context.stencil_mask_depth -= 1;
+                }
                 let sub = std::mem::replace(&mut context.commands, outer);
                 result?;
                 if !sub.is_empty() {
