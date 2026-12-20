@@ -304,7 +304,7 @@ impl ShapeTessellator {
                 BuffersBuilder::new(&mut self.lyon_mesh, RuffleVertexCtor { color });
             // AQW build: Flash-style edges: the fill's outline moved half a pixel in (out where
             // it lies under another fill), plus a fade across the edge (see `edge_aa`).
-            let centered = match &path {
+            let mut centered = match &path {
                 DrawPath::Fill {
                     commands,
                     winding_rule,
@@ -330,19 +330,36 @@ impl ShapeTessellator {
                 DrawPath::Fill { winding_rule, .. } => {
                     // Larger scales require more precise tessellation to avoid artifacts
                     let tolerance = FillOptions::DEFAULT_TOLERANCE / detail;
-                    // A moved outline is wound so its inside is positive (see `centered_fill`).
-                    let fill_rule = if centered.is_some() {
-                        lyon::path::FillRule::Positive
+                    let centered_res = if let Some(c) = &centered {
+                        // A moved outline is wound so its inside is positive (see `centered_fill`).
+                        let res = self.fill_tess.tessellate_path(
+                            &c.outline,
+                            &FillOptions::default()
+                                .with_fill_rule(lyon::path::FillRule::Positive)
+                                .with_tolerance(tolerance),
+                            &mut buffers_builder,
+                        );
+                        if res.is_ok() {
+                            Some(res)
+                        } else {
+                            // Turu: if tessellating the moved outline fails (e.g. an unrecoverable
+                            // merge vertex under `FillRule::Positive`), fall back to the original
+                            // path and winding rule (`abort_geometry` rolled back `buffers_builder`).
+                            centered = None;
+                            None
+                        }
                     } else {
-                        winding_rule.into()
+                        None
                     };
-                    self.fill_tess.tessellate_path(
-                        centered.as_ref().map_or(&lyon_path, |c| &c.outline),
-                        &FillOptions::default()
-                            .with_fill_rule(fill_rule)
-                            .with_tolerance(tolerance),
-                        &mut buffers_builder,
-                    )
+                    centered_res.unwrap_or_else(|| {
+                        self.fill_tess.tessellate_path(
+                            &lyon_path,
+                            &FillOptions::default()
+                                .with_fill_rule(winding_rule.into())
+                                .with_tolerance(tolerance),
+                            &mut buffers_builder,
+                        )
+                    })
                 }
                 DrawPath::Stroke { style, .. } => {
                     // This calculation ensures that hairline strokes are rendered with
@@ -2934,5 +2951,60 @@ impl StrokeVertexConstructor<Vertex> for RuffleVertexCtor {
             y: vertex.position().y,
             color: self.color,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyon::math::point;
+
+    #[test]
+    fn positive_fill_rule_merge_vertex_recovery_does_not_underflow() {
+        // Construct a path with a negative-winding loop on the left and a positive-winding
+        // M-shape (merge vertex at (15.0, 6.0)) whose outer left edge crosses the negative loop
+        // while the merge vertex is live. With `handle_intersections = false`, the crossing
+        // triggers `recover_from_error` -> `sort_active_edges` -> merge-vertex fixup under
+        // `FillRule::Positive`. Before patching `lyon_tessellation`, `sort_active_edges`
+        // underflowed `idx - 1` to `usize::MAX` and panicked.
+        let mut builder = Path::builder();
+        // Negative-winding rectangle on the left (left edge x=0 has winding -1, right edge x=5 has +1).
+        builder.begin(point(0.0, 0.0));
+        builder.line_to(point(5.0, 0.0));
+        builder.line_to(point(5.0, 20.0));
+        builder.line_to(point(0.0, 20.0));
+        builder.close();
+        // Positive-winding M-shape: merge vertex created at (15.0, 6.0), left outer edge
+        // (10.0, 2.0) -> (2.0, 12.0) crosses x=5 before y=12 so recovery runs while the merge
+        // vertex is active and preceded by the negative loop.
+        builder.begin(point(10.0, 2.0));
+        builder.line_to(point(2.0, 12.0));
+        builder.line_to(point(22.0, 18.0));
+        builder.line_to(point(20.0, 2.0));
+        builder.line_to(point(15.0, 6.0));
+        builder.close();
+        let path = builder.build();
+
+        let mut tess = FillTessellator::new();
+        let mut mesh: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+        let mut out = BuffersBuilder::new(
+            &mut mesh,
+            RuffleVertexCtor {
+                color: swf::Color::WHITE,
+            },
+        );
+        // Must recover cleanly (placing the merge vertex into the positive span) without panicking.
+        let res = tess.tessellate_path(
+            &path,
+            &FillOptions::default()
+                .with_fill_rule(lyon::path::FillRule::Positive)
+                .with_intersections(false),
+            &mut out,
+        );
+        assert!(res.is_ok(), "unexpected tessellation error: {res:?}");
+        assert!(
+            !mesh.indices.is_empty(),
+            "expected non-empty tessellated mesh"
+        );
     }
 }
