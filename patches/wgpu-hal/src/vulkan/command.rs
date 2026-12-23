@@ -6,10 +6,21 @@ use hashbrown::hash_map::Entry;
 
 const ALLOCATION_GRANULARITY: u32 = 16;
 /// Turu (R5): the most free command buffers an encoder keeps after a reset (see `reset_all`).
-/// Raised from 16 to 64 now that R3 caps `CommandAllocator::free_encoders`, avoiding per-frame
+/// Desktop keeps 64 now that R3 caps `CommandAllocator::free_encoders`, avoiding per-frame
 /// `vkFreeCommandBuffers` / `vkAllocateCommandBuffers` churn on steady-state segments while
-/// still freeing oversized spikes.
+/// still freeing oversized spikes. Android stays at 16 because Adreno Vulkan
+/// (`vulkan.adreno.so`) backs command buffers with 64 KB `calloc` blocks in Scudo's secondary
+/// allocator (3 VMAs each), so `64 * 64` retained buffers blew past 30k–43k memory maps and
+/// crashed (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
+#[cfg(target_os = "android")]
+const MAX_FREE_COMMAND_BUFFERS: usize = ALLOCATION_GRANULARITY as usize;
+#[cfg(not(target_os = "android"))]
 const MAX_FREE_COMMAND_BUFFERS: usize = (ALLOCATION_GRANULARITY as usize) * 4;
+/// Turu: on Android, always pass `RELEASE_RESOURCES` and trim Vulkan 1.1+ command pools on
+/// reset so mobile drivers (especially Adreno) release 64 KB command-stream chunks rather than
+/// hoarding them across frames (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
+const RELEASE_POOL_RESOURCES_ON_RESET: bool = cfg!(target_os = "android");
+const TRIM_POOL_ON_RESET: bool = cfg!(target_os = "android");
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -284,11 +295,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 |count| Some(count.saturating_sub(excess)),
             );
         }
-        let flags = if excess > 0 || test.release {
-            vk::CommandPoolResetFlags::RELEASE_RESOURCES
-        } else {
-            vk::CommandPoolResetFlags::default()
-        };
+        let flags = reset_pool_flags(excess > 0, test.release, RELEASE_POOL_RESOURCES_ON_RESET);
         let _ = unsafe { self.device.raw.reset_command_pool(self.raw, flags) };
         if let Some(keep) = test.keep {
             if self.free.len() > keep {
@@ -307,7 +314,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 );
             }
         }
-        if test.trim && self.device.aqw_trim_supported() {
+        if should_trim_pool(
+            test.trim,
+            TRIM_POOL_ON_RESET,
+            self.device.aqw_trim_supported(),
+        ) {
             unsafe {
                 self.device
                     .raw
@@ -1610,10 +1621,54 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 }
 
+fn reset_pool_flags(
+    freed_excess: bool,
+    force_release: bool,
+    platform_release: bool,
+) -> vk::CommandPoolResetFlags {
+    if freed_excess || force_release || platform_release {
+        vk::CommandPoolResetFlags::RELEASE_RESOURCES
+    } else {
+        vk::CommandPoolResetFlags::default()
+    }
+}
+
+fn should_trim_pool(force_trim: bool, platform_trim: bool, trim_supported: bool) -> bool {
+    (force_trim || platform_trim) && trim_supported
+}
+
 #[test]
 fn check_dst_image_layout() {
     assert_eq!(
         conv::derive_image_layout(wgt::TextureUses::COPY_DST, wgt::TextureFormat::Rgba8Unorm),
         DST_IMAGE_LAYOUT
     );
+}
+
+#[test]
+fn reset_pool_flags_releases_on_excess_override_or_platform_default() {
+    assert_eq!(
+        reset_pool_flags(false, false, false),
+        vk::CommandPoolResetFlags::empty()
+    );
+    assert_eq!(
+        reset_pool_flags(true, false, false),
+        vk::CommandPoolResetFlags::RELEASE_RESOURCES
+    );
+    assert_eq!(
+        reset_pool_flags(false, true, false),
+        vk::CommandPoolResetFlags::RELEASE_RESOURCES
+    );
+    assert_eq!(
+        reset_pool_flags(false, false, true),
+        vk::CommandPoolResetFlags::RELEASE_RESOURCES
+    );
+}
+
+#[test]
+fn should_trim_pool_requires_vulkan_1_1_support() {
+    assert!(!should_trim_pool(false, false, true));
+    assert!(!should_trim_pool(true, true, false));
+    assert!(should_trim_pool(true, false, true));
+    assert!(should_trim_pool(false, true, true));
 }

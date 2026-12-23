@@ -914,6 +914,12 @@ pub(crate) fn catch_out_of_memory<R>(device: &wgpu::Device, f: impl FnOnce() -> 
     (result, out_of_memory)
 }
 
+/// Turu (R3): pooled free command encoders retained after `release_gpu_memory` trims under
+/// memory pressure. On Android the steady-state cap is already 16, so trim down to 4 to destroy
+/// excess `VkCommandPool`s when memory or VMA counts climb (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
+#[cfg(not(target_family = "wasm"))]
+const TRIM_FREE_ENCODERS: usize = if cfg!(target_os = "android") { 4 } else { 16 };
+
 /// AQW build: after dropping textures to make room, waits until the GPU is done with them so
 /// their memory is really released (including resources only kept alive by finished command
 /// buffers waiting on wgpu's background drop thread).
@@ -931,7 +937,7 @@ pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
         // ID3D12CommandAllocator) on memory pressure / Free Memory Now. Safe even while `GL_HELD`
         // is true because `gles::CommandEncoder::drop` clears CPU-side buffers without locking the
         // GL context.
-        wgpu_core::aqw_trim_command_encoders(16);
+        wgpu_core::aqw_trim_command_encoders(TRIM_FREE_ENCODERS);
     }
 }
 
