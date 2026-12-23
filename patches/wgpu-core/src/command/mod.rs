@@ -756,7 +756,7 @@ impl InnerCommandEncoder {
     }
 
     /// AQW build: lets the hal backend combine this encoder's finished command buffers into
-    /// fewer (see `hal::CommandEncoder::merge_command_buffers`; only D3D12 does). The encoder
+    /// fewer (see `hal::CommandEncoder::merge_command_buffers`; D3D12 and Vulkan do). The encoder
     /// must be closed.
     pub(crate) fn merge(&mut self) -> Result<(), DeviceError> {
         debug_assert!(!self.is_open);
@@ -814,6 +814,15 @@ impl InnerCommandEncoder {
             self.is_open = true;
         }
 
+        Ok(self.raw.as_mut())
+    }
+
+    /// Turu: like [`Self::open`], and promotes deferred-recording backends (Vulkan) to a native
+    /// command buffer before exposing the HAL encoder via `as_hal_mut`.
+    pub(crate) fn open_native(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        self.open()?;
+        unsafe { self.raw.ensure_native_encoding() }
+            .map_err(|e| self.device.handle_hal_error(e))?;
         Ok(self.raw.as_mut())
     }
 

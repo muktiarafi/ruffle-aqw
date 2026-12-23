@@ -1636,9 +1636,9 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// AQW build: called by wgpu-core with a command buffer's finished hal command buffers, in
     /// submission order, before they are submitted (and also when encoding finishes, so the
     /// work can happen on the encoding thread). A backend may combine them into fewer command
-    /// buffers that run the same commands in the same order. Only D3D12 does (it records
-    /// instead of opening a real command list per render pass); the default keeps them as they
-    /// are.
+    /// buffers that run the same commands in the same order. D3D12 and Vulkan do (they record
+    /// into compact ops instead of opening a native command list/buffer per render pass); the
+    /// default keeps them as they are.
     ///
     /// # Safety
     ///
@@ -1649,6 +1649,16 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
         command_buffers: &mut Vec<<Self::A as Api>::CommandBuffer>,
     ) -> Result<(), DeviceError> {
         let _ = command_buffers;
+        Ok(())
+    }
+
+    /// Turu: ensures an open command encoder is backed by a live native command buffer/list
+    /// rather than deferred recorded ops (used before exposing the encoder via `as_hal_mut`).
+    ///
+    /// # Safety
+    ///
+    /// This `CommandEncoder` must be in the "recording" state.
+    unsafe fn ensure_native_encoding(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
 

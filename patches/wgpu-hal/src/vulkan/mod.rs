@@ -31,6 +31,7 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+mod record;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -1055,6 +1056,16 @@ struct TempTextureViewKey {
     depth_slice: u32,
 }
 
+/// Turu: active encoding target for [`CommandEncoder`].
+enum ActiveEncoder {
+    Closed,
+    Recorded(record::Recorder),
+    Native(vk::CommandBuffer),
+    /// Deferred error from promoting `Recorded -> Native` inside an infallible
+    /// `CommandEncoder` trait method; surfaced by `end_encoding`.
+    Failed(crate::DeviceError),
+}
+
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
@@ -1065,13 +1076,14 @@ pub struct CommandEncoder {
     /// (0: none yet); shared with the pool's command buffers, which `Queue::submit` sees.
     aqw_submitted: Arc<core::sync::atomic::AtomicU64>,
 
-    /// The current command buffer, if `self` is in the ["recording"]
-    /// state.
+    /// The current command buffer (recorded ops or native `VkCommandBuffer`), if `self` is in
+    /// the ["recording"] state.
     ///
     /// ["recording"]: crate::CommandEncoder
-    ///
-    /// If non-`null`, the buffer is in the Vulkan "recording" state.
-    active: vk::CommandBuffer,
+    active: ActiveEncoder,
+
+    /// Turu: recycled [`record::RecordedOps`] buffers for reuse across passes.
+    free_ops: Vec<record::RecordedOps>,
 
     /// What kind of pass we are currently within: compute or render.
     bind_point: vk::PipelineBindPoint,
@@ -1125,10 +1137,13 @@ impl Drop for CommandEncoder {
         }
         // AQW build: (the count for the perf log; buffers still out with a submission at
         // this moment stay counted, which only happens when the device goes.)
+        let active_native = usize::from(matches!(self.active, ActiveEncoder::Native(_)));
         let _ = crate::AQW_COMMAND_BUFFERS.try_update(
             core::sync::atomic::Ordering::Relaxed,
             core::sync::atomic::Ordering::Relaxed,
-            |count| Some(count.saturating_sub(self.free.len() + self.discarded.len())),
+            |count| {
+                Some(count.saturating_sub(self.free.len() + self.discarded.len() + active_native))
+            },
         );
 
         for (_, fb) in self.framebuffers.drain() {
@@ -1147,8 +1162,19 @@ impl CommandEncoder {
     /// # Safety
     ///
     /// - The command buffer handle must not be manually destroyed
+    /// - When the encoder is open in deferred-recording mode, callers must promote it to a native
+    ///   command buffer via [`crate::CommandEncoder::ensure_native_encoding`] first.
     pub unsafe fn raw_handle(&self) -> vk::CommandBuffer {
-        self.active
+        match self.active {
+            ActiveEncoder::Native(raw) => raw,
+            ActiveEncoder::Closed | ActiveEncoder::Failed(_) => vk::CommandBuffer::null(),
+            ActiveEncoder::Recorded(_) => {
+                panic!(
+                    "Vulkan CommandEncoder::raw_handle called while in Recorded mode; \
+                     call ensure_native_encoding() first"
+                )
+            }
+        }
     }
 }
 
@@ -1161,8 +1187,14 @@ impl fmt::Debug for CommandEncoder {
 }
 
 #[derive(Debug)]
+enum CommandBufferRaw {
+    Recorded(record::RecordedOps),
+    Native(vk::CommandBuffer),
+}
+
+#[derive(Debug)]
 pub struct CommandBuffer {
-    raw: vk::CommandBuffer,
+    raw: CommandBufferRaw,
     /// AQW build: its pool's `CommandEncoder::aqw_submitted`.
     aqw_submitted: Arc<core::sync::atomic::AtomicU64>,
 }
@@ -1404,6 +1436,18 @@ impl crate::Queue for Queue {
     ) -> Result<(), crate::DeviceError> {
         let mut fence_raw = vk::Fence::null();
 
+        // Turu: validate and collect native command buffers before mutating semaphore/fence state.
+        let mut vk_cmd_buffers_vec = Vec::with_capacity(command_buffers.len());
+        for cmd in command_buffers {
+            match &cmd.raw {
+                CommandBufferRaw::Native(raw) => vk_cmd_buffers_vec.push(*raw),
+                CommandBufferRaw::Recorded(_) => {
+                    log::error!("AQW: a recorded Vulkan command buffer was submitted unmerged");
+                    return Err(crate::DeviceError::Unexpected);
+                }
+            }
+        }
+
         // AQW build: each command buffer's pool notes the submission it goes out with, and
         // the device the semaphore that tells which submissions are finished (see
         // `CommandEncoder::reset_all`).
@@ -1509,11 +1553,6 @@ impl crate::Queue for Queue {
             }
         }
 
-        let vk_cmd_buffers = command_buffers
-            .iter()
-            .map(|cmd| cmd.raw)
-            .collect::<Vec<_>>();
-
         // AQW build of Ruffle: AMD's Vulkan driver fails `vkQueueSubmit` with out-of-memory when one
         // submission holds thousands of command buffers (a crowded room's first frame: ~1,700
         // render passes, each its own command buffer plus a barrier one = 3,389), while NVIDIA
@@ -1522,7 +1561,7 @@ impl crate::Queue for Queue {
         // everything. Commands on one queue keep submission order across submits, so the GPU does
         // exactly the same work in the same order.
         const MAX_COMMAND_BUFFERS_PER_SUBMIT: usize = 512;
-        let mut vk_cmd_buffers = &vk_cmd_buffers[..];
+        let mut vk_cmd_buffers = &vk_cmd_buffers_vec[..];
         if vk_cmd_buffers.len() > MAX_COMMAND_BUFFERS_PER_SUBMIT {
             let mut no_signal = SemaphoreList::new(SemaphoreListMode::Signal);
             let mut no_wait = SemaphoreList::new(SemaphoreListMode::Wait);

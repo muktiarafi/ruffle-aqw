@@ -1,27 +1,54 @@
-use super::conv;
+use super::{conv, record, ActiveEncoder, CommandBufferRaw};
+use alloc::{ffi::CString, vec::Vec};
 use arrayvec::ArrayVec;
 use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
+const ALLOCATION_GRANULARITY_MERGED: u32 = 4;
+const ALLOCATION_GRANULARITY_UNMERGED: u32 = 16;
+
+fn merge_enabled_from_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v.is_empty() || v == "0")
+}
+
+/// Turu: merges consecutive recorded Vulkan command buffers into a single `VkCommandBuffer`
+/// per segment in `CommandEncoder::merge_command_buffers` (see `vulkan::record`). Set
+/// `RUFFLE_VK_NO_MERGE=1` to record directly into native `VkCommandBuffer`s for A/B testing.
+fn merge_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| merge_enabled_from_env(std::env::var_os("RUFFLE_VK_NO_MERGE").as_deref()))
+}
+
+fn allocation_granularity(merged: bool) -> u32 {
+    if merged {
+        ALLOCATION_GRANULARITY_MERGED
+    } else {
+        ALLOCATION_GRANULARITY_UNMERGED
+    }
+}
+
 /// Turu (R5): the most free command buffers an encoder keeps after a reset (see `reset_all`).
-/// Desktop keeps 64 now that R3 caps `CommandAllocator::free_encoders`, avoiding per-frame
-/// `vkFreeCommandBuffers` / `vkAllocateCommandBuffers` churn on steady-state segments while
-/// still freeing oversized spikes. Android stays at 16 because Adreno Vulkan
-/// (`vulkan.adreno.so`) backs command buffers with 64 KB `calloc` blocks in Scudo's secondary
-/// allocator (3 VMAs each), so `64 * 64` retained buffers blew past 30k–43k memory maps and
-/// crashed (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
-#[cfg(target_os = "android")]
-const MAX_FREE_COMMAND_BUFFERS: usize = ALLOCATION_GRANULARITY as usize;
-#[cfg(not(target_os = "android"))]
-const MAX_FREE_COMMAND_BUFFERS: usize = (ALLOCATION_GRANULARITY as usize) * 4;
+/// When command-buffer merging is active, a segment uses 1–3 `VkCommandBuffer`s instead of
+/// 50–98, so Android keeps 4 (`16 encoders * 4 = 64` max) and desktop keeps 8. Under
+/// `RUFFLE_VK_NO_MERGE=1`, Android keeps 16 (avoiding Adreno's Scudo-secondary VMA cliff from
+/// `TURU-ANDROID-1G` / `TURU-ANDROID-1H`) and desktop keeps 64.
+fn max_free_command_buffers(merged: bool, is_android: bool) -> usize {
+    match (merged, is_android) {
+        (true, true) => ALLOCATION_GRANULARITY_MERGED as usize,
+        (true, false) => (ALLOCATION_GRANULARITY_MERGED as usize) * 2,
+        (false, true) => ALLOCATION_GRANULARITY_UNMERGED as usize,
+        (false, false) => (ALLOCATION_GRANULARITY_UNMERGED as usize) * 4,
+    }
+}
+
 /// Turu: on Android, always pass `RELEASE_RESOURCES` and trim Vulkan 1.1+ command pools on
 /// reset so mobile drivers (especially Adreno) release 64 KB command-stream chunks rather than
 /// hoarding them across frames (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
 const RELEASE_POOL_RESOURCES_ON_RESET: bool = cfg!(target_os = "android");
 const TRIM_POOL_ON_RESET: bool = cfg!(target_os = "android");
-const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+pub(super) const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
     fn map_buffer_copies<T>(&self, regions: T) -> impl Iterator<Item = vk::BufferImageCopy>
@@ -55,15 +82,120 @@ impl super::Texture {
 }
 
 impl super::CommandEncoder {
+    /// Turu: keeps a few small emptied [`record::RecordedOps`] buffers for reuse across passes.
+    fn recycle_ops(&mut self, mut ops: record::RecordedOps) {
+        const KEEP: usize = 4;
+        if self.free_ops.len() < KEEP && ops.can_recycle() {
+            ops.clear();
+            self.free_ops.push(ops);
+        }
+    }
+
+    /// Allocates (if needed) and begins a native `VkCommandBuffer` in `ONE_TIME_SUBMIT` mode.
+    fn begin_native_encoding(
+        &mut self,
+        label: crate::Label,
+    ) -> Result<vk::CommandBuffer, crate::DeviceError> {
+        if self.free.is_empty() {
+            let granularity = allocation_granularity(merge_enabled());
+            let vk_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.raw)
+                .command_buffer_count(granularity);
+            // SAFETY: `self.raw` is a valid command pool owned by `self.device`.
+            let cmd_buf_vec = unsafe {
+                self.device
+                    .raw
+                    .allocate_command_buffers(&vk_info)
+                    .map_err(super::map_host_device_oom_err)?
+            };
+            // AQW build: counted for the perf log once allocation succeeds.
+            crate::AQW_COMMAND_BUFFERS
+                .fetch_add(cmd_buf_vec.len(), core::sync::atomic::Ordering::Relaxed);
+            self.free.extend(cmd_buf_vec);
+        }
+        let raw = self.free.pop().expect("free command buffers non-empty");
+
+        // Set the name unconditionally, since there might be a
+        // previous name assigned to this.
+        // SAFETY: `raw` is a valid command buffer owned by `self.device`.
+        unsafe { self.device.set_object_name(raw, label.unwrap_or_default()) };
+
+        let vk_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `raw` is in the initial state.
+        if let Err(err) = unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) } {
+            self.discarded.push(raw);
+            return Err(super::map_host_device_oom_err(err));
+        }
+
+        Ok(raw)
+    }
+
+    /// Ends recording on a native `VkCommandBuffer`, preserving its handle in `self.discarded`
+    /// if `vkEndCommandBuffer` fails.
+    fn end_native_encoding(&mut self, raw: vk::CommandBuffer) -> Result<(), crate::DeviceError> {
+        // SAFETY: `raw` is in the recording state.
+        if let Err(err) = unsafe { self.device.raw.end_command_buffer(raw) } {
+            self.discarded.push(raw);
+            // We don't use VK_KHR_video_encode_queue
+            // VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR
+            return Err(super::map_host_device_oom_err(err));
+        }
+        Ok(())
+    }
+
+    /// Turu: promotes an active `Recorded` encoder to a live `Native` `VkCommandBuffer`, replaying
+    /// any ops recorded so far in order. On failure, records `ActiveEncoder::Failed(err)` so
+    /// subsequent commands become no-ops and `end_encoding` surfaces the error instead of
+    /// submitting an incomplete command buffer.
+    fn ensure_native(&mut self) -> Result<vk::CommandBuffer, crate::DeviceError> {
+        match mem::replace(&mut self.active, ActiveEncoder::Closed) {
+            ActiveEncoder::Native(raw) => {
+                self.active = ActiveEncoder::Native(raw);
+                Ok(raw)
+            }
+            ActiveEncoder::Recorded(recorder) => {
+                let ops = recorder.into_ops();
+                match self.begin_native_encoding(None) {
+                    Ok(raw) => {
+                        let mut state = record::ReplayState::default();
+                        // SAFETY: `raw` was just begun on `self.device` and handles are valid.
+                        unsafe { record::replay(&ops, &self.device, raw, &mut state) };
+                        self.recycle_ops(ops);
+                        self.active = ActiveEncoder::Native(raw);
+                        Ok(raw)
+                    }
+                    Err(err) => {
+                        self.recycle_ops(ops);
+                        self.active = ActiveEncoder::Failed(err.clone());
+                        Err(err)
+                    }
+                }
+            }
+            ActiveEncoder::Failed(err) => {
+                self.active = ActiveEncoder::Failed(err.clone());
+                Err(err)
+            }
+            ActiveEncoder::Closed => {
+                unreachable!("ensure_native called on closed Vulkan CommandEncoder")
+            }
+        }
+    }
+
     fn write_pass_end_timestamp_if_requested(&mut self) {
         if let Some((query_set, index)) = self.end_of_pass_timer_query.take() {
-            unsafe {
-                self.device.raw.cmd_write_timestamp(
-                    self.active,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    query_set,
-                    index,
-                );
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => rec.write_timestamp(query_set, index),
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device.raw.cmd_write_timestamp(
+                        *raw,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        query_set,
+                        index,
+                    );
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
             }
         }
     }
@@ -136,51 +268,31 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        if self.free.is_empty() {
-            // AQW build: counted for the perf log.
-            crate::AQW_COMMAND_BUFFERS.fetch_add(
-                ALLOCATION_GRANULARITY as usize,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            let vk_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
-            let cmd_buf_vec = unsafe {
-                self.device
-                    .raw
-                    .allocate_command_buffers(&vk_info)
-                    .map_err(super::map_host_device_oom_err)?
-            };
-            self.free.extend(cmd_buf_vec);
-        }
-        let raw = self.free.pop().unwrap();
-
-        // Set the name unconditionally, since there might be a
-        // previous name assigned to this.
-        unsafe { self.device.set_object_name(raw, label.unwrap_or_default()) };
-
         // Reset some state in case the last renderpass was never ended.
         self.rpass_debug_marker_active = false;
         self.end_of_pass_timer_query = None;
 
-        let vk_info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) }
-            .map_err(super::map_host_device_oom_err)?;
-        self.active = raw;
+        if merge_enabled() {
+            let ops = self.free_ops.pop().unwrap_or_default();
+            self.active = ActiveEncoder::Recorded(record::Recorder::new(ops));
+        } else {
+            let raw = self.begin_native_encoding(label)?;
+            self.active = ActiveEncoder::Native(raw);
+        }
 
         Ok(())
     }
 
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
-        let raw = self.active;
-        self.active = vk::CommandBuffer::null();
-        unsafe { self.device.raw.end_command_buffer(raw) }.map_err(map_err)?;
-        fn map_err(err: vk::Result) -> crate::DeviceError {
-            // We don't use VK_KHR_video_encode_queue
-            // VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR
-            super::map_host_device_oom_err(err)
-        }
+        let raw = match mem::replace(&mut self.active, ActiveEncoder::Closed) {
+            ActiveEncoder::Recorded(recorder) => CommandBufferRaw::Recorded(recorder.into_ops()),
+            ActiveEncoder::Native(raw) => {
+                self.end_native_encoding(raw)?;
+                CommandBufferRaw::Native(raw)
+            }
+            ActiveEncoder::Failed(err) => return Err(err),
+            ActiveEncoder::Closed => unreachable!("end_encoding called on closed CommandEncoder"),
+        };
         Ok(super::CommandBuffer {
             raw,
             aqw_submitted: alloc::sync::Arc::clone(&self.aqw_submitted),
@@ -188,13 +300,99 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn discard_encoding(&mut self) {
-        // Safe use requires this is not called in the "closed" state, so the buffer
-        // shouldn't be null. Assert this to make sure we're not pushing null
-        // buffers to the discard pile.
-        assert_ne!(self.active, vk::CommandBuffer::null());
+        match mem::replace(&mut self.active, ActiveEncoder::Closed) {
+            ActiveEncoder::Recorded(recorder) => self.recycle_ops(recorder.into_ops()),
+            ActiveEncoder::Native(raw) => {
+                assert_ne!(raw, vk::CommandBuffer::null());
+                self.discarded.push(raw);
+            }
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => {
+                panic!("discard_encoding called on closed Vulkan CommandEncoder");
+            }
+        }
+    }
 
-        self.discarded.push(self.active);
-        self.active = vk::CommandBuffer::null();
+    unsafe fn ensure_native_encoding(&mut self) -> Result<(), crate::DeviceError> {
+        self.ensure_native().map(|_| ())
+    }
+
+    const MERGES_COMMAND_BUFFERS: bool = true;
+
+    unsafe fn merge_command_buffers(
+        &mut self,
+        command_buffers: &mut Vec<super::CommandBuffer>,
+    ) -> Result<(), crate::DeviceError> {
+        if !command_buffers
+            .iter()
+            .any(|cb| matches!(cb.raw, CommandBufferRaw::Recorded(_)))
+        {
+            return Ok(());
+        }
+
+        let mut merged: smallvec::SmallVec<[super::CommandBuffer; 4]> = smallvec::SmallVec::new();
+        let mut open: Option<(vk::CommandBuffer, record::ReplayState)> = None;
+        let mut iter = command_buffers.drain(..);
+        let result: Result<(), crate::DeviceError> = (|| {
+            for cmd_buf in &mut iter {
+                match cmd_buf.raw {
+                    CommandBufferRaw::Recorded(ops) => {
+                        // Elide empty recorded buffers (e.g. empty `(wgpu internal) Transit`)
+                        // without allocating a `VkCommandBuffer`.
+                        if ops.is_empty() {
+                            self.recycle_ops(ops);
+                            continue;
+                        }
+                        if open.is_none() {
+                            let raw = self.begin_native_encoding(None)?;
+                            open = Some((raw, record::ReplayState::default()));
+                        }
+                        let (raw, state) = open.as_mut().expect("open command buffer initialized");
+                        // SAFETY: `raw` is recording on `self.device` and handles stay alive via
+                        // `wgpu-core`'s command trackers until GPU execution completes.
+                        unsafe { record::replay(&ops, &self.device, *raw, state) };
+                        self.recycle_ops(ops);
+                    }
+                    CommandBufferRaw::Native(raw) => {
+                        if let Some((open_raw, _)) = open.take() {
+                            if let Err(err) = self.end_native_encoding(open_raw) {
+                                merged.push(super::CommandBuffer {
+                                    raw: CommandBufferRaw::Native(raw),
+                                    aqw_submitted: cmd_buf.aqw_submitted,
+                                });
+                                return Err(err);
+                            }
+                            merged.push(super::CommandBuffer {
+                                raw: CommandBufferRaw::Native(open_raw),
+                                aqw_submitted: alloc::sync::Arc::clone(&self.aqw_submitted),
+                            });
+                        }
+                        merged.push(super::CommandBuffer {
+                            raw: CommandBufferRaw::Native(raw),
+                            aqw_submitted: cmd_buf.aqw_submitted,
+                        });
+                    }
+                }
+            }
+            if let Some((open_raw, _)) = open.take() {
+                self.end_native_encoding(open_raw)?;
+                merged.push(super::CommandBuffer {
+                    raw: CommandBufferRaw::Native(open_raw),
+                    aqw_submitted: alloc::sync::Arc::clone(&self.aqw_submitted),
+                });
+            }
+            Ok(())
+        })();
+
+        // Recover any remaining un-drained buffers and open native handle on error so `reset_all`
+        // reclaims every `VkCommandBuffer` without handle or `AQW_COMMAND_BUFFERS` leaks.
+        if let Some((open_raw, _)) = open.take() {
+            self.discarded.push(open_raw);
+        }
+        let mut remaining: smallvec::SmallVec<[super::CommandBuffer; 4]> = iter.collect();
+        command_buffers.extend(merged);
+        command_buffers.extend(remaining.drain(..));
+        result
     }
 
     unsafe fn reset_all<I>(&mut self, cmd_bufs: I)
@@ -202,8 +400,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
-        self.free
-            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
+        for cmd_buf in cmd_bufs {
+            match cmd_buf.raw {
+                CommandBufferRaw::Native(raw) => self.free.push(raw),
+                CommandBufferRaw::Recorded(ops) => self.recycle_ops(ops),
+            }
+        }
         self.free.append(&mut self.discarded);
         // Delete framebuffers from the framebuffer cache
         for (_, framebuffer) in self.framebuffers.drain() {
@@ -279,16 +481,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // the pool's memory is released to the driver with the reset. (The Android emulator's
         // driver still keeps a 1 MB stream per command buffer it ever had recording at once.)
         // Everything here is done executing (`reset_all`'s contract).
-        let excess = self.free.len().saturating_sub(MAX_FREE_COMMAND_BUFFERS);
+        let max_free = max_free_command_buffers(merge_enabled(), cfg!(target_os = "android"));
+        let excess = self.free.len().saturating_sub(max_free);
         // (On by default, before Mugetsu's switches, which stay as they are.)
         if excess > 0 {
             // Turu (R5): slice + truncate avoids allocating a temporary `Vec` via `split_off`.
             unsafe {
                 self.device
                     .raw
-                    .free_command_buffers(self.raw, &self.free[MAX_FREE_COMMAND_BUFFERS..])
+                    .free_command_buffers(self.raw, &self.free[max_free..])
             };
-            self.free.truncate(MAX_FREE_COMMAND_BUFFERS);
+            self.free.truncate(max_free);
             let _ = crate::AQW_COMMAND_BUFFERS.try_update(
                 core::sync::atomic::Ordering::Relaxed,
                 core::sync::atomic::Ordering::Relaxed,
@@ -353,17 +556,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
-            unsafe {
-                self.device.raw.cmd_pipeline_barrier(
-                    self.active,
-                    src_stages,
-                    dst_stages,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    vk_barriers,
-                    &[],
-                )
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.pipeline_buffer_barriers(src_stages, dst_stages, vk_barriers);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device.raw.cmd_pipeline_barrier(
+                        *raw,
+                        src_stages,
+                        dst_stages,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        vk_barriers,
+                        &[],
+                    )
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
 
@@ -401,17 +611,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
-            unsafe {
-                self.device.raw.cmd_pipeline_barrier(
-                    self.active,
-                    src_stages,
-                    dst_stages,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    vk_barriers,
-                )
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.pipeline_image_barriers(src_stages, dst_stages, vk_barriers);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device.raw.cmd_pipeline_barrier(
+                        *raw,
+                        src_stages,
+                        dst_stages,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        vk_barriers,
+                    )
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
 
@@ -424,35 +641,42 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             let rounded_start = wgt::math::align_to(range.start, 16);
             let prefix_size = rounded_start - range.start;
-
-            unsafe {
-                self.device.raw.cmd_fill_buffer(
-                    self.active,
-                    buffer.raw,
-                    range.start,
-                    prefix_size,
-                    0,
-                )
-            };
-
             // This will never be zero, as rounding can only add up to 12 bytes, and the total size is 4096.
             let suffix_size = range.end - rounded_start;
 
-            unsafe {
-                self.device.raw.cmd_fill_buffer(
-                    self.active,
-                    buffer.raw,
-                    rounded_start,
-                    suffix_size,
-                    0,
-                )
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.fill_buffer(buffer.raw, range.start, prefix_size);
+                    rec.fill_buffer(buffer.raw, rounded_start, suffix_size);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device
+                        .raw
+                        .cmd_fill_buffer(*raw, buffer.raw, range.start, prefix_size, 0);
+                    self.device.raw.cmd_fill_buffer(
+                        *raw,
+                        buffer.raw,
+                        rounded_start,
+                        suffix_size,
+                        0,
+                    );
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         } else {
-            unsafe {
-                self.device
-                    .raw
-                    .cmd_fill_buffer(self.active, buffer.raw, range.start, range_size, 0)
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.fill_buffer(buffer.raw, range.start, range_size);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device
+                        .raw
+                        .cmd_fill_buffer(*raw, buffer.raw, range.start, range_size, 0);
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
 
@@ -470,14 +694,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
             size: r.size.get(),
         });
 
-        unsafe {
-            self.device.raw.cmd_copy_buffer(
-                self.active,
-                src.raw,
-                dst.raw,
-                &smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.copy_buffer(src.raw, dst.raw, vk_regions_iter);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_copy_buffer(
+                    *raw,
+                    src.raw,
+                    dst.raw,
+                    &smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn copy_texture_to_texture<T>(
@@ -507,16 +738,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         });
 
-        unsafe {
-            self.device.raw.cmd_copy_image(
-                self.active,
-                src.raw,
-                src_layout,
-                dst.raw,
-                DST_IMAGE_LAYOUT,
-                &smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.copy_image(
+                    src.raw,
+                    src_layout,
+                    dst.raw,
+                    DST_IMAGE_LAYOUT,
+                    vk_regions_iter,
+                );
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_copy_image(
+                    *raw,
+                    src.raw,
+                    src_layout,
+                    dst.raw,
+                    DST_IMAGE_LAYOUT,
+                    &smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn copy_buffer_to_texture<T>(
@@ -529,15 +773,22 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         let vk_regions_iter = dst.map_buffer_copies(regions);
 
-        unsafe {
-            self.device.raw.cmd_copy_buffer_to_image(
-                self.active,
-                src.raw,
-                dst.raw,
-                DST_IMAGE_LAYOUT,
-                &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.copy_buffer_to_image(src.raw, dst.raw, vk_regions_iter);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_copy_buffer_to_image(
+                    *raw,
+                    src.raw,
+                    dst.raw,
+                    DST_IMAGE_LAYOUT,
+                    &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn copy_texture_to_buffer<T>(
@@ -552,45 +803,76 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let src_layout = conv::derive_image_layout(src_usage, src.format);
         let vk_regions_iter = src.map_buffer_copies(regions);
 
-        unsafe {
-            self.device.raw.cmd_copy_image_to_buffer(
-                self.active,
-                src.raw,
-                src_layout,
-                dst.raw,
-                &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.copy_image_to_buffer(src.raw, src_layout, dst.raw, vk_regions_iter);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_copy_image_to_buffer(
+                    *raw,
+                    src.raw,
+                    src_layout,
+                    dst.raw,
+                    &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
-        unsafe {
-            self.device.raw.cmd_begin_query(
-                self.active,
-                set.raw,
-                index,
-                vk::QueryControlFlags::empty(),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.begin_query(set.raw, index),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_begin_query(
+                    *raw,
+                    set.raw,
+                    index,
+                    vk::QueryControlFlags::empty(),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn end_query(&mut self, set: &super::QuerySet, index: u32) {
-        unsafe { self.device.raw.cmd_end_query(self.active, set.raw, index) };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.end_query(set.raw, index),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_end_query(*raw, set.raw, index)
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
-        unsafe {
-            self.device.raw.cmd_write_timestamp(
-                self.active,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                set.raw,
-                index,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.write_timestamp(set.raw, index),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_write_timestamp(
+                    *raw,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    set.raw,
+                    index,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn read_acceleration_structure_compact_size(
         &mut self,
         acceleration_structure: &super::AccelerationStructure,
         buffer: &super::Buffer,
     ) {
+        let raw_cb = match self.ensure_native() {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::error!("Vulkan ensure_native failed for RT compact size: {err}");
+                return;
+            }
+        };
         let ray_tracing_functions = self
             .device
             .extension_fns
@@ -604,18 +886,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         unsafe {
             self.device
                 .raw
-                .cmd_reset_query_pool(self.active, *query_pool, 0, 1);
+                .cmd_reset_query_pool(raw_cb, *query_pool, 0, 1);
             ray_tracing_functions
                 .acceleration_structure
                 .cmd_write_acceleration_structures_properties(
-                    self.active,
+                    raw_cb,
                     &[acceleration_structure.raw],
                     vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
                     *query_pool,
                     0,
                 );
             self.device.raw.cmd_copy_query_pool_results(
-                self.active,
+                raw_cb,
                 *query_pool,
                 0,
                 1,
@@ -627,14 +909,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
     }
     unsafe fn reset_queries(&mut self, set: &super::QuerySet, range: Range<u32>) {
-        unsafe {
-            self.device.raw.cmd_reset_query_pool(
-                self.active,
-                set.raw,
-                range.start,
-                range.end - range.start,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.reset_query_pool(set.raw, range.start, range.end - range.start);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_reset_query_pool(
+                    *raw,
+                    set.raw,
+                    range.start,
+                    range.end - range.start,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn copy_query_results(
         &mut self,
@@ -644,18 +933,32 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         stride: wgt::BufferSize,
     ) {
-        unsafe {
-            self.device.raw.cmd_copy_query_pool_results(
-                self.active,
-                set.raw,
-                range.start,
-                range.end - range.start,
-                buffer.raw,
-                offset,
-                stride.get(),
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.copy_query_results(
+                    set.raw,
+                    range.start,
+                    range.end - range.start,
+                    buffer.raw,
+                    offset,
+                    stride.get(),
+                );
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_copy_query_pool_results(
+                    *raw,
+                    set.raw,
+                    range.start,
+                    range.end - range.start,
+                    buffer.raw,
+                    offset,
+                    stride.get(),
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn build_acceleration_structures<'a, T>(&mut self, descriptor_count: u32, descriptors: T)
@@ -872,10 +1175,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
             ranges_ptrs.push(&ranges_storage[i]);
         }
 
+        let raw_cb = match self.ensure_native() {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::error!("Vulkan ensure_native failed for build_acceleration_structures: {err}");
+                return;
+            }
+        };
+        let ray_tracing_functions = self
+            .device
+            .extension_fns
+            .ray_tracing
+            .as_ref()
+            .expect("Feature `RAY_TRACING` not enabled");
         unsafe {
             ray_tracing_functions
                 .acceleration_structure
-                .cmd_build_acceleration_structures(self.active, &geometry_infos, &ranges_ptrs);
+                .cmd_build_acceleration_structures(raw_cb, &geometry_infos, &ranges_ptrs);
         }
     }
 
@@ -891,20 +1207,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
             barrier.usage.to,
             self.device.features,
         );
+        let src_stages = src_stage | vk::PipelineStageFlags::TOP_OF_PIPE;
+        let dst_stages = dst_stage | vk::PipelineStageFlags::BOTTOM_OF_PIPE;
 
-        unsafe {
-            self.device.raw.cmd_pipeline_barrier(
-                self.active,
-                src_stage | vk::PipelineStageFlags::TOP_OF_PIPE,
-                dst_stage | vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(src_access)
-                    .dst_access_mask(dst_access)],
-                &[],
-                &[],
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.pipeline_memory_barrier(src_stages, dst_stages, src_access, dst_access);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_pipeline_barrier(
+                    *raw,
+                    src_stages,
+                    dst_stages,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)],
+                    &[],
+                    &[],
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn set_acceleration_structure_dependencies(
@@ -918,6 +1243,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) -> Result<(), crate::DeviceError> {
+        if let ActiveEncoder::Failed(ref err) = self.active {
+            return Err(err.clone());
+        }
         let mut vk_clear_values =
             ArrayVec::<vk::ClearValue, { super::MAX_TOTAL_ATTACHMENTS }>::new();
         let mut rp_key = super::RenderPassKey {
@@ -1004,12 +1332,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
         fb_key.raw_pass = raw_pass;
         let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
 
-        let vk_info = vk::RenderPassBeginInfo::default()
-            .render_pass(raw_pass)
-            .render_area(render_area)
-            .clear_values(&vk_clear_values)
-            .framebuffer(raw_framebuffer);
-
         if let Some(label) = desc.label {
             unsafe { self.begin_debug_marker(label) };
             self.rpass_debug_marker_active = true;
@@ -1027,27 +1349,49 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .map(|index| (timestamp_writes.query_set.raw, index));
         }
 
-        unsafe {
-            self.device
-                .raw
-                .cmd_set_viewport(self.active, 0, &vk_viewports);
-            self.device
-                .raw
-                .cmd_set_scissor(self.active, 0, &[render_area]);
-            self.device.raw.cmd_begin_render_pass(
-                self.active,
-                &vk_info,
-                vk::SubpassContents::INLINE,
-            );
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.set_viewport(vk_viewports[0]);
+                rec.set_scissor(render_area);
+                rec.begin_render_pass(
+                    raw_pass,
+                    raw_framebuffer,
+                    render_area.extent,
+                    &vk_clear_values,
+                );
+            }
+            ActiveEncoder::Native(raw) => {
+                let vk_info = vk::RenderPassBeginInfo::default()
+                    .render_pass(raw_pass)
+                    .render_area(render_area)
+                    .clear_values(&vk_clear_values)
+                    .framebuffer(raw_framebuffer);
+                unsafe {
+                    self.device.raw.cmd_set_viewport(*raw, 0, &vk_viewports);
+                    self.device.raw.cmd_set_scissor(*raw, 0, &[render_area]);
+                    self.device.raw.cmd_begin_render_pass(
+                        *raw,
+                        &vk_info,
+                        vk::SubpassContents::INLINE,
+                    );
+                }
+            }
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
 
         self.bind_point = vk::PipelineBindPoint::GRAPHICS;
 
         Ok(())
     }
     unsafe fn end_render_pass(&mut self) {
-        unsafe {
-            self.device.raw.cmd_end_render_pass(self.active);
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.end_render_pass(),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_end_render_pass(*raw);
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
 
         // After all other commands but before debug marker, so this is still seen as part of this pass.
@@ -1068,17 +1412,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group: &super::BindGroup,
         dynamic_offsets: &[wgt::DynamicOffset],
     ) {
-        let sets = [group.set.raw()];
-        unsafe {
-            self.device.raw.cmd_bind_descriptor_sets(
-                self.active,
-                self.bind_point,
-                layout.raw,
-                index,
-                &sets,
-                dynamic_offsets,
-            )
-        };
+        let bind_point = self.bind_point;
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_descriptor_set(
+                    bind_point,
+                    layout.raw,
+                    index,
+                    group.set.raw(),
+                    dynamic_offsets,
+                );
+            }
+            ActiveEncoder::Native(raw) => {
+                let sets = [group.set.raw()];
+                unsafe {
+                    self.device.raw.cmd_bind_descriptor_sets(
+                        *raw,
+                        bind_point,
+                        layout.raw,
+                        index,
+                        &sets,
+                        dynamic_offsets,
+                    )
+                };
+            }
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_immediates(
         &mut self,
@@ -1086,46 +1446,79 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset_bytes: u32,
         data: &[u32],
     ) {
-        unsafe {
-            self.device.raw.cmd_push_constants(
-                self.active,
-                layout.raw,
-                vk::ShaderStageFlags::ALL,
-                offset_bytes,
-                bytemuck::cast_slice(data),
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.push_constants(layout.raw, offset_bytes, data);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_push_constants(
+                    *raw,
+                    layout.raw,
+                    vk::ShaderStageFlags::ALL,
+                    offset_bytes,
+                    bytemuck::cast_slice(data),
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {
         if let Some(ext) = self.device.extension_fns.debug_utils.as_ref() {
             let cstr = self.temp.make_c_str(label);
-            let vk_label = vk::DebugUtilsLabelEXT::default().label_name(cstr);
-            unsafe { ext.cmd_insert_debug_utils_label(self.active, &vk_label) };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => rec.insert_debug_label(CString::from(cstr)),
+                ActiveEncoder::Native(raw) => {
+                    let vk_label = vk::DebugUtilsLabelEXT::default().label_name(cstr);
+                    unsafe { ext.cmd_insert_debug_utils_label(*raw, &vk_label) };
+                }
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
         if let Some(ext) = self.device.extension_fns.debug_utils.as_ref() {
             let cstr = self.temp.make_c_str(group_label);
-            let vk_label = vk::DebugUtilsLabelEXT::default().label_name(cstr);
-            unsafe { ext.cmd_begin_debug_utils_label(self.active, &vk_label) };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => rec.begin_debug_label(CString::from(cstr)),
+                ActiveEncoder::Native(raw) => {
+                    let vk_label = vk::DebugUtilsLabelEXT::default().label_name(cstr);
+                    unsafe { ext.cmd_begin_debug_utils_label(*raw, &vk_label) };
+                }
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
     unsafe fn end_debug_marker(&mut self) {
         if let Some(ext) = self.device.extension_fns.debug_utils.as_ref() {
-            unsafe { ext.cmd_end_debug_utils_label(self.active) };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => rec.end_debug_label(),
+                ActiveEncoder::Native(raw) => unsafe { ext.cmd_end_debug_utils_label(*raw) },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         }
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
-        unsafe {
-            self.current_pipeline_is_multiview = pipeline.is_multiview;
-            self.device.raw.cmd_bind_pipeline(
-                self.active,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline.raw,
-            )
-        };
+        self.current_pipeline_is_multiview = pipeline.is_multiview;
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline.raw);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_bind_pipeline(
+                    *raw,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline.raw,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn set_index_buffer<'a>(
@@ -1133,45 +1526,65 @@ impl crate::CommandEncoder for super::CommandEncoder {
         binding: crate::BufferBinding<'a, super::Buffer>,
         format: wgt::IndexFormat,
     ) {
-        unsafe {
-            self.device.raw.cmd_bind_index_buffer(
-                self.active,
-                binding.buffer.raw,
-                binding.offset,
-                conv::map_index_format(format),
-            )
-        };
+        let index_type = conv::map_index_format(format);
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_index_buffer(binding.buffer.raw, binding.offset, index_type);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_bind_index_buffer(
+                    *raw,
+                    binding.buffer.raw,
+                    binding.offset,
+                    index_type,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_vertex_buffer<'a>(
         &mut self,
         index: u32,
         binding: crate::BufferBinding<'a, super::Buffer>,
     ) {
-        let vk_buffers = [binding.buffer.raw];
-        let vk_offsets = [binding.offset];
-        unsafe {
-            self.device
-                .raw
-                .cmd_bind_vertex_buffers(self.active, index, &vk_buffers, &vk_offsets)
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_vertex_buffer(index, binding.buffer.raw, binding.offset);
+            }
+            ActiveEncoder::Native(raw) => {
+                let vk_buffers = [binding.buffer.raw];
+                let vk_offsets = [binding.offset];
+                unsafe {
+                    self.device
+                        .raw
+                        .cmd_bind_vertex_buffers(*raw, index, &vk_buffers, &vk_offsets)
+                };
+            }
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
-        let vk_viewports = [vk::Viewport {
+        let vp = vk::Viewport {
             x: rect.x,
             y: rect.y + rect.h,
             width: rect.w,
             height: -rect.h, // flip Y
             min_depth: depth_range.start,
             max_depth: depth_range.end,
-        }];
-        unsafe {
-            self.device
-                .raw
-                .cmd_set_viewport(self.active, 0, &vk_viewports)
         };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.set_viewport(vp),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_set_viewport(*raw, 0, &[vp])
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_scissor_rect(&mut self, rect: &crate::Rect<u32>) {
-        let vk_scissors = [vk::Rect2D {
+        let vk_rect = vk::Rect2D {
             offset: vk::Offset2D {
                 x: rect.x as i32,
                 y: rect.y as i32,
@@ -1180,24 +1593,39 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 width: rect.w,
                 height: rect.h,
             },
-        }];
-        unsafe {
-            self.device
-                .raw
-                .cmd_set_scissor(self.active, 0, &vk_scissors)
         };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.set_scissor(vk_rect),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_set_scissor(*raw, 0, &[vk_rect])
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
-        unsafe {
-            self.device.raw.cmd_set_stencil_reference(
-                self.active,
-                vk::StencilFaceFlags::FRONT_AND_BACK,
-                value,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.set_stencil_reference(value),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_set_stencil_reference(
+                    *raw,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    value,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
-        unsafe { self.device.raw.cmd_set_blend_constants(self.active, color) };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.set_blend_constants(*color),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_set_blend_constants(*raw, color)
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn draw(
@@ -1213,15 +1641,22 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
-        unsafe {
-            self.device.raw.cmd_draw(
-                self.active,
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw(vertex_count, instance_count, first_vertex, first_instance);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_draw(
+                    *raw,
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn draw_indexed(
         &mut self,
@@ -1237,16 +1672,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
-        unsafe {
-            self.device.raw.cmd_draw_indexed(
-                self.active,
-                index_count,
-                instance_count,
-                first_index,
-                base_vertex,
-                first_instance,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_indexed(
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                );
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_draw_indexed(
+                    *raw,
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn draw_mesh_tasks(
         &mut self,
@@ -1254,12 +1702,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group_count_y: u32,
         group_count_z: u32,
     ) {
-        if let Some(ref t) = self.device.extension_fns.mesh_shading {
-            unsafe {
-                t.cmd_draw_mesh_tasks(self.active, group_count_x, group_count_y, group_count_z);
-            };
-        } else {
+        let Some(ref t) = self.device.extension_fns.mesh_shading else {
             panic!("Feature `MESH_SHADING` not enabled");
+        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_mesh_tasks([group_count_x, group_count_y, group_count_z]);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                t.cmd_draw_mesh_tasks(*raw, group_count_x, group_count_y, group_count_z);
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
     unsafe fn draw_indirect(
@@ -1268,33 +1722,43 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let stride = size_of::<wgt::DrawIndirectArgs>() as u32;
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count
         {
-            unsafe {
-                self.device.raw.cmd_draw_indirect(
-                    self.active,
-                    buffer.raw,
-                    offset,
-                    draw_count,
-                    size_of::<wgt::DrawIndirectArgs>() as u32,
-                )
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.draw_indirect(buffer.raw, offset, draw_count, stride);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device
+                        .raw
+                        .cmd_draw_indirect(*raw, buffer.raw, offset, draw_count, stride)
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         } else {
             for i in 0..draw_count {
-                let indirect_offset = offset
-                    + i as wgt::BufferAddress
-                        * size_of::<wgt::DrawIndirectArgs>() as wgt::BufferAddress;
-                unsafe {
-                    self.device.raw.cmd_draw_indirect(
-                        self.active,
-                        buffer.raw,
-                        indirect_offset,
-                        1,
-                        size_of::<wgt::DrawIndirectArgs>() as u32,
-                    )
-                };
+                let indirect_offset =
+                    offset + i as wgt::BufferAddress * stride as wgt::BufferAddress;
+                match &mut self.active {
+                    ActiveEncoder::Recorded(rec) => {
+                        rec.draw_indirect(buffer.raw, indirect_offset, 1, stride);
+                    }
+                    ActiveEncoder::Native(raw) => unsafe {
+                        self.device.raw.cmd_draw_indirect(
+                            *raw,
+                            buffer.raw,
+                            indirect_offset,
+                            1,
+                            stride,
+                        )
+                    },
+                    ActiveEncoder::Failed(_) => {}
+                    ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+                }
             }
         }
     }
@@ -1304,33 +1768,43 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        let stride = size_of::<wgt::DrawIndexedIndirectArgs>() as u32;
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count
         {
-            unsafe {
-                self.device.raw.cmd_draw_indexed_indirect(
-                    self.active,
-                    buffer.raw,
-                    offset,
-                    draw_count,
-                    size_of::<wgt::DrawIndexedIndirectArgs>() as u32,
-                )
-            };
+            match &mut self.active {
+                ActiveEncoder::Recorded(rec) => {
+                    rec.draw_indexed_indirect(buffer.raw, offset, draw_count, stride);
+                }
+                ActiveEncoder::Native(raw) => unsafe {
+                    self.device
+                        .raw
+                        .cmd_draw_indexed_indirect(*raw, buffer.raw, offset, draw_count, stride)
+                },
+                ActiveEncoder::Failed(_) => {}
+                ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+            }
         } else {
             for i in 0..draw_count {
-                let indirect_offset = offset
-                    + i as wgt::BufferAddress
-                        * size_of::<wgt::DrawIndexedIndirectArgs>() as wgt::BufferAddress;
-                unsafe {
-                    self.device.raw.cmd_draw_indexed_indirect(
-                        self.active,
-                        buffer.raw,
-                        indirect_offset,
-                        1,
-                        size_of::<wgt::DrawIndexedIndirectArgs>() as u32,
-                    )
-                };
+                let indirect_offset =
+                    offset + i as wgt::BufferAddress * stride as wgt::BufferAddress;
+                match &mut self.active {
+                    ActiveEncoder::Recorded(rec) => {
+                        rec.draw_indexed_indirect(buffer.raw, indirect_offset, 1, stride);
+                    }
+                    ActiveEncoder::Native(raw) => unsafe {
+                        self.device.raw.cmd_draw_indexed_indirect(
+                            *raw,
+                            buffer.raw,
+                            indirect_offset,
+                            1,
+                            stride,
+                        )
+                    },
+                    ActiveEncoder::Failed(_) => {}
+                    ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+                }
             }
         }
     }
@@ -1340,18 +1814,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
-        if let Some(ref t) = self.device.extension_fns.mesh_shading {
-            unsafe {
-                t.cmd_draw_mesh_tasks_indirect(
-                    self.active,
-                    buffer.raw,
-                    offset,
-                    draw_count,
-                    size_of::<wgt::DispatchIndirectArgs>() as u32,
-                );
-            };
-        } else {
+        let Some(ref t) = self.device.extension_fns.mesh_shading else {
             panic!("Feature `MESH_SHADING` not enabled");
+        };
+        let stride = size_of::<wgt::DispatchIndirectArgs>() as u32;
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_mesh_tasks_indirect(buffer.raw, offset, draw_count, stride);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                t.cmd_draw_mesh_tasks_indirect(*raw, buffer.raw, offset, draw_count, stride);
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
     unsafe fn draw_indirect_count(
@@ -1363,21 +1838,34 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         let stride = size_of::<wgt::DrawIndirectArgs>() as u32;
-        match self.device.extension_fns.draw_indirect_count {
-            Some(ref t) => {
-                unsafe {
-                    t.cmd_draw_indirect_count(
-                        self.active,
-                        buffer.raw,
-                        offset,
-                        count_buffer.raw,
-                        count_offset,
-                        max_count,
-                        stride,
-                    )
-                };
+        let Some(ref t) = self.device.extension_fns.draw_indirect_count else {
+            panic!("Feature `DRAW_INDIRECT_COUNT` not enabled");
+        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_indirect_count(
+                    record::IndirectCountKind::Draw,
+                    buffer.raw,
+                    offset,
+                    count_buffer.raw,
+                    count_offset,
+                    max_count,
+                    stride,
+                );
             }
-            None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
+            ActiveEncoder::Native(raw) => unsafe {
+                t.cmd_draw_indirect_count(
+                    *raw,
+                    buffer.raw,
+                    offset,
+                    count_buffer.raw,
+                    count_offset,
+                    max_count,
+                    stride,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
     unsafe fn draw_indexed_indirect_count(
@@ -1389,21 +1877,34 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         let stride = size_of::<wgt::DrawIndexedIndirectArgs>() as u32;
-        match self.device.extension_fns.draw_indirect_count {
-            Some(ref t) => {
-                unsafe {
-                    t.cmd_draw_indexed_indirect_count(
-                        self.active,
-                        buffer.raw,
-                        offset,
-                        count_buffer.raw,
-                        count_offset,
-                        max_count,
-                        stride,
-                    )
-                };
+        let Some(ref t) = self.device.extension_fns.draw_indirect_count else {
+            panic!("Feature `DRAW_INDIRECT_COUNT` not enabled");
+        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_indirect_count(
+                    record::IndirectCountKind::DrawIndexed,
+                    buffer.raw,
+                    offset,
+                    count_buffer.raw,
+                    count_offset,
+                    max_count,
+                    stride,
+                );
             }
-            None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
+            ActiveEncoder::Native(raw) => unsafe {
+                t.cmd_draw_indexed_indirect_count(
+                    *raw,
+                    buffer.raw,
+                    offset,
+                    count_buffer.raw,
+                    count_offset,
+                    max_count,
+                    stride,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
     unsafe fn draw_mesh_tasks_indirect_count(
@@ -1417,20 +1918,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if self.device.extension_fns.draw_indirect_count.is_none() {
             panic!("Feature `DRAW_INDIRECT_COUNT` not enabled");
         }
-        if let Some(ref t) = self.device.extension_fns.mesh_shading {
-            unsafe {
-                t.cmd_draw_mesh_tasks_indirect_count(
-                    self.active,
+        let Some(ref t) = self.device.extension_fns.mesh_shading else {
+            panic!("Feature `MESH_SHADING` not enabled");
+        };
+        let stride = size_of::<wgt::DispatchIndirectArgs>() as u32;
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.draw_indirect_count(
+                    record::IndirectCountKind::DrawMeshTasks,
                     buffer.raw,
                     offset,
                     count_buffer.raw,
                     count_offset,
                     max_count,
-                    size_of::<wgt::DispatchIndirectArgs>() as u32,
+                    stride,
                 );
-            };
-        } else {
-            panic!("Feature `MESH_SHADING` not enabled");
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                t.cmd_draw_mesh_tasks_indirect_count(
+                    *raw,
+                    buffer.raw,
+                    offset,
+                    count_buffer.raw,
+                    count_offset,
+                    max_count,
+                    stride,
+                );
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
 
@@ -1467,31 +1983,48 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
-        unsafe {
-            self.device.raw.cmd_bind_pipeline(
-                self.active,
-                vk::PipelineBindPoint::COMPUTE,
-                pipeline.raw,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline.raw);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_bind_pipeline(
+                    *raw,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline.raw,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
-        unsafe {
-            self.device
-                .raw
-                .cmd_dispatch(self.active, count[0], count[1], count[2])
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.dispatch(count),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device
+                    .raw
+                    .cmd_dispatch(*raw, count[0], count[1], count[2])
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
     unsafe fn dispatch_workgroups_indirect(
         &mut self,
         buffer: &super::Buffer,
         offset: wgt::BufferAddress,
     ) {
-        unsafe {
-            self.device
-                .raw
-                .cmd_dispatch_indirect(self.active, buffer.raw, offset)
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => rec.dispatch_indirect(buffer.raw, offset),
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device
+                    .raw
+                    .cmd_dispatch_indirect(*raw, buffer.raw, offset)
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
         }
     }
 
@@ -1518,6 +2051,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         miss_group_data: crate::PipelineGroupData<super::Buffer>,
         intersection_group_data: crate::PipelineGroupData<super::Buffer>,
     ) {
+        let raw_cb = match self.ensure_native() {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::error!("Vulkan ensure_native failed for trace_rays: {err}");
+                return;
+            }
+        };
         let ray_tracing_functions = self
             .device
             .extension_fns
@@ -1542,7 +2082,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         unsafe {
             ray_tracing_pipeline_functions.cmd_trace_rays(
-                self.raw_handle(),
+                raw_cb,
                 &vk::StridedDeviceAddressRegionKHR {
                     device_address: get_device_address(ray_generation_group_data.buffer)
                         + ray_generation_group_data.offset,
@@ -1574,13 +2114,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_ray_tracing_pipeline(&mut self, pipeline: &super::RayTracingPipeline) {
-        unsafe {
-            self.device.raw.cmd_bind_pipeline(
-                self.active,
-                vk::PipelineBindPoint::RAY_TRACING_KHR,
-                pipeline.raw,
-            )
-        };
+        match &mut self.active {
+            ActiveEncoder::Recorded(rec) => {
+                rec.bind_pipeline(vk::PipelineBindPoint::RAY_TRACING_KHR, pipeline.raw);
+            }
+            ActiveEncoder::Native(raw) => unsafe {
+                self.device.raw.cmd_bind_pipeline(
+                    *raw,
+                    vk::PipelineBindPoint::RAY_TRACING_KHR,
+                    pipeline.raw,
+                )
+            },
+            ActiveEncoder::Failed(_) => {}
+            ActiveEncoder::Closed => unreachable!("Vulkan CommandEncoder is closed"),
+        }
     }
 
     unsafe fn copy_acceleration_structure_to_acceleration_structure(
@@ -1589,6 +2136,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         dst: &super::AccelerationStructure,
         copy: wgt::AccelerationStructureCopy,
     ) {
+        let raw_cb = match self.ensure_native() {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::error!("Vulkan ensure_native failed for copy_acceleration_structure: {err}");
+                return;
+            }
+        };
         let ray_tracing_functions = self
             .device
             .extension_fns
@@ -1607,7 +2161,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             ray_tracing_functions
                 .acceleration_structure
                 .cmd_copy_acceleration_structure(
-                    self.active,
+                    raw_cb,
                     &vk::CopyAccelerationStructureInfoKHR {
                         s_type: vk::StructureType::COPY_ACCELERATION_STRUCTURE_INFO_KHR,
                         p_next: core::ptr::null(),
@@ -1671,4 +2225,24 @@ fn should_trim_pool_requires_vulkan_1_1_support() {
     assert!(!should_trim_pool(true, true, false));
     assert!(should_trim_pool(true, false, true));
     assert!(should_trim_pool(false, true, true));
+}
+
+#[test]
+fn merged_and_unmerged_pool_bounds() {
+    assert_eq!(allocation_granularity(true), 4);
+    assert_eq!(allocation_granularity(false), 16);
+    assert_eq!(max_free_command_buffers(true, true), 4);
+    assert_eq!(max_free_command_buffers(true, false), 8);
+    assert_eq!(max_free_command_buffers(false, true), 16);
+    assert_eq!(max_free_command_buffers(false, false), 64);
+}
+
+#[test]
+fn merge_enabled_env_parsing() {
+    use std::ffi::OsStr;
+    assert!(merge_enabled_from_env(None));
+    assert!(merge_enabled_from_env(Some(OsStr::new(""))));
+    assert!(merge_enabled_from_env(Some(OsStr::new("0"))));
+    assert!(!merge_enabled_from_env(Some(OsStr::new("1"))));
+    assert!(!merge_enabled_from_env(Some(OsStr::new("true"))));
 }
