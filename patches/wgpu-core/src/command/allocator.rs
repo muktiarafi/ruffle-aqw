@@ -9,8 +9,13 @@ use crate::lock::{rank, Mutex};
 /// Parallel segment encoding across several frames in flight can spike to 200+ encoders in
 /// crowded AQW rooms. On D3D12 (`ID3D12CommandAllocator`) and Vulkan (`VkCommandPool`),
 /// resetting an allocator does not return committed backing pages to the OS, so capping the
-/// free pool drops excess allocators when leaving a crowded room. Override with
+/// free pool drops excess allocators when leaving a crowded room. On Android the cap is 16
+/// (matching `SEGMENTS_PER_SUBMIT`) to keep Adreno Vulkan `VkCommandPool` count and Scudo
+/// secondary VMA usage bounded (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`). Override with
 /// `WGPU_MAX_FREE_ENCODERS` (`0` drops every returned encoder).
+#[cfg(target_os = "android")]
+const DEFAULT_MAX_FREE_ENCODERS: usize = 16;
+#[cfg(not(target_os = "android"))]
 const DEFAULT_MAX_FREE_ENCODERS: usize = 64;
 
 #[cfg(feature = "std")]
