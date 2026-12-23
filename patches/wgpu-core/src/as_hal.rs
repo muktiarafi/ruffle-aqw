@@ -290,7 +290,7 @@ impl Global {
             hal_command_encoder_callback(opt_cmd_buf.and_then(|cmd_buf| {
                 cmd_buf
                     .encoder
-                    .open()
+                    .open_native()
                     .ok()
                     .and_then(|encoder| encoder.as_any_mut().downcast_mut())
             }))

@@ -736,7 +736,7 @@ impl InnerCommandEncoder {
     }
 
     /// AQW build: lets the hal backend combine this encoder's finished command buffers into
-    /// fewer (see `hal::CommandEncoder::merge_command_buffers`; only D3D12 does). The encoder
+    /// fewer (see `hal::CommandEncoder::merge_command_buffers`; D3D12 and Vulkan do). The encoder
     /// must be closed.
     pub(crate) fn merge(&mut self) -> Result<(), DeviceError> {
         debug_assert!(!self.is_open);
@@ -794,6 +794,15 @@ impl InnerCommandEncoder {
             self.is_open = true;
         }
 
+        Ok(self.raw.as_mut())
+    }
+
+    /// Turu: like [`Self::open`], and promotes deferred-recording backends (Vulkan) to a native
+    /// command buffer before exposing the HAL encoder via `as_hal_mut`.
+    pub(crate) fn open_native(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        self.open()?;
+        unsafe { self.raw.ensure_native_encoding() }
+            .map_err(|e| self.device.handle_hal_error(e))?;
         Ok(self.raw.as_mut())
     }
 
@@ -1381,7 +1390,12 @@ impl CommandEncoder {
         // Close the encoder, unless it was closed already by a render or compute pass.
         cmd_buf_data.encoder.close_if_open()?;
         // AQW build: combine the command buffers now, on the thread that encoded them.
-        cmd_buf_data.encoder.merge()?;
+        // Turu: skip early merge when deferred query resolves are queued, because their
+        // `insertion_point` indexes into `encoder.list` and will be applied in `Queue::submit`
+        // before its final `merge()`.
+        if cmd_buf_data.deferred_query_set_resolves.is_empty() {
+            cmd_buf_data.encoder.merge()?;
+        }
 
         // Note: if we want to stop tracking the swapchain texture view,
         // this is the place to do it.

@@ -30,6 +30,9 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         command_buffers: &mut Vec<Box<dyn DynCommandBuffer>>,
     ) -> Result<(), DeviceError>;
 
+    /// Turu: see [`CommandEncoder::ensure_native_encoding`].
+    unsafe fn ensure_native_encoding(&mut self) -> Result<(), DeviceError>;
+
     /// Turu: see [`CommandEncoder::HAS_TRANSITION_BARRIERS`].
     fn has_transition_barriers(&self) -> bool;
 
@@ -294,6 +297,10 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
             })
             .collect();
         result
+    }
+
+    unsafe fn ensure_native_encoding(&mut self) -> Result<(), DeviceError> {
+        unsafe { C::ensure_native_encoding(self) }
     }
 
     fn has_transition_barriers(&self) -> bool {
