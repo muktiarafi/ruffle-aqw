@@ -23,24 +23,19 @@
 use ruffle_render::bitmap::PixelSnapping;
 use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
-use std::cell::Cell;
 use swf::{Point, Twips};
 
-thread_local! {
-    /// Where the part being drawn into starts in its picture (0, 0 for a whole one, and for
-    /// the window).
-    static ORIGIN: Cell<Point<i32>> = const { Cell::new(Point { x: 0, y: 0 }) };
-}
+// Turu: origin lives in `super::TLS` (`visible_part_origin`) to share one pthread_key_t on Android.
 
 /// A picture's part starting at `origin` is drawn into from now on. Returns the last one's.
 pub(super) fn enter(origin: Point<i32>) -> Point<i32> {
-    ORIGIN.replace(origin)
+    super::TLS.with(|tls| tls.visible_part_origin.replace(origin))
 }
 
 /// Rounds a matrix's place to whole pixels with `snap` as if the picture it's in was drawn
 /// whole. `own`: where the part of the object itself that is placed starts.
 pub(crate) fn snapped(matrix: &mut Matrix, own: Point<i32>, snap: impl FnOnce(&mut Matrix)) {
-    let origin = ORIGIN.get();
+    let origin = super::TLS.with(|tls| tls.visible_part_origin.get());
     let (x, y) = (
         Twips::from_pixels_i32(origin.x - own.x),
         Twips::from_pixels_i32(origin.y - own.y),
@@ -55,7 +50,7 @@ pub(crate) fn snapped(matrix: &mut Matrix, own: Point<i32>, snap: impl FnOnce(&m
 /// `snapped` for a bitmap that the renderer will place by itself (which leaves a whole pixel as
 /// it is): nothing to do unless a part is drawn into.
 pub(crate) fn snap_bitmap(matrix: &mut Matrix, snapping: PixelSnapping) {
-    if ORIGIN.get() != Point::new(0, 0) {
+    if super::TLS.with(|tls| tls.visible_part_origin.get()) != Point::new(0, 0) {
         snapped(matrix, Point::new(0, 0), |matrix| snapping.apply(matrix));
     }
 }

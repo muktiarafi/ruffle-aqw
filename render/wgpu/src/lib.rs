@@ -560,22 +560,18 @@ pub mod perf_counters {
 
         impl Drop for Scoped {
             fn drop(&mut self) {
-                if UNTIMED.get() {
+                if crate::TLS.with(|tls| tls.untimed.get()) {
                     return;
                 }
                 MICROS[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
 
-        thread_local! {
-            static UNTIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-
         /// The calling thread's `Scoped` timers are not counted from here on: for work that
         /// no picture waits for (the DirectX 12 warm-up threads), so that a slow frame's line
         /// doesn't name pipelines being made in the background as what held it up.
         pub fn untimed_thread() {
-            UNTIMED.set(true);
+            crate::TLS.with(|tls| tls.untimed.set(true));
         }
     }
 
@@ -957,7 +953,7 @@ pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
     // finish right after the hold.
     #[cfg(not(target_family = "wasm"))]
     {
-        if !GL_HELD.with(std::cell::Cell::get) {
+        if !TLS.with(|tls| tls.gl_held.get()) {
             wgpu_core::aqw_flush_encoder_drops();
         }
         // Turu (R3): drop excess pooled command encoders (Vulkan VkCommandPool / D3D12
@@ -968,9 +964,25 @@ pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
     }
 }
 
-thread_local! {
+// Turu: single TLS slot for `ruffle_render_wgpu`'s flags to stay within Android Bionic's 128
+// pthread_key_t limit.
+struct WgpuFlagsTls {
+    untimed: std::cell::Cell<bool>,
     /// Turu: whether this thread is inside `with_gl_context_held`.
-    static GL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    gl_held: std::cell::Cell<bool>,
+}
+
+impl WgpuFlagsTls {
+    const fn new() -> Self {
+        Self {
+            untimed: std::cell::Cell::new(false),
+            gl_held: std::cell::Cell::new(false),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: WgpuFlagsTls = const { WgpuFlagsTls::new() };
 }
 
 /// Turu (docs/GL_RENDERER_PROPOSAL.md in Turu, "Step 1"): the GL errors seen since the last
@@ -1003,9 +1015,9 @@ pub fn with_gl_context_held<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> 
         // SAFETY: the hal device is only used to reach its context, which is only locked.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Gles>() };
         let _hold = hal.as_ref().and_then(|device| device.context().hold());
-        let was_held = GL_HELD.with(|held| held.replace(_hold.is_some() || held.get()));
+        let was_held = TLS.with(|tls| tls.gl_held.replace(_hold.is_some() || tls.gl_held.get()));
         let result = f();
-        GL_HELD.with(|held| held.set(was_held));
+        TLS.with(|tls| tls.gl_held.set(was_held));
         result
     }
     #[cfg(any(windows, target_vendor = "apple", target_family = "wasm"))]

@@ -147,18 +147,46 @@ impl std::fmt::Debug for Slot {
     }
 }
 
-thread_local! {
+// Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+struct SelfCheckTls {
     /// The version of each cached object's picture (by its texture's address): how many times
     /// it was drawn. (The weak pointer keeps the address from being given to another texture
     /// while its entry is here.)
-    static VERSIONS: RefCell<HashMap<usize, (Weak<dyn BitmapHandleImpl>, u64)>> =
-        RefCell::new(HashMap::new());
-    static NEXT_PRUNE: Cell<usize> = const { Cell::new(4096) };
+    versions: RefCell<HashMap<usize, (Weak<dyn BitmapHandleImpl>, u64)>>,
+    next_prune: Cell<usize>,
     /// During a dry walk: the cached objects in it that a walk would draw again now.
-    static WOULD_REDRAW: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
+    would_redraw: RefCell<HashMap<usize, String>>,
     /// During a dry walk: why it can't tell what a walk would draw.
-    static UNSURE: Cell<Option<&'static str>> = const { Cell::new(None) };
-    static STATS: Cell<Stats> = const { Cell::new(Stats { checks: 0, stored: 0, unsure: 0, waiting: 0, found: 0, replays: 0, whole: 0, by_branch: 0, branches: 0, replay_found: 0, frames: 0 }) };
+    unsure: Cell<Option<&'static str>>,
+    stats: Cell<Stats>,
+}
+
+impl Default for SelfCheckTls {
+    fn default() -> Self {
+        Self {
+            versions: RefCell::new(HashMap::new()),
+            next_prune: Cell::new(4096),
+            would_redraw: RefCell::new(HashMap::new()),
+            unsure: Cell::new(None),
+            stats: Cell::new(Stats {
+                checks: 0,
+                stored: 0,
+                unsure: 0,
+                waiting: 0,
+                found: 0,
+                replays: 0,
+                whole: 0,
+                by_branch: 0,
+                branches: 0,
+                replay_found: 0,
+                frames: 0,
+            }),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: SelfCheckTls = SelfCheckTls::default();
 }
 
 #[derive(Clone, Copy)]
@@ -177,10 +205,10 @@ struct Stats {
 }
 
 fn stats(change: impl FnOnce(&mut Stats)) -> Stats {
-    STATS.with(|s| {
-        let mut stats = s.get();
+    TLS.with(|tls| {
+        let mut stats = tls.stats.get();
         change(&mut stats);
-        s.set(stats);
+        tls.stats.set(stats);
         stats
     })
 }
@@ -190,7 +218,12 @@ fn address(handle: &BitmapHandle) -> usize {
 }
 
 fn version(handle: &BitmapHandle) -> Option<u64> {
-    VERSIONS.with_borrow(|v| v.get(&address(handle)).map(|entry| entry.1))
+    TLS.with(|tls| {
+        tls.versions
+            .borrow()
+            .get(&address(handle))
+            .map(|entry| entry.1)
+    })
 }
 
 fn bitmaps<'a>(commands: &'a [Command], out: &mut Vec<&'a BitmapHandle>) {
@@ -225,10 +258,11 @@ pub(crate) fn drawn(
     let mut drawn_into = Vec::new();
     bitmaps(commands, &mut drawn_into);
     let nested = drawn_into.into_iter().map(version).collect();
-    VERSIONS.with_borrow_mut(|versions| {
-        if versions.len() >= NEXT_PRUNE.with(Cell::get) {
+    TLS.with(|tls| {
+        let mut versions = tls.versions.borrow_mut();
+        if versions.len() >= tls.next_prune.get() {
             versions.retain(|_, entry| entry.0.strong_count() > 0);
-            NEXT_PRUNE.with(|next| next.set((versions.len() * 2).max(4096)));
+            tls.next_prune.set((versions.len() * 2).max(4096));
         }
         let entry = versions
             .entry(address(handle))
@@ -267,8 +301,10 @@ pub(crate) fn waiting() {
 
 /// A dry walk of a cached object's contents begins (`dry_result` ends it).
 pub(crate) fn dry_scope() {
-    WOULD_REDRAW.with_borrow_mut(HashMap::clear);
-    UNSURE.with(|u| u.set(None));
+    TLS.with(|tls| {
+        tls.would_redraw.borrow_mut().clear();
+        tls.unsure.set(None);
+    });
 }
 
 /// In a dry walk: a cached object (`object`, drawn into `handle`) would be drawn again now, and
@@ -277,7 +313,7 @@ pub(crate) fn would_redraw(object: DisplayObject<'_>, handle: Option<&BitmapHand
     match handle {
         Some(handle) => {
             let what = format!("{} ({why})", describe(object));
-            WOULD_REDRAW.with_borrow_mut(|map| map.insert(address(handle), what));
+            TLS.with(|tls| tls.would_redraw.borrow_mut().insert(address(handle), what));
         }
         None => unsure("a cached object in it would be drawn for the first time"),
     }
@@ -285,9 +321,9 @@ pub(crate) fn would_redraw(object: DisplayObject<'_>, handle: Option<&BitmapHand
 
 /// In a dry walk: something it can't tell.
 pub(crate) fn unsure(why: &'static str) {
-    UNSURE.with(|u| {
-        if u.get().is_none() {
-            u.set(Some(why));
+    TLS.with(|tls| {
+        if tls.unsure.get().is_none() {
+            tls.unsure.set(Some(why));
         }
     });
 }
@@ -346,8 +382,12 @@ pub(crate) fn judge(
     filters: &[Filter],
     clear: Color,
 ) {
-    let unsure_why = UNSURE.with(|u| u.take());
-    let would_redraw = WOULD_REDRAW.with_borrow_mut(std::mem::take);
+    let (unsure_why, would_redraw) = TLS.with(|tls| {
+        (
+            tls.unsure.take(),
+            std::mem::take(&mut *tls.would_redraw.borrow_mut()),
+        )
+    });
     let Some(picture) = slot.0.as_mut() else {
         return;
     };
@@ -479,8 +519,8 @@ pub fn frame_done() {
             s.replays, s.frames, s.whole, s.by_branch, s.branches, s.replay_found
         );
     }
-    STATS.with(|st| {
-        st.set(Stats {
+    TLS.with(|tls| {
+        tls.stats.set(Stats {
             found: s.found,
             replay_found: s.replay_found,
             checks: 0,

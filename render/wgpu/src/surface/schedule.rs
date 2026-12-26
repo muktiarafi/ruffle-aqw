@@ -234,24 +234,35 @@ const COMMANDS_PER_PASS: usize = 100;
 const LONG_LIST: usize = 2048;
 const LET_BE: std::time::Duration = std::time::Duration::from_millis(400);
 
+// Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+#[derive(Default)]
+struct ScheduleTls {
+    let_be_until: std::cell::Cell<Option<std::time::Instant>>,
+    tiles: std::cell::RefCell<Tiles>,
+}
+
 thread_local! {
-    static LET_BE_UNTIL: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
+    static TLS: ScheduleTls = ScheduleTls::default();
 }
 
 /// Whether to `plan` the stage's list of `count` commands (see `LET_BE`).
 pub(super) fn worth_planning(count: usize) -> bool {
     count < LONG_LIST
         || super::always()
-        || LET_BE_UNTIL
-            .get()
-            .is_none_or(|until| std::time::Instant::now() >= until)
+        || TLS.with(|tls| {
+            tls.let_be_until
+                .get()
+                .is_none_or(|until| std::time::Instant::now() >= until)
+        })
 }
 
 /// The stage's list of `count` commands wasn't worth its plan.
 pub(super) fn let_be(count: usize) {
     if count >= LONG_LIST {
-        LET_BE_UNTIL.set(Some(std::time::Instant::now() + LET_BE));
+        TLS.with(|tls| {
+            tls.let_be_until
+                .set(Some(std::time::Instant::now() + LET_BE))
+        });
     }
 }
 
@@ -272,10 +283,8 @@ pub(super) fn plan(
     integrated: bool,
     mut item: impl FnMut(usize, bool) -> Item,
 ) -> Option<Vec<(u32, Step)>> {
-    thread_local! {
-        static TILES: std::cell::RefCell<Tiles> = std::cell::RefCell::default();
-    }
-    TILES.with_borrow_mut(|tiles| {
+    TLS.with(|tls| {
+        let mut tiles = tls.tiles.borrow_mut();
         tiles.reset(width, height);
         let mut order = Vec::with_capacity(count);
         let mut window: Vec<Unit> = Vec::with_capacity(count);
@@ -446,7 +455,7 @@ mod tests {
         assert!(worth_planning(22_000));
         let_be(22_000);
         assert!(!worth_planning(22_000) && worth_planning(300));
-        LET_BE_UNTIL.set(None);
+        TLS.with(|tls| tls.let_be_until.set(None));
     }
 
     #[test]

@@ -44,23 +44,33 @@ const SETTLED: f64 = 2.0;
 /// It's still being scrolled if it was this many frames ago.
 const SCROLLED_LATELY: f64 = 3.0;
 
-thread_local! {
+// Turu: stored inside `super::TLS` to share one pthread_key_t on Android.
+pub(super) struct Tls {
     /// How many windows what is walked right now is in.
-    static WINDOWS: Cell<u32> = const { Cell::new(0) };
+    windows: Cell<u32>,
     /// What is walked right now is in something that was taken out of a window and put in again.
-    static FRESH: Cell<bool> = const { Cell::new(false) };
+    fresh: Cell<bool>,
+}
+
+impl Tls {
+    pub(super) const fn new() -> Self {
+        Self {
+            windows: Cell::new(0),
+            fresh: Cell::new(false),
+        }
+    }
 }
 
 /// Whether what is walked right now is in a window.
 #[inline]
 pub(super) fn in_window() -> bool {
-    WINDOWS.get() > 0
+    super::TLS.with(|tls| tls.scroll_window.windows.get()) > 0
 }
 
 /// See `fresh`.
 #[inline]
 pub(super) fn is_fresh() -> bool {
-    FRESH.get()
+    super::TLS.with(|tls| tls.scroll_window.fresh.get())
 }
 
 /// While it lives, what is walked is in a window.
@@ -68,14 +78,22 @@ pub(super) struct Inside;
 
 impl Inside {
     pub(super) fn enter() -> Self {
-        WINDOWS.set(WINDOWS.get() + 1);
+        super::TLS.with(|tls| {
+            tls.scroll_window
+                .windows
+                .set(tls.scroll_window.windows.get() + 1)
+        });
         Self
     }
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
-        WINDOWS.set(WINDOWS.get() - 1);
+        super::TLS.with(|tls| {
+            tls.scroll_window
+                .windows
+                .set(tls.scroll_window.windows.get() - 1)
+        });
     }
 }
 
@@ -85,12 +103,12 @@ pub(super) struct Fresh(bool);
 
 pub(super) fn fresh() -> Fresh {
     interp::note_scroll();
-    Fresh(FRESH.replace(true))
+    Fresh(super::TLS.with(|tls| tls.scroll_window.fresh.replace(true)))
 }
 
 impl Drop for Fresh {
     fn drop(&mut self) {
-        FRESH.set(self.0);
+        super::TLS.with(|tls| tls.scroll_window.fresh.set(self.0));
     }
 }
 

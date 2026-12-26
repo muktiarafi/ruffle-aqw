@@ -1532,36 +1532,47 @@ pub(crate) mod as3_time {
         running: u32,
     }
 
+    // Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+    #[derive(Default)]
+    struct HotspotsTls {
+        on: Cell<bool>,
+        stack: RefCell<Vec<(usize, Instant, Duration)>>,
+        sums: RefCell<HashMap<usize, Sum>>,
+    }
+
     thread_local! {
-        static ON: Cell<bool> = const { Cell::new(false) };
-        static STACK: RefCell<Vec<(usize, Instant, Duration)>> = const { RefCell::new(Vec::new()) };
-        static SUMS: RefCell<HashMap<usize, Sum>> = RefCell::default();
+        static HOTSPOTS: HotspotsTls = HotspotsTls::default();
     }
 
     pub fn start() {
-        ON.set(std::env::var_os("AQW_PROFILE").is_some());
+        HOTSPOTS.with(|tls| tls.on.set(std::env::var_os("AQW_PROFILE").is_some()));
     }
 
     pub fn pause() {
-        ON.set(false);
+        HOTSPOTS.with(|tls| tls.on.set(false));
     }
 
     pub struct Timed(bool);
 
     pub fn enter(function: usize, name: impl FnOnce() -> String) -> Timed {
-        if !ON.get() {
-            return Timed(false);
-        }
-        SUMS.with_borrow_mut(|sums| {
-            let sum = sums.entry(function).or_insert_with(|| Sum {
-                name: name(),
-                ..Default::default()
-            });
-            sum.calls += 1;
-            sum.running += 1;
-        });
-        STACK.with_borrow_mut(|stack| stack.push((function, Instant::now(), Duration::ZERO)));
-        Timed(true)
+        HOTSPOTS.with(|tls| {
+            if !tls.on.get() {
+                return Timed(false);
+            }
+            {
+                let mut sums = tls.sums.borrow_mut();
+                let sum = sums.entry(function).or_insert_with(|| Sum {
+                    name: name(),
+                    ..Default::default()
+                });
+                sum.calls += 1;
+                sum.running += 1;
+            }
+            tls.stack
+                .borrow_mut()
+                .push((function, Instant::now(), Duration::ZERO));
+            Timed(true)
+        })
     }
 
     impl Drop for Timed {
@@ -1569,26 +1580,27 @@ pub(crate) mod as3_time {
             if !self.0 {
                 return;
             }
-            STACK.with_borrow_mut(|stack| {
+            HOTSPOTS.with(|tls| {
+                let mut stack = tls.stack.borrow_mut();
                 let (function, started, inner) = stack.pop().expect("entered");
                 let whole = started.elapsed();
                 if let Some(caller) = stack.last_mut() {
                     caller.2 += whole;
                 }
-                SUMS.with_borrow_mut(|sums| {
-                    let sum = sums.get_mut(&function).expect("entered");
-                    sum.running -= 1;
-                    sum.own += whole.saturating_sub(inner);
-                    if sum.running == 0 {
-                        sum.whole += whole;
-                    }
-                });
+                let mut sums = tls.sums.borrow_mut();
+                let sum = sums.get_mut(&function).expect("entered");
+                sum.running -= 1;
+                sum.own += whole.saturating_sub(inner);
+                if sum.running == 0 {
+                    sum.whole += whole;
+                }
             });
         }
     }
 
     pub fn report(clicks: f64) {
-        SUMS.with_borrow(|sums| {
+        HOTSPOTS.with(|tls| {
+            let sums = tls.sums.borrow();
             for by_whole in [false, true] {
                 let mut sums: Vec<_> = sums.values().collect();
                 sums.sort_by_key(|sum| {

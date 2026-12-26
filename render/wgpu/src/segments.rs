@@ -21,13 +21,28 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 // Per thread, not in the shared `Descriptors`: one thread renders one player, and several
 // players (on several threads) can share `Descriptors` (Ruffle's test runner does). A segment
 // must only ever be submitted by the player that recorded it.
-thread_local! {
+// Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+struct SegmentsTls {
     /// Recorded-but-unfinished segments of the current command stream, in order.
-    static SEGMENTS: RefCell<Vec<Segment>> = const { RefCell::new(Vec::new()) };
+    segments: RefCell<Vec<Segment>>,
     /// Total render passes at the last cut.
-    static CUT_AT: Cell<u64> = const { Cell::new(0) };
+    cut_at: Cell<u64>,
     /// Total draw commands at the last cut.
-    static CUT_AT_DRAWS: Cell<u64> = const { Cell::new(0) };
+    cut_at_draws: Cell<u64>,
+}
+
+impl SegmentsTls {
+    const fn new() -> Self {
+        Self {
+            segments: RefCell::new(Vec::new()),
+            cut_at: Cell::new(0),
+            cut_at_draws: Cell::new(0),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: SegmentsTls = const { SegmentsTls::new() };
 }
 
 /// Turu: segments finished and submitted together at most. On Metal, wgpu makes a command
@@ -149,8 +164,10 @@ fn cut_points() -> (u64, u64) {
 }
 
 fn set_cut(at: (u64, u64)) {
-    CUT_AT.with(|c| c.set(at.0));
-    CUT_AT_DRAWS.with(|c| c.set(at.1));
+    TLS.with(|tls| {
+        tls.cut_at.set(at.0);
+        tls.cut_at_draws.set(at.1);
+    });
 }
 
 /// Turu: whether a worker may finish the next segment before the frame is submitted, `pending`
@@ -162,8 +179,8 @@ fn may_start(backend: wgpu::Backend, pending: usize) -> bool {
 
 /// Queues a segment that isn't recorded into any more.
 fn push(descriptors: &Descriptors, recorded: wgpu::CommandEncoder) {
-    SEGMENTS.with(|s| {
-        let mut segments = s.borrow_mut();
+    TLS.with(|tls| {
+        let mut segments = tls.segments.borrow_mut();
         let segment = if may_start(descriptors.backend, segments.len()) {
             Segment::started(recorded)
         } else {
@@ -187,8 +204,9 @@ pub fn maybe_cut(descriptors: &Descriptors, encoder: &mut wgpu::CommandEncoder) 
         return;
     }
     let now = cut_points();
-    if now.0.saturating_sub(CUT_AT.with(Cell::get)) < PASSES_PER_SEGMENT
-        && now.1.saturating_sub(CUT_AT_DRAWS.with(Cell::get)) < DRAWS_PER_SEGMENT
+    let (cut_at, cut_at_draws) = TLS.with(|tls| (tls.cut_at.get(), tls.cut_at_draws.get()));
+    if now.0.saturating_sub(cut_at) < PASSES_PER_SEGMENT
+        && now.1.saturating_sub(cut_at_draws) < DRAWS_PER_SEGMENT
     {
         return;
     }
@@ -267,7 +285,7 @@ pub fn clear() -> usize {
 /// command stream goes on being recorded by another thread (see `crate::render_thread`),
 /// which takes them over with `restore`.
 pub fn take_pending() -> Vec<Segment> {
-    SEGMENTS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    TLS.with(|tls| std::mem::take(&mut *tls.segments.borrow_mut()))
 }
 
 /// Puts segments another thread recorded (`take_pending`) before this thread's own.
@@ -275,8 +293,8 @@ pub fn restore(mut earlier: Vec<Segment>) {
     if earlier.is_empty() {
         return;
     }
-    SEGMENTS.with(|s| {
-        let mut segments = s.borrow_mut();
+    TLS.with(|tls| {
+        let mut segments = tls.segments.borrow_mut();
         earlier.append(&mut segments);
         *segments = earlier;
     });
@@ -286,7 +304,7 @@ pub fn restore(mut earlier: Vec<Segment>) {
 /// elsewhere (`finish_encoders`; on the present thread, see `crate::present`). Only on the
 /// thread that recorded them.
 pub fn take_all(tail: wgpu::CommandEncoder) -> Vec<Segment> {
-    let mut encoders = SEGMENTS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let mut encoders = TLS.with(|tls| std::mem::take(&mut *tls.segments.borrow_mut()));
     set_cut(cut_points());
     encoders.push(Segment::new(tail));
     encoders

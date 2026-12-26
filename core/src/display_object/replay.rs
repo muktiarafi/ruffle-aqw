@@ -34,32 +34,73 @@ pub(crate) mod layers;
 
 const NONE: u32 = u32::MAX;
 
-thread_local! {
+// Turu: single TLS slot for replay and replay::layers to stay within Android Bionic's
+// 128 pthread_key_t limit.
+struct ReplayTls {
     /// Changes to display objects so far (anything that may change how they're drawn).
-    static CHANGES: Cell<u64> = const { Cell::new(0) };
+    changes: Cell<u64>,
     /// Objects hidden or taken off their parent so far (see `Saved::plan`).
-    static HIDES: Cell<u64> = const { Cell::new(0) };
+    hides: Cell<u64>,
+    /// For tests (each runs on a thread of its own): lean render's bookkeeping on or off.
+    #[cfg(test)]
+    forced_tracking: Cell<Option<bool>>,
+    lean_stats: Cell<LeanStats>,
+    /// The last recording's generation (0: none; see `Note`).
+    generation: Cell<u32>,
+    spare: RefCell<Vec<Spare>>,
+    pace: RefCell<Pace>,
+    layers_counts: Cell<[u64; 3]>,
+}
+
+impl ReplayTls {
+    const fn new() -> Self {
+        Self {
+            changes: Cell::new(0),
+            hides: Cell::new(0),
+            #[cfg(test)]
+            forced_tracking: Cell::new(None),
+            lean_stats: Cell::new(LeanStats {
+                walks: 0,
+                walked: 0,
+                reused: 0,
+                reused_nodes: 0,
+                frames: 0,
+                found: 0,
+            }),
+            generation: Cell::new(0),
+            spare: RefCell::new(Vec::new()),
+            pace: RefCell::new(Pace {
+                plain_left: 0,
+                last_pause: 0,
+            }),
+            layers_counts: Cell::new([0; 3]),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: ReplayTls = const { ReplayTls::new() };
 }
 
 /// Called when a display object is hidden, or taken off its parent: a replay must not draw it
 /// (or what's in it) as one of its islands (see `Saved::plan`).
 #[inline]
 pub fn hidden() {
-    HIDES.with(|c| c.set(c.get().wrapping_add(1)));
+    TLS.with(|tls| tls.hides.set(tls.hides.get().wrapping_add(1)));
 }
 
 fn hides() -> u64 {
-    HIDES.with(Cell::get)
+    TLS.with(|tls| tls.hides.get())
 }
 
 /// Called whenever a display object changes in a way that may change how it's drawn.
 #[inline]
 pub fn changed() {
-    CHANGES.with(|c| c.set(c.get().wrapping_add(1)));
+    TLS.with(|tls| tls.changes.set(tls.changes.get().wrapping_add(1)));
 }
 
 fn changes() -> u64 {
-    CHANGES.with(Cell::get)
+    TLS.with(|tls| tls.changes.get())
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -161,7 +202,7 @@ fn fault() -> Fault {
 /// Whether recordings are kept for lean render, and objects marked dirty.
 pub fn lean_tracking() -> bool {
     #[cfg(test)]
-    if let Some(forced) = FORCED_TRACKING.with(Cell::get) {
+    if let Some(forced) = TLS.with(|tls| tls.forced_tracking.get()) {
         return forced;
     }
     // (One flag: every setter of every display object asks.)
@@ -170,14 +211,8 @@ pub fn lean_tracking() -> bool {
 }
 
 #[cfg(test)]
-thread_local! {
-    /// For tests (each runs on a thread of its own): lean render's bookkeeping on or off.
-    static FORCED_TRACKING: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-#[cfg(test)]
 pub(crate) fn force_lean_tracking(on: Option<bool>) {
-    FORCED_TRACKING.with(|f| f.set(on));
+    TLS.with(|tls| tls.forced_tracking.set(on));
 }
 
 /// Per display object, for lean render: where it was in a recording (the recording's
@@ -234,7 +269,7 @@ impl Note {
 /// doesn't reach an object, hidden or behind a cached picture, leaves nothing to go stale.)
 #[inline]
 pub(crate) fn mark_dirty(base: &DisplayObjectBase<'_>) {
-    let now = GENERATION.get();
+    let now = TLS.with(|tls| tls.generation.get());
     // A series of setters on one object (such as x, y, alpha) only needs to
     // mark its branch once per recording. Check before querying the switches.
     if base.render_note.inside.get() != now {
@@ -246,7 +281,7 @@ pub(crate) fn mark_dirty(base: &DisplayObjectBase<'_>) {
 /// it didn't change, only what it is in.
 #[inline]
 pub(crate) fn mark_moved(base: &DisplayObjectBase<'_>) {
-    let now = GENERATION.get();
+    let now = TLS.with(|tls| tls.generation.get());
     if base.render_note.marked.get() != now {
         mark_branch(base, now, true);
     }
@@ -305,27 +340,21 @@ struct LeanStats {
     found: u64,
 }
 
-thread_local! {
-    static LEAN_STATS: Cell<LeanStats> = const { Cell::new(LeanStats { walks: 0, walked: 0, reused: 0, reused_nodes: 0, frames: 0, found: 0 }) };
-    /// The last recording's generation (0: none; see `Note`).
-    static GENERATION: Cell<u32> = const { Cell::new(0) };
-}
-
 /// Begins a new generation (see `Note`).
 fn next_generation() -> u32 {
-    GENERATION.with(|g| {
+    TLS.with(|tls| {
         // (0 is "none".)
-        let next = g.get().wrapping_add(1).max(1);
-        g.set(next);
+        let next = tls.generation.get().wrapping_add(1).max(1);
+        tls.generation.set(next);
         next
     })
 }
 
 fn lean_stats(change: impl FnOnce(&mut LeanStats)) {
-    LEAN_STATS.with(|s| {
-        let mut stats = s.get();
+    TLS.with(|tls| {
+        let mut stats = tls.lean_stats.get();
         change(&mut stats);
-        s.set(stats);
+        tls.lean_stats.set(stats);
     });
 }
 
@@ -461,8 +490,8 @@ pub fn lean_frame_done() {
             walked as f64 / stats.frames as f64,
             gave_up as f64 / stats.frames as f64,
         );
-        LEAN_STATS.with(|s| {
-            s.set(LeanStats {
+        TLS.with(|tls| {
+            tls.lean_stats.set(LeanStats {
                 found: stats.found,
                 ..LeanStats::default()
             })
@@ -921,10 +950,6 @@ struct Spare {
     list_parent: Vec<(u32, u32)>,
 }
 
-thread_local! {
-    static SPARE: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
-}
-
 /// A list kept for the next recording, unless it's far bigger than what the last one needed
 /// (a crowded room was left).
 fn kept<T>(mut list: Vec<T>, needed: usize) -> Vec<T> {
@@ -1054,8 +1079,8 @@ impl<'gc> Recorder<'gc> {
             list_parent: kept(list_parent, needed),
             nodes: kept(nodes, needed),
         };
-        SPARE.with(|s| {
-            let mut s = s.borrow_mut();
+        TLS.with(|tls| {
+            let mut s = tls.spare.borrow_mut();
             if s.len() < 2 {
                 s.push(spare);
             }
@@ -1085,7 +1110,7 @@ impl<'gc> Recorder<'gc> {
             generation,
             ..Self::new()
         };
-        if let Some(spare) = SPARE.with(|s| s.borrow_mut().pop()) {
+        if let Some(spare) = TLS.with(|tls| tls.spare.borrow_mut().pop()) {
             recorder.nodes = spare.nodes;
             recorder.lists[0].ops = spare.ops;
             recorder.spare_drawn = spare.drawn;
@@ -2380,10 +2405,6 @@ impl Pace {
     }
 }
 
-thread_local! {
-    static PACE: RefCell<Pace> = const { RefCell::new(Pace { plain_left: 0, last_pause: 0 }) };
-}
-
 /// Where `Player::render` keeps the program between pictures.
 #[derive(Collect, Default)]
 #[collect(no_drop)]
@@ -2426,7 +2447,9 @@ impl<'gc> Saved<'gc> {
         if interp::amount().is_none() {
             // Lean render without interpolation: every picture is a walk, recorded so the
             // next one can draw what hasn't changed from it, while that pays (see `Pace`).
-            if !lean_verify() && !every_walk() && PACE.with(|pace| pace.borrow_mut().walk_plainly())
+            if !lean_verify()
+                && !every_walk()
+                && TLS.with(|tls| tls.pace.borrow_mut().walk_plainly())
             {
                 self.0 = None;
                 return Plan::Walk;
@@ -2509,7 +2532,7 @@ impl<'gc> Saved<'gc> {
         let result = recorder.finish(commands);
         if recorder.lean && interp::amount().is_none() && recorder.prev.is_some() {
             let (walked, _, reused) = recorder.counts;
-            PACE.with(|pace| pace.borrow_mut().recorded(walked, reused));
+            TLS.with(|tls| tls.pace.borrow_mut().recorded(walked, reused));
         }
         recorder.recycle();
         match result {
@@ -2556,7 +2579,7 @@ mod tests {
     use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
 
     fn begin_recording(generation: u32) {
-        GENERATION.with(|g| g.set(generation));
+        TLS.with(|tls| tls.generation.set(generation));
     }
 
     /// Reapply AQW-style display properties without rendering. Compare a

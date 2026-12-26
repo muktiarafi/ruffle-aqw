@@ -131,11 +131,21 @@ mod made_for {
 
     type Made = (Weak<dyn ShapeHandleImpl>, u32);
 
-    thread_local! {
+    // Turu: stored inside `super::TLS` to share one pthread_key_t on Android.
+    pub(super) struct Tls {
         /// By the tessellation's address. (The weak pointer keeps the address from being
         /// given to another one while its entry is here.)
-        static MADE: RefCell<HashMap<usize, Made>> = RefCell::new(HashMap::new());
-        static NEXT_PRUNE: Cell<usize> = const { Cell::new(4096) };
+        made: RefCell<HashMap<usize, Made>>,
+        next_prune: Cell<usize>,
+    }
+
+    impl Default for Tls {
+        fn default() -> Self {
+            Self {
+                made: RefCell::new(HashMap::new()),
+                next_prune: Cell::new(4096),
+            }
+        }
     }
 
     fn address(handle: &ShapeHandle) -> usize {
@@ -147,11 +157,11 @@ mod made_for {
     }
 
     pub(super) fn note(handle: &ShapeHandle, cache: u32) {
-        MADE.with(|made| {
-            let mut made = made.borrow_mut();
-            if made.len() >= NEXT_PRUNE.with(Cell::get) {
+        super::TLS.with(|tls| {
+            let mut made = tls.made_for.made.borrow_mut();
+            if made.len() >= tls.made_for.next_prune.get() {
                 made.retain(|_, entry| entry.0.strong_count() > 0);
-                NEXT_PRUNE.with(|next| next.set((made.len() * 2).max(4096)));
+                tls.made_for.next_prune.set((made.len() * 2).max(4096));
             }
             made.insert(address(handle), (Arc::downgrade(&handle.0), cache));
         });
@@ -159,8 +169,8 @@ mod made_for {
 
     /// `new` takes `old`'s place in its cache (a tessellation made in the background).
     pub(super) fn pass_on(old: &ShapeHandle, new: &ShapeHandle) {
-        MADE.with(|made| {
-            let mut made = made.borrow_mut();
+        super::TLS.with(|tls| {
+            let mut made = tls.made_for.made.borrow_mut();
             if let Some(cache) = made.get(&address(old)).map(|made| made.1) {
                 made.insert(address(new), (Arc::downgrade(&new.0), cache));
             }
@@ -169,12 +179,18 @@ mod made_for {
 
     /// The cache `handle` was made for, if known (for the checks' reports).
     pub(super) fn cache_of(handle: &ShapeHandle) -> Option<u32> {
-        MADE.with(|made| made.borrow().get(&address(handle)).map(|made| made.1))
+        super::TLS.with(|tls| {
+            tls.made_for
+                .made
+                .borrow()
+                .get(&address(handle))
+                .map(|made| made.1)
+        })
     }
 
     pub(super) fn alike(a: &ShapeHandle, b: &ShapeHandle) -> bool {
-        MADE.with(|made| {
-            let made = made.borrow();
+        super::TLS.with(|tls| {
+            let made = tls.made_for.made.borrow();
             match (made.get(&address(a)), made.get(&address(b))) {
                 (Some(a), Some(b)) => a.1 == b.1,
                 _ => false,
@@ -373,16 +389,36 @@ fn scale_threshold() -> f32 {
     }
 }
 
-thread_local! {
+// Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+struct TessellationCacheTls {
     /// AQW build: seconds since the player started, as of the last render (see `set_clock`).
-    static CLOCK: Cell<u32> = const { Cell::new(0) };
+    clock: Cell<u32>,
     /// AQW build: every shared tessellation cache, for `evict_unused`.
-    static REGISTRY: RefCell<Vec<Weak<RefCell<TessellationCache>>>> =
-        const { RefCell::new(Vec::new()) };
+    registry: RefCell<Vec<Weak<RefCell<TessellationCache>>>>,
     /// Registry length at which dead entries are next removed (see `new_shared`).
-    static NEXT_PRUNE: Cell<usize> = const { Cell::new(4096) };
+    next_prune: Cell<usize>,
     /// The next cache's number (see `made_alike`).
-    static NEXT_ID: Cell<u32> = const { Cell::new(0) };
+    next_id: Cell<u32>,
+    /// Picture counter for `RUFFLE_TEST_PICTURE_CLOCK`.
+    pictures: Cell<u32>,
+    made_for: made_for::Tls,
+}
+
+impl Default for TessellationCacheTls {
+    fn default() -> Self {
+        Self {
+            clock: Cell::new(0),
+            registry: RefCell::new(Vec::new()),
+            next_prune: Cell::new(4096),
+            next_id: Cell::new(0),
+            pictures: Cell::new(0),
+            made_for: made_for::Tls::default(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: TessellationCacheTls = TessellationCacheTls::default();
 }
 
 /// AQW build: whether a tessellation made at `cached` scale can be drawn at `target`. With
@@ -399,19 +435,21 @@ pub(crate) fn near_scale(target: f32, cached: f32) -> bool {
 /// took, so that two runs draw the same pictures (what is kept for a stretched shape depends
 /// on the second its lookups missed in).
 pub(crate) fn set_clock(secs: u32) {
-    thread_local!(static PICTURES: Cell<u32> = const { Cell::new(0) });
     static BY_PICTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let secs =
-        if *BY_PICTURE.get_or_init(|| std::env::var_os("RUFFLE_TEST_PICTURE_CLOCK").is_some()) {
-            PICTURES.replace(PICTURES.get() + 1) / 15
+    let by_picture =
+        *BY_PICTURE.get_or_init(|| std::env::var_os("RUFFLE_TEST_PICTURE_CLOCK").is_some());
+    TLS.with(|tls| {
+        let secs = if by_picture {
+            tls.pictures.replace(tls.pictures.get() + 1) / 15
         } else {
             secs
         };
-    CLOCK.with(|c| c.set(secs));
+        tls.clock.set(secs);
+    });
 }
 
 fn clock() -> u32 {
-    CLOCK.with(Cell::get)
+    TLS.with(|tls| tls.clock.get())
 }
 
 /// Turu: `evict_unused`'s seconds when memory is short, or the user asked to free it.
@@ -430,8 +468,8 @@ pub fn evict_unused(unused_secs: u32) -> usize {
         crate::display_object::graphic::shared_shapes::drop_all();
     }
     let cutoff = clock().saturating_sub(unused_secs);
-    REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
+    TLS.with(|tls| {
+        let mut registry = tls.registry.borrow_mut();
         let mut freed = 0;
         registry.retain(|cache| {
             let Some(cache) = cache.upgrade() else {
@@ -465,9 +503,9 @@ impl TessellationCache {
             stretch_miss_at: u32::MAX,
             stretch_misses_then: 0,
             parked: None,
-            id: NEXT_ID.with(|next| {
-                let id = next.get();
-                next.set(id.wrapping_add(1));
+            id: TLS.with(|tls| {
+                let id = tls.next_id.get();
+                tls.next_id.set(id.wrapping_add(1));
                 id
             }),
         }
@@ -476,13 +514,13 @@ impl TessellationCache {
     /// AQW build: a new, empty cache to share, registered for `evict_unused`.
     pub(crate) fn new_shared() -> Rc<RefCell<Self>> {
         let cache = Rc::new(RefCell::new(Self::new()));
-        REGISTRY.with(|registry| {
-            let mut registry = registry.borrow_mut();
+        TLS.with(|tls| {
+            let mut registry = tls.registry.borrow_mut();
             // Dead entries keep their (small) allocation; drop them now and then, so scripts
             // creating many `Shape`s over hours don't pile them up.
-            if registry.len() >= NEXT_PRUNE.with(Cell::get) {
+            if registry.len() >= tls.next_prune.get() {
                 registry.retain(|cache| cache.strong_count() > 0);
-                NEXT_PRUNE.with(|next| next.set((registry.len() * 2).max(4096)));
+                tls.next_prune.set((registry.len() * 2).max(4096));
             }
             registry.push(Rc::downgrade(&cache));
         });

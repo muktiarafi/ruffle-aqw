@@ -645,11 +645,6 @@ pub mod shared_shapes {
     /// Of those, the ones read on the thread that runs the frames (a hit test, a tessellation
     /// outside a frame's background batch); the rest were read by a worker.
     static READ_IN_FRAME: AtomicU64 = AtomicU64::new(0);
-
-    thread_local! {
-        /// Whether this thread runs the frames (it calls `sweep`).
-        static RUNS_FRAMES: Cell<bool> = const { Cell::new(false) };
-    }
     /// Times a hit test made a lazy shape's parse be held for longer.
     static PICKED: AtomicU64 = AtomicU64::new(0);
 
@@ -669,19 +664,45 @@ pub mod shared_shapes {
         longest: std::time::Duration,
     }
 
+    // Turu: single TLS slot for `shared_shapes` to stay within Android Bionic's 128 pthread_key_t limit.
+    struct SharedShapesTls {
+        /// Whether this thread runs the frames (it calls `sweep`).
+        runs_frames: Cell<bool>,
+        scan_times: Cell<ScanTimes>,
+        sweep_calls: Cell<u32>,
+        shapes: RefCell<HashMap<Key, Weak<LazyShape>>>,
+        /// Entry count at which entries whose shape is gone are removed.
+        next_prune: Cell<usize>,
+        /// (Shape tags parsed, shape tags given an existing parse), for the perf log.
+        counts: Cell<(u64, u64)>,
+    }
+
+    impl Default for SharedShapesTls {
+        fn default() -> Self {
+            Self {
+                runs_frames: Cell::new(false),
+                scan_times: Cell::new(ScanTimes::default()),
+                sweep_calls: Cell::new(0),
+                shapes: RefCell::new(HashMap::new()),
+                next_prune: Cell::new(1024),
+                counts: Cell::new((0, 0)),
+            }
+        }
+    }
+
     thread_local! {
-        static SCAN_TIMES: Cell<ScanTimes> = Cell::new(ScanTimes::default());
+        static TLS: SharedShapesTls = SharedShapesTls::default();
     }
 
     #[cold]
     fn record_scan(elapsed: std::time::Duration, records: usize) {
-        SCAN_TIMES.with(|times| {
-            let mut batch = times.take();
+        TLS.with(|tls| {
+            let mut batch = tls.scan_times.take();
             batch.tags += 1;
             batch.records += records as u64;
             batch.total += elapsed;
             batch.longest = batch.longest.max(elapsed);
-            times.set(batch);
+            tls.scan_times.set(batch);
         });
     }
 
@@ -829,7 +850,7 @@ pub mod shared_shapes {
                 shape
             };
             READ_AGAIN.fetch_add(1, Ordering::Relaxed);
-            if RUNS_FRAMES.with(Cell::get) {
+            if TLS.with(|tls| tls.runs_frames.get()) {
                 READ_IN_FRAME.fetch_add(1, Ordering::Relaxed);
             }
             if self.used.load(Ordering::Relaxed) != KEPT {
@@ -867,7 +888,7 @@ pub mod shared_shapes {
                 .clone();
             held.unwrap_or_else(|| {
                 READ_AGAIN.fetch_add(1, Ordering::Relaxed);
-                if RUNS_FRAMES.with(Cell::get) {
+                if TLS.with(|tls| tls.runs_frames.get()) {
                     READ_IN_FRAME.fetch_add(1, Ordering::Relaxed);
                 }
                 Arc::new(self.read())
@@ -887,13 +908,11 @@ pub mod shared_shapes {
     /// sweeps. What is dropped is freed on a thread of its own (a room's shapes are hundreds
     /// of thousands of small blocks).
     pub fn sweep() {
-        thread_local! {
-            static CALLS: Cell<u32> = const { Cell::new(0) };
-        }
-        RUNS_FRAMES.with(|runs| runs.set(true));
+        TLS.with(|tls| tls.runs_frames.set(true));
         let (sweep_frames, keep_ticks) = pace();
         if lazy().is_none()
-            || CALLS.with(|calls| calls.replace(calls.get() + 1)) % sweep_frames != 0
+            || TLS.with(|tls| tls.sweep_calls.replace(tls.sweep_calls.get() + 1)) % sweep_frames
+                != 0
         {
             return;
         }
@@ -964,7 +983,7 @@ pub mod shared_shapes {
     /// held for longer), for the perf log.
     pub fn lazy_counts() -> (u64, u64, u64, usize, u64) {
         if lazy().is_some_and(|options| options.trace_scan) {
-            let batch = SCAN_TIMES.with(Cell::take);
+            let batch = TLS.with(|tls| tls.scan_times.take());
             if batch.tags != 0 {
                 tracing::info!(
                     target: "ruffle_aqw_perf",
@@ -983,14 +1002,6 @@ pub mod shared_shapes {
             HELD.lock().unwrap_or_else(PoisonError::into_inner).len(),
             PICKED.load(Ordering::Relaxed),
         )
-    }
-
-    thread_local! {
-        static SHAPES: RefCell<HashMap<Key, Weak<LazyShape>>> = RefCell::new(HashMap::new());
-        /// Entry count at which entries whose shape is gone are removed.
-        static NEXT_PRUNE: Cell<usize> = const { Cell::new(1024) };
-        /// (Shape tags parsed, shape tags given an existing parse), for the perf log.
-        static COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     }
 
     fn key(bytes: &[u8], version: u8, swf_version: u8, check_source: bool) -> Key {
@@ -1028,39 +1039,37 @@ pub mod shared_shapes {
         // part of safe mode.)
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("RUFFLE_NO_SHARED_PARSES").is_some()) {
-            COUNTS.with(|counts| {
-                let (parsed, reused) = counts.get();
-                counts.set((parsed + 1, reused));
+            TLS.with(|tls| {
+                let (parsed, reused) = tls.counts.get();
+                tls.counts.set((parsed + 1, reused));
             });
             return LazyShape::of_tag(version, slice, parse);
         }
         let check_source = lazy().is_some();
         let key = key(bytes, version, swf_version, check_source);
-        if let Some(shape) = SHAPES.with_borrow(|shapes| shapes.get(&key).and_then(Weak::upgrade))
+        if let Some(shape) = TLS.with(|tls| tls.shapes.borrow().get(&key).and_then(Weak::upgrade))
             && (!check_source || source_matches(shape.source.as_ref(), bytes))
         {
-            COUNTS.with(|counts| {
-                let (parsed, reused) = counts.get();
-                counts.set((parsed, reused + 1));
+            TLS.with(|tls| {
+                let (parsed, reused) = tls.counts.get();
+                tls.counts.set((parsed, reused + 1));
             });
             return Ok(shape);
         }
         let shape = LazyShape::of_tag(version, slice, parse)?;
-        SHAPES.with_borrow_mut(|shapes| {
+        TLS.with(|tls| {
+            let mut shapes = tls.shapes.borrow_mut();
             // A tag outside the movie data falls back to an eager parse. There
             // are no original bytes to verify against a later lazy lookup.
-            if check_source && shape.source.is_none() {
-                return;
+            if !check_source || shape.source.is_some() {
+                if shapes.len() >= tls.next_prune.get() {
+                    shapes.retain(|_, shape| shape.strong_count() > 0);
+                    tls.next_prune.set((shapes.len() * 2).max(1024));
+                }
+                shapes.insert(key, Arc::downgrade(&shape));
             }
-            if shapes.len() >= NEXT_PRUNE.with(Cell::get) {
-                shapes.retain(|_, shape| shape.strong_count() > 0);
-                NEXT_PRUNE.with(|next| next.set((shapes.len() * 2).max(1024)));
-            }
-            shapes.insert(key, Arc::downgrade(&shape));
-        });
-        COUNTS.with(|counts| {
-            let (parsed, reused) = counts.get();
-            counts.set((parsed + 1, reused));
+            let (parsed, reused) = tls.counts.get();
+            tls.counts.set((parsed + 1, reused));
         });
         Ok(shape)
     }
@@ -1068,7 +1077,8 @@ pub mod shared_shapes {
     /// Diagnostic only. Visit live shared sources without parsing them, changing
     /// their last-use marks, or keeping another registry of movie buffers.
     pub(crate) fn visit_sources(mut visit: impl FnMut(&SwfSlice)) {
-        SHAPES.with_borrow(|shapes| {
+        TLS.with(|tls| {
+            let shapes = tls.shapes.borrow();
             for weak in shapes.values() {
                 if let Some(shape) = weak.upgrade()
                     && let Some((source, _)) = &shape.source
@@ -1155,7 +1165,7 @@ pub mod shared_shapes {
 
     /// (Shape tags parsed, shape tags given an existing parse) so far, for the perf log.
     pub fn counts() -> (u64, u64) {
-        COUNTS.with(Cell::get)
+        TLS.with(|tls| tls.counts.get())
     }
 }
 
@@ -1329,7 +1339,7 @@ pub mod deferred_shapes {
             source: &dyn BitmapSource,
         ) -> Rc<Self> {
             let placeholder = ShapeHandle(Arc::new(Placeholder));
-            let ticket = NEXT_TICKET.with(|next| next.replace(next.get() + 1));
+            let ticket = TLS.with(|tls| tls.next_ticket.replace(tls.next_ticket.get() + 1));
             let started = renderer.start_needed_shape(
                 ticket,
                 ruffle_render::backend::ShapeJob::Parsed(shape.clone()),
@@ -1353,8 +1363,10 @@ pub mod deferred_shapes {
                 placeholder,
                 wait: false,
             };
-            RUNNING.with_borrow_mut(|running| running.insert(ticket, job));
-            IN_BETWEENS.with_borrow_mut(|tickets| tickets.push(ticket));
+            TLS.with(|tls| {
+                tls.running.borrow_mut().insert(ticket, job);
+                tls.in_betweens.borrow_mut().push(ticket);
+            });
             this
         }
 
@@ -1367,30 +1379,39 @@ pub mod deferred_shapes {
         }
     }
 
-    thread_local! {
+    // Turu: single TLS slot for `deferred_shapes` to stay within Android Bionic's 128 pthread_key_t limit.
+    #[derive(Default)]
+    struct DeferredShapesTls {
         /// The in-betweens started for this picture.
-        static IN_BETWEENS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        in_betweens: RefCell<Vec<u64>>,
+        active: Cell<bool>,
         /// Queued in this frame (until `resolve`).
-        static JOBS: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+        jobs: RefCell<Vec<Job>>,
         /// Started and not done yet, by ticket.
-        static RUNNING: RefCell<HashMap<u64, Job>> = RefCell::new(HashMap::new());
-        static NEXT_TICKET: Cell<u64> = const { Cell::new(0) };
+        running: RefCell<HashMap<u64, Job>>,
+        next_ticket: Cell<u64>,
         /// How long a frame waits for its shapes (`None`: until they're done).
-        static WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+        wait: Cell<Option<Duration>>,
         /// Cached objects drawn blank, left with their last picture, or drawn with a part
         /// that was, because shapes weren't ready, by their cache texture: the texture (weak)
         /// and the tickets of the tessellations they wait for (see `take_cache_pending`).
-        static PENDING_CACHES: RefCell<
-            HashMap<*const (), (Weak<dyn BitmapHandleImpl>, CacheTickets)>,
-        > = RefCell::new(HashMap::new());
+        pending_caches: RefCell<HashMap<*const (), (Weak<dyn BitmapHandleImpl>, CacheTickets)>>,
         /// The cache textures whose contents are being walked right now, outermost first
         /// (see `enter_cache`).
-        static CACHE_STACK: RefCell<Vec<BitmapHandle>> = const { RefCell::new(Vec::new()) };
+        cache_stack: RefCell<Vec<BitmapHandle>>,
         /// Tessellated and not uploaded yet, oldest first: what a frame's upload budget left
         /// for the next ones (see `upload_budget`). Their jobs are still in `RUNNING`.
-        static READY: RefCell<Vec<(u64, ruffle_render::backend::TessellatedShape)>> =
-            const { RefCell::new(Vec::new()) };
+        ready: RefCell<Vec<(u64, ruffle_render::backend::TessellatedShape)>>,
+        /// The new shapes of the draw being walked; `None` outside of one.
+        draw: RefCell<Option<Vec<DrawJob>>>,
+        held: RefCell<Held>,
+        /// Shapes of held draws that were let go of while another draw is being walked, which
+        /// may have come across what stood in for them.
+        late: RefCell<Vec<(ShapeHandle, Option<ShapeHandle>)>>,
+    }
+
+    thread_local! {
+        static TLS: DeferredShapesTls = DeferredShapesTls::default();
     }
 
     /// How long a frame may spend uploading finished tessellations before it leaves the rest
@@ -1458,33 +1479,36 @@ pub mod deferred_shapes {
     /// finished pictures (their entries precede its own).
     pub fn take_cache_pending(handle: &BitmapHandle) -> bool {
         let key = cache_key(handle);
-        let waiting = PENDING_CACHES.with_borrow(|pending| {
-            pending.get(&key).map(|(_, tickets)| {
-                RUNNING.with_borrow(|running| {
+        TLS.with(|tls| {
+            let waiting = {
+                let pending = tls.pending_caches.borrow();
+                let running = tls.running.borrow();
+                pending.get(&key).map(|(_, tickets)| {
                     tickets
                         .ids
                         .iter()
                         .any(|ticket| running.contains_key(ticket))
                 })
-            })
-        });
-        match waiting {
-            None => false,
-            Some(true) => false,
-            Some(false) => {
-                PENDING_CACHES.with_borrow_mut(|pending| pending.remove(&key));
-                true
+            };
+            match waiting {
+                None | Some(true) => false,
+                Some(false) => {
+                    tls.pending_caches.borrow_mut().remove(&key);
+                    true
+                }
             }
-        }
+        })
     }
 
     /// `take_cache_pending` without taking: for a self-check's dry walk (see `self_check`).
     pub fn cache_pending_done(handle: &BitmapHandle) -> bool {
         let key = cache_key(handle);
-        PENDING_CACHES.with_borrow(|pending| {
-            pending.get(&key).is_some_and(|(_, tickets)| {
-                RUNNING.with_borrow(|running| !tickets.ids.iter().any(|t| running.contains_key(t)))
-            })
+        TLS.with(|tls| {
+            let pending = tls.pending_caches.borrow();
+            let running = tls.running.borrow();
+            pending
+                .get(&key)
+                .is_some_and(|(_, tickets)| !tickets.ids.iter().any(|t| running.contains_key(t)))
         })
     }
 
@@ -1492,12 +1516,13 @@ pub mod deferred_shapes {
     /// done and not drawn yet): it keeps its last picture meanwhile (see `self_check`).
     pub fn cache_waits(handle: &BitmapHandle) -> bool {
         let key = cache_key(handle);
-        PENDING_CACHES.with_borrow(|pending| pending.contains_key(&key))
+        TLS.with(|tls| tls.pending_caches.borrow().contains_key(&key))
     }
 
     /// Adds `tickets` to what the cached object drawn into `handle` waits for.
     fn mark_cache_pending(handle: &BitmapHandle, tickets: &CacheTickets, pruned: &mut bool) {
-        PENDING_CACHES.with_borrow_mut(|pending| {
+        TLS.with(|tls| {
+            let mut pending = tls.pending_caches.borrow_mut();
             // At most one full scan per resolve, including all ancestors. Dead
             // entries only own weak references, so later removals can wait.
             if !*pruned && pending.len() >= 1024 {
@@ -1517,13 +1542,14 @@ pub mod deferred_shapes {
     /// like the walk; only the walk tells (a `BitmapData.draw` of part of the stage has no
     /// cached objects above it on the stage that take part).
     pub fn enter_cache(handle: &BitmapHandle) {
-        CACHE_STACK.with_borrow_mut(|stack| stack.push(handle.clone()));
+        TLS.with(|tls| tls.cache_stack.borrow_mut().push(handle.clone()));
     }
 
     /// Ends the walk `enter_cache` started, returning the ancestors of the entry about to be
     /// pushed: the cached objects still being walked, innermost first.
     pub fn leave_cache() -> Vec<BitmapHandle> {
-        CACHE_STACK.with_borrow_mut(|stack| {
+        TLS.with(|tls| {
+            let mut stack = tls.cache_stack.borrow_mut();
             stack.pop();
             stack.iter().rev().cloned().collect()
         })
@@ -1534,19 +1560,23 @@ pub mod deferred_shapes {
     /// storage is freed last of all, when the graphics driver is already gone). Returns how
     /// many were still running.
     pub fn shutdown() -> usize {
-        ACTIVE.with(|active| active.set(false));
-        for job in JOBS.with_borrow_mut(std::mem::take) {
+        let (jobs, running) = TLS.with(|tls| {
+            tls.active.set(false);
+            let jobs = std::mem::take(&mut *tls.jobs.borrow_mut());
+            let running = std::mem::take(&mut *tls.running.borrow_mut());
+            tls.in_betweens.borrow_mut().clear();
+            tls.pending_caches.borrow_mut().clear();
+            tls.cache_stack.borrow_mut().clear();
+            tls.ready.borrow_mut().clear();
+            (jobs, running)
+        });
+        for job in jobs {
             job.finish(None, 0);
         }
-        let running = RUNNING.with_borrow_mut(std::mem::take);
         let count = running.len();
         for job in running.into_values() {
             job.finish(None, 0);
         }
-        IN_BETWEENS.with_borrow_mut(Vec::clear);
-        PENDING_CACHES.with_borrow_mut(|pending| pending.clear());
-        CACHE_STACK.with_borrow_mut(|stack| stack.clear());
-        READY.with_borrow_mut(|ready| ready.clear());
         count
     }
 
@@ -1565,7 +1595,7 @@ pub mod deferred_shapes {
     /// How long a frame waits for its new shapes before it's drawn without those still being
     /// tessellated (`None`, the default: until they're all done).
     pub fn set_wait(wait: Option<Duration>) {
-        WAIT.with(|w| w.set(wait));
+        TLS.with(|tls| tls.wait.set(wait));
     }
 
     /// Whether tessellations are queued or still running (to be swapped in later), of those
@@ -1573,12 +1603,14 @@ pub mod deferred_shapes {
     /// are drawn again in every picture, never from a recording, and a very detailed one has
     /// a frame on its way for all of its first loop.
     pub fn has_jobs() -> bool {
-        JOBS.with_borrow(|jobs| jobs.iter().any(|job| job.wait))
-            || RUNNING.with_borrow(|running| running.values().any(|job| job.wait))
+        TLS.with(|tls| {
+            tls.jobs.borrow().iter().any(|job| job.wait)
+                || tls.running.borrow().values().any(|job| job.wait)
+        })
     }
 
     pub fn is_active() -> bool {
-        ACTIVE.with(Cell::get)
+        TLS.with(|tls| tls.active.get())
     }
 
     /// Whether `handle` stands in for a tessellation not done yet.
@@ -1592,9 +1624,9 @@ pub mod deferred_shapes {
     /// inside a cached object, which is drawn once and kept (it's drawn again when its shapes
     /// are done, which takes their placeholders to be in its commands).
     pub fn may_stand_in() -> bool {
-        is_active()
-            && WAIT.with(Cell::get).is_some()
-            && CACHE_STACK.with_borrow(|stack| stack.is_empty())
+        TLS.with(|tls| {
+            tls.active.get() && tls.wait.get().is_some() && tls.cache_stack.borrow().is_empty()
+        })
     }
 
     /// Queues a tessellation; returns its placeholder handle. `wait`: whether the frame waits
@@ -1608,8 +1640,8 @@ pub mod deferred_shapes {
         wait: bool,
     ) -> ShapeHandle {
         let placeholder = ShapeHandle(Arc::new(Placeholder));
-        JOBS.with_borrow_mut(|jobs| {
-            jobs.push(Job {
+        TLS.with(|tls| {
+            tls.jobs.borrow_mut().push(Job {
                 movie: Library::movie_addr(movie),
                 id,
                 shape,
@@ -1713,9 +1745,11 @@ pub mod deferred_shapes {
 
     impl Scope {
         pub fn begin() -> Self {
-            ACTIVE.with(|active| active.set(enabled()));
-            // Left over from a walk that panicked, if anything.
-            CACHE_STACK.with_borrow_mut(|stack| stack.clear());
+            TLS.with(|tls| {
+                tls.active.set(enabled());
+                // Left over from a walk that panicked, if anything.
+                tls.cache_stack.borrow_mut().clear();
+            });
             Self(())
         }
 
@@ -1729,9 +1763,13 @@ pub mod deferred_shapes {
             commands: &mut CommandList,
             cache_draws: &mut Vec<BitmapCacheEntry>,
         ) {
-            ACTIVE.with(|active| active.set(false));
-            let jobs = JOBS.with_borrow_mut(std::mem::take);
-            if jobs.is_empty() && RUNNING.with_borrow(|running| running.is_empty()) {
+            let (jobs, any_running) = TLS.with(|tls| {
+                tls.active.set(false);
+                let jobs = std::mem::take(&mut *tls.jobs.borrow_mut());
+                let any_running = !tls.running.borrow().is_empty();
+                (jobs, any_running)
+            });
+            if jobs.is_empty() && !any_running {
                 return;
             }
             let source_of = |movie: usize| {
@@ -1751,8 +1789,8 @@ pub mod deferred_shapes {
             let mut tickets = Vec::with_capacity(new_count);
             let sources: Vec<_> = jobs.iter().map(|job| source_of(job.movie)).collect();
             let mut work = Vec::with_capacity(new_count);
-            let wait = WAIT.with(Cell::get);
-            RUNNING.with_borrow_mut(|running| running.reserve(new_count));
+            let wait = TLS.with(|tls| tls.wait.get());
+            TLS.with(|tls| tls.running.borrow_mut().reserve(new_count));
             for (job, source) in jobs.into_iter().zip(&sources) {
                 let Some(source) = source else {
                     // Its movie's library is gone: nothing to tessellate it with.
@@ -1760,7 +1798,7 @@ pub mod deferred_shapes {
                     results.insert(key(&job.placeholder), Resolution::Finished(None));
                     continue;
                 };
-                let ticket = NEXT_TICKET.with(|next| next.replace(next.get() + 1));
+                let ticket = TLS.with(|tls| tls.next_ticket.replace(tls.next_ticket.get() + 1));
                 if job.wait || wait.is_none() {
                     tickets.push(ticket);
                 }
@@ -1771,7 +1809,7 @@ pub mod deferred_shapes {
                     job.scale.stretch,
                     source as &dyn BitmapSource,
                 ));
-                RUNNING.with_borrow_mut(|running| running.insert(ticket, job));
+                TLS.with(|tls| tls.running.borrow_mut().insert(ticket, job));
             }
 
             // Workers need only their input and bitmap sizes. They can start while we
@@ -1783,7 +1821,8 @@ pub mod deferred_shapes {
             let dispatched = batch_start.map(|_| Instant::now());
 
             // The tickets the frame can't do without (see the module), this frame's or not.
-            RUNNING.with_borrow(|running| {
+            TLS.with(|tls| {
+                let running = tls.running.borrow();
                 results.reserve(running.len());
                 results.extend(
                     running
@@ -1798,7 +1837,7 @@ pub mod deferred_shapes {
             }
             let mut needed: Vec<u64> = needed.into_iter().collect();
             let masks = needed.len();
-            needed.extend(IN_BETWEENS.with_borrow_mut(std::mem::take));
+            needed.extend(TLS.with(|tls| std::mem::take(&mut *tls.in_betweens.borrow_mut())));
 
             // Preserve the full wait allowance and the older uploads' priority.
             let waiting_since = Instant::now();
@@ -1816,12 +1855,11 @@ pub mod deferred_shapes {
                         && uploading_since.elapsed() >= budget
                         && !needed.contains(&ticket)
                     {
-                        READY.with_borrow_mut(|ready| ready.push((ticket, tessellated)));
+                        TLS.with(|tls| tls.ready.borrow_mut().push((ticket, tessellated)));
                         put_off += 1;
                         continue;
                     }
-                    let Some(job) = RUNNING.with_borrow_mut(|running| running.remove(&ticket))
-                    else {
+                    let Some(job) = TLS.with(|tls| tls.running.borrow_mut().remove(&ticket)) else {
                         continue;
                     };
                     let (micros, vertices) = (tessellated.micros, tessellated.vertices);
@@ -1864,7 +1902,7 @@ pub mod deferred_shapes {
             if let Some(slice) = entry_head_wait(new_count, masks, wait, budget)
                 && started.is_empty()
                 && !tickets.is_empty()
-                && READY.with_borrow(Vec::is_empty)
+                && TLS.with(|tls| tls.ready.borrow().is_empty())
                 && entry_hold().is_some()
                 && !wait_for_cached()
                 && entry_overlap_enabled()
@@ -1881,7 +1919,7 @@ pub mod deferred_shapes {
                 }
             }
             let collected = renderer.collect_shapes(deadline, &tickets, &needed);
-            let mut done = READY.with_borrow_mut(std::mem::take);
+            let mut done = TLS.with(|tls| std::mem::take(&mut *tls.ready.borrow_mut()));
             if done.is_empty() && started.is_empty() {
                 // Normal background path. Reuse the collector's allocation directly.
                 done = collected;
@@ -1904,7 +1942,8 @@ pub mod deferred_shapes {
                 // (Those done by now are no longer running, and are not waited for. Nor is a
                 // job the frame never waits for, a very detailed tween's frame: it is known
                 // to take longer than the hold.)
-                let held: Vec<u64> = RUNNING.with_borrow(|running| {
+                let held: Vec<u64> = TLS.with(|tls| {
+                    let running = tls.running.borrow();
                     held.into_iter()
                         .filter(|ticket| running.get(ticket).is_some_and(|job| job.wait))
                         .collect()
@@ -1912,7 +1951,7 @@ pub mod deferred_shapes {
                 if !held.is_empty() {
                     let overlap = overlap_entry_uploads(
                         done.len(),
-                        RUNNING.with_borrow(HashMap::len),
+                        TLS.with(|tls| tls.running.borrow().len()),
                         budget,
                     ) && {
                         // A pending tween elsewhere must not trigger overlap.
@@ -1956,16 +1995,17 @@ pub mod deferred_shapes {
             upload(renderer, done, &mut results, uploading_since);
             let uploaded = batch_start.map(|_| Instant::now());
             // Still being tessellated: left out of this frame.
-            let outstanding = RUNNING.with_borrow(HashMap::len);
-            let waiting = RUNNING.with_borrow(|jobs| {
-                if jobs.is_empty() {
+            let (outstanding, waiting) = TLS.with(|tls| {
+                let jobs = tls.running.borrow();
+                let waiting = if jobs.is_empty() {
                     0
                 } else {
                     tickets
                         .iter()
                         .filter(|&ticket| jobs.contains_key(ticket))
                         .count()
-                }
+                };
+                (jobs.len(), waiting)
             });
             if waiting > 0 || put_off > 0 {
                 tracing::info!(
@@ -2280,9 +2320,12 @@ pub mod deferred_shapes {
         fn drop(&mut self) {
             // Only matters if `resolve` didn't run (a panic while rendering): no placeholder
             // may stay in a cache, where a later frame would find it.
-            ACTIVE.with(|active| active.set(false));
-            CACHE_STACK.with_borrow_mut(|stack| stack.clear());
-            for job in JOBS.with_borrow_mut(std::mem::take) {
+            let jobs = TLS.with(|tls| {
+                tls.active.set(false);
+                tls.cache_stack.borrow_mut().clear();
+                std::mem::take(&mut *tls.jobs.borrow_mut())
+            });
+            for job in jobs {
                 job.finish(None, 0);
             }
         }
@@ -2309,11 +2352,6 @@ pub mod deferred_shapes {
         placeholder: ShapeHandle,
     }
 
-    thread_local! {
-        /// The new shapes of the draw being walked; `None` outside of one.
-        static DRAW: RefCell<Option<Vec<DrawJob>>> = const { RefCell::new(None) };
-    }
-
     /// `RUFFLE_SERIAL_DRAWS`: a draw into a bitmap tessellates its shapes one at a time while
     /// it's walked, as it always did (for comparisons).
     fn draws_on_pool() -> bool {
@@ -2332,7 +2370,8 @@ pub mod deferred_shapes {
         scale: Measure,
         cache: &Rc<RefCell<TessellationCache>>,
     ) -> Option<ShapeHandle> {
-        DRAW.with_borrow_mut(|jobs| {
+        TLS.with(|tls| {
+            let mut jobs = tls.draw.borrow_mut();
             let jobs = jobs.as_mut()?;
             let placeholder = ShapeHandle(Arc::new(DrawPlaceholder));
             jobs.push(DrawJob {
@@ -2484,14 +2523,6 @@ pub mod deferred_shapes {
         since: Option<Instant>,
     }
 
-    thread_local! {
-        static HELD: RefCell<Held> = RefCell::new(Held::default());
-        /// Shapes of held draws that were let go of while another draw is being walked, which
-        /// may have come across what stood in for them.
-        static LATE: RefCell<Vec<(ShapeHandle, Option<ShapeHandle>)>> =
-            const { RefCell::new(Vec::new()) };
-    }
-
     /// So many draws are held at the most: each keeps its commands and textures.
     const MOST_HELD: usize = 64;
 
@@ -2508,7 +2539,7 @@ pub mod deferred_shapes {
             mut shapes,
             draws,
             since,
-        } = HELD.take();
+        } = TLS.with(|tls| std::mem::take(&mut *tls.held.borrow_mut()));
         let started = Instant::now();
         let tickets: Vec<u64> = shapes
             .iter()
@@ -2520,14 +2551,14 @@ pub mod deferred_shapes {
                 match shapes.binary_search_by_key(&ticket, |shape| shape.ticket) {
                     Ok(index) => shapes[index].made = Some(made),
                     // One of a frame's, finished in the meantime: the next frame takes it.
-                    Err(_) => READY.with_borrow_mut(|ready| ready.push((ticket, made))),
+                    Err(_) => TLS.with(|tls| tls.ready.borrow_mut().push((ticket, made))),
                 }
             }
         }
         let waited = started.elapsed();
         let (count, mut work) = (shapes.len(), 0);
         let mut results = Resolutions::default();
-        let walking = DRAW.with_borrow(Option::is_some);
+        let walking = TLS.with(|tls| tls.draw.borrow().is_some());
         for HeldShape {
             job, bitmaps, made, ..
         } in &mut shapes
@@ -2540,7 +2571,11 @@ pub mod deferred_shapes {
                 .borrow_mut()
                 .replace(&job.placeholder, handle.clone());
             if walking {
-                LATE.with_borrow_mut(|late| late.push((job.placeholder.clone(), handle.clone())));
+                TLS.with(|tls| {
+                    tls.late
+                        .borrow_mut()
+                        .push((job.placeholder.clone(), handle.clone()))
+                });
             }
             results.insert(key(&job.placeholder), Resolution::Finished(handle));
         }
@@ -2572,7 +2607,8 @@ pub mod deferred_shapes {
             return;
         }
         ruffle_render::held::forget();
-        for shape in HELD.take().shapes {
+        let shapes = TLS.with(|tls| std::mem::take(&mut *tls.held.borrow_mut()).shapes);
+        for shape in shapes {
             shape
                 .job
                 .cache
@@ -2598,8 +2634,11 @@ pub mod deferred_shapes {
 
     impl DrawScope {
         pub fn begin() -> Self {
-            DRAW.set(draws_on_pool().then(Vec::new));
-            LATE.take();
+            let draw = draws_on_pool().then(Vec::new);
+            TLS.with(|tls| {
+                *tls.draw.borrow_mut() = draw;
+                tls.late.borrow_mut().clear();
+            });
             Self(())
         }
 
@@ -2610,8 +2649,12 @@ pub mod deferred_shapes {
             renderer: &mut dyn RenderBackend,
             mut draw: BitmapDraw,
         ) -> Option<Box<dyn SyncHandle>> {
-            let mut jobs = DRAW.take().unwrap_or_default();
-            let late = LATE.take();
+            let (mut jobs, late) = TLS.with(|tls| {
+                (
+                    tls.draw.borrow_mut().take().unwrap_or_default(),
+                    std::mem::take(&mut *tls.late.borrow_mut()),
+                )
+            });
             if !late.is_empty() {
                 let results = late.iter().map(|(placeholder, handle)| {
                     (key(placeholder), Resolution::Finished(handle.clone()))
@@ -2644,7 +2687,10 @@ pub mod deferred_shapes {
                 }
                 return draw.draw(renderer);
             }
-            let first = NEXT_TICKET.with(|next| next.replace(next.get() + jobs.len() as u64));
+            let first = TLS.with(|tls| {
+                tls.next_ticket
+                    .replace(tls.next_ticket.get() + jobs.len() as u64)
+            });
             let mut shapes = Vec::with_capacity(jobs.len());
             for (job, ticket) in jobs.into_iter().zip(first..) {
                 let source = source(&job);
@@ -2664,7 +2710,8 @@ pub mod deferred_shapes {
                 });
             }
             let drawn = Drawn::default();
-            let held = HELD.with_borrow_mut(|held| {
+            let held = TLS.with(|tls| {
+                let mut held = tls.held.borrow_mut();
                 held.shapes.append(&mut shapes);
                 held.draws.push((draw, drawn.clone()));
                 held.since.get_or_insert_with(Instant::now);
@@ -2682,10 +2729,13 @@ pub mod deferred_shapes {
     impl Drop for DrawScope {
         /// A walk that panicked must not leave its stand-ins in the caches.
         fn drop(&mut self) {
-            for job in DRAW.take().into_iter().flatten() {
+            let jobs = TLS.with(|tls| {
+                tls.late.borrow_mut().clear();
+                tls.draw.borrow_mut().take()
+            });
+            for job in jobs.into_iter().flatten() {
                 job.cache.borrow_mut().replace(&job.placeholder, None);
             }
-            LATE.take();
         }
     }
 
@@ -3031,7 +3081,7 @@ pub mod deferred_shapes {
                 renderer.notes[2..],
                 ["draw three 2", "update four", "draw five 2"]
             );
-            assert!(LATE.with_borrow(Vec::is_empty));
+            assert!(TLS.with(|tls| tls.late.borrow().is_empty()));
         }
 
         #[test]

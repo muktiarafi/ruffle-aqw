@@ -773,12 +773,22 @@ pub mod snapshot_filters {
         pub filters: Vec<Filter>,
     }
 
-    thread_local! {
+    // Turu: stored inside `super::TLS` to share one pthread_key_t on Android.
+    pub(super) struct Tls {
         /// In such a walk: how much larger than the movie's pixels the bitmap's are (1, or a
         /// sharp copy's scale). Filters are scaled by it, as by the stage's view matrix on
         /// the stage.
-        static WALK: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
-        static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+        walk: Cell<Option<(f32, f32)>>,
+        entries: RefCell<Vec<Entry>>,
+    }
+
+    impl Tls {
+        pub(super) const fn new() -> Self {
+            Self {
+                walk: Cell::new(None),
+                entries: RefCell::new(Vec::new()),
+            }
+        }
     }
 
     static WALKS: AtomicU64 = AtomicU64::new(0);
@@ -792,16 +802,21 @@ pub mod snapshot_filters {
     /// Before a display object is walked for a draw into a bitmap. `end` must follow.
     pub fn begin(scale: (f32, f32)) {
         if enabled() {
-            WALK.set(Some(scale));
+            super::TLS.with(|tls| tls.snapshot_filters.walk.set(Some(scale)));
         }
     }
 
     /// After the walk: the pictures to draw first, in this order.
     pub fn end() -> Vec<Entry> {
-        if WALK.take().is_none() {
+        let entries = super::TLS.with(|tls| {
+            if tls.snapshot_filters.walk.take().is_none() {
+                return None;
+            }
+            Some(tls.snapshot_filters.entries.take())
+        });
+        let Some(entries) = entries else {
             return Vec::new();
-        }
-        let entries = ENTRIES.take();
+        };
         if !entries.is_empty() {
             WALKS.fetch_add(1, Ordering::Relaxed);
             OBJECTS.fetch_add(entries.len() as u64, Ordering::Relaxed);
@@ -811,11 +826,11 @@ pub mod snapshot_filters {
 
     /// The scale of filters, if this is such a walk.
     pub(super) fn scale() -> Option<(f32, f32)> {
-        WALK.get()
+        super::TLS.with(|tls| tls.snapshot_filters.walk.get())
     }
 
     pub(super) fn push(entry: Entry) {
-        ENTRIES.with_borrow_mut(|entries| entries.push(entry));
+        super::TLS.with(|tls| tls.snapshot_filters.entries.borrow_mut().push(entry));
     }
 
     /// (Draws into bitmaps that had filtered objects inside, those objects), for the perf log.
@@ -1166,26 +1181,53 @@ fn snapshot_cache_info<'gc>(
     })
 }
 
-thread_local! {
+// Turu: single TLS slot for display_object and its lightweight submodules to stay within
+// Android Bionic's 128 pthread_key_t limit.
+struct DisplayObjectTls {
     /// AQW build: the product of the reductions of the cached pictures being drawn into (see
     /// `cache_reduction`): 1 outside them. Their contents are drawn this much smaller than on
     /// screen, so the filters of cached objects inside them are scaled down by it too.
-    static CACHE_SCALE: Cell<f32> = const { Cell::new(1.0) };
+    cache_scale: Cell<f32>,
 
     /// AQW build: the size of the cached picture being drawn into (`None`: the window's; see
     /// `visible_part`).
-    static CACHE_WINDOW: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    cache_window: Cell<Option<(u32, u32)>>,
 
     // A clean cache hit doesn't send a filter list to the renderer. Keep
     // only the empty allocation, never shaders, bitmaps or gradient stops.
-    static FILTER_SCRATCH: Cell<Vec<Filter>> = const { Cell::new(Vec::new()) };
+    filter_scratch: Cell<Vec<Filter>>,
+
+    snapshot_filters: snapshot_filters::Tls,
+    pick_matrix_cache: pick_matrix_cache::Tls,
+    settle: settle::Tls,
+    scroll_window: scroll_window::Tls,
+    visible_part_origin: Cell<Point<i32>>,
+}
+
+impl DisplayObjectTls {
+    const fn new() -> Self {
+        Self {
+            cache_scale: Cell::new(1.0),
+            cache_window: Cell::new(None),
+            filter_scratch: Cell::new(Vec::new()),
+            snapshot_filters: snapshot_filters::Tls::new(),
+            pick_matrix_cache: pick_matrix_cache::Tls::new(),
+            settle: settle::Tls::new(),
+            scroll_window: scroll_window::Tls::new(),
+            visible_part_origin: Cell::new(Point { x: 0, y: 0 }),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: DisplayObjectTls = const { DisplayObjectTls::new() };
 }
 
 fn copy_cache_filters(source: &[Filter]) -> Vec<Filter> {
     if source.is_empty() || source.len() > 4 {
         return source.to_vec();
     }
-    let mut filters = FILTER_SCRATCH.take();
+    let mut filters = TLS.with(|tls| tls.filter_scratch.take());
     if filters.capacity() < source.len() {
         return source.to_vec();
     }
@@ -1196,7 +1238,7 @@ fn copy_cache_filters(source: &[Filter]) -> Vec<Filter> {
 fn recycle_cache_filters(mut filters: Vec<Filter>) {
     if (1..=4).contains(&filters.capacity()) {
         filters.clear();
-        FILTER_SCRATCH.set(filters);
+        TLS.with(|tls| tls.filter_scratch.set(filters));
     }
 }
 
@@ -1219,10 +1261,10 @@ fn replay_filter_scratch_is_empty_and_independent_of_nested_draws() {
     inner[0].scale(3.0, 2.0);
     recycle_cache_filters(inner);
     assert_eq!(outer.as_slice(), source);
-    let spare = FILTER_SCRATCH.take();
+    let spare = TLS.with(|tls| tls.filter_scratch.take());
     assert!(spare.is_empty());
     recycle_cache_filters(vec![blur; 5]);
-    assert_eq!(FILTER_SCRATCH.take().capacity(), 0);
+    assert_eq!(TLS.with(|tls| tls.filter_scratch.take().capacity()), 0);
 }
 
 /// AQW build: where the drawn part of an object's picture starts (see `visible_part`).
@@ -1234,7 +1276,7 @@ fn part_offset(draw_offset: Point<i32>, part: Option<visible_part::Part>) -> Poi
 /// AQW build: the matrix filters are scaled by (and filter growth is measured with): the
 /// stage's view matrix, times the reduction of the cached pictures being drawn into.
 fn filter_view_matrix(stage_matrix: Matrix) -> Matrix {
-    let scale = CACHE_SCALE.with(Cell::get);
+    let scale = TLS.with(|tls| tls.cache_scale.get());
     if scale == 1.0 {
         return stage_matrix;
     }
@@ -2505,7 +2547,7 @@ pub fn render_base<'gc>(
                             bounds.x_min.to_pixels() + f64::from(draw_offset.x),
                             bounds.y_min.to_pixels() + f64::from(draw_offset.y),
                         ),
-                        window: CACHE_WINDOW.get().unwrap_or_else(|| {
+                        window: TLS.with(|tls| tls.cache_window.get()).unwrap_or_else(|| {
                             let viewport = context.renderer.viewport_dimensions();
                             (viewport.width, viewport.height)
                         }),
@@ -2727,15 +2769,22 @@ pub fn render_base<'gc>(
             // (see `deferred_shapes`).
             graphic::deferred_shapes::enter_cache(&cache_info.bitmap.handle);
             // AQW build: cached objects inside a reduced picture scale their filters with it.
-            let outer_scale = CACHE_SCALE.with(|s| s.replace(s.get() * cache_info.scale));
-            let outer_window =
-                CACHE_WINDOW.replace(Some((cache_info.bitmap.width, cache_info.bitmap.height)));
+            let (outer_scale, outer_window) = TLS.with(|tls| {
+                (
+                    tls.cache_scale
+                        .replace(tls.cache_scale.get() * cache_info.scale),
+                    tls.cache_window
+                        .replace(Some((cache_info.bitmap.width, cache_info.bitmap.height))),
+                )
+            });
             let outer_part = visible_part::enter(cache_info.part);
             let blends_before = interp::blends();
             replay::layers::draw(this, &mut offscreen_context);
             visible_part::enter(outer_part);
-            CACHE_SCALE.with(|s| s.set(outer_scale));
-            CACHE_WINDOW.set(outer_window);
+            TLS.with(|tls| {
+                tls.cache_scale.set(outer_scale);
+                tls.cache_window.set(outer_window);
+            });
             let ancestors = graphic::deferred_shapes::leave_cache();
             // AQW build: drawn in between two frames (see `aqw_moved_frame`).
             if interp::blends() != blends_before
@@ -3007,13 +3056,20 @@ fn aqw_verify_cache<'gc>(
     interp::dry_begin();
     self_check::dry_scope();
     graphic::deferred_shapes::enter_cache(handle);
-    let outer_scale = CACHE_SCALE.with(|s| s.replace(s.get() * info.scale));
-    let outer_window = CACHE_WINDOW.replace(Some((info.bitmap.width, info.bitmap.height)));
+    let (outer_scale, outer_window) = TLS.with(|tls| {
+        (
+            tls.cache_scale.replace(tls.cache_scale.get() * info.scale),
+            tls.cache_window
+                .replace(Some((info.bitmap.width, info.bitmap.height))),
+        )
+    });
     let outer_part = visible_part::enter(info.part);
     this.render_self(&mut offscreen_context);
     visible_part::enter(outer_part);
-    CACHE_SCALE.with(|s| s.set(outer_scale));
-    CACHE_WINDOW.set(outer_window);
+    TLS.with(|tls| {
+        tls.cache_scale.set(outer_scale);
+        tls.cache_window.set(outer_window);
+    });
     graphic::deferred_shapes::leave_cache();
     interp::dry_end();
     let commands = offscreen_context.commands.commands;
@@ -5405,8 +5461,17 @@ pub mod pick_matrix_cache {
     use ruffle_render::matrix::Matrix;
     use std::cell::RefCell;
 
-    thread_local! {
-        static CACHE: RefCell<Option<fnv::FnvHashMap<*const (), Matrix>>> = const { RefCell::new(None) };
+    // Turu: stored inside `super::TLS` to share one pthread_key_t on Android.
+    pub(super) struct Tls {
+        cache: RefCell<Option<fnv::FnvHashMap<*const (), Matrix>>>,
+    }
+
+    impl Tls {
+        pub(super) const fn new() -> Self {
+            Self {
+                cache: RefCell::new(None),
+            }
+        }
     }
 
     /// Caches world matrices until dropped. Only for code during which no display object can
@@ -5417,8 +5482,8 @@ pub mod pick_matrix_cache {
 
     impl PickMatrixCache {
         pub fn new() -> Self {
-            let outer = CACHE.with(|c| {
-                let mut c = c.borrow_mut();
+            let outer = super::TLS.with(|tls| {
+                let mut c = tls.pick_matrix_cache.cache.borrow_mut();
                 let outer = c.is_none();
                 if outer {
                     *c = Some(Default::default());
@@ -5432,22 +5497,28 @@ pub mod pick_matrix_cache {
     impl Drop for PickMatrixCache {
         fn drop(&mut self) {
             if self.outer {
-                CACHE.with(|c| *c.borrow_mut() = None);
+                super::TLS.with(|tls| *tls.pick_matrix_cache.cache.borrow_mut() = None);
             }
         }
     }
 
     pub(super) fn active() -> bool {
-        CACHE.with(|c| c.borrow().is_some())
+        super::TLS.with(|tls| tls.pick_matrix_cache.cache.borrow().is_some())
     }
 
     pub(super) fn get(object: *const ()) -> Option<Matrix> {
-        CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(&object).copied()))
+        super::TLS.with(|tls| {
+            tls.pick_matrix_cache
+                .cache
+                .borrow()
+                .as_ref()
+                .and_then(|m| m.get(&object).copied())
+        })
     }
 
     pub(super) fn put(object: *const (), matrix: Matrix) {
-        CACHE.with(|c| {
-            if let Some(m) = c.borrow_mut().as_mut() {
+        super::TLS.with(|tls| {
+            if let Some(m) = tls.pick_matrix_cache.cache.borrow_mut().as_mut() {
                 m.insert(object, matrix);
             }
         });
@@ -5470,15 +5541,58 @@ pub mod pick_matrix_cache {
 pub mod settle {
     use std::cell::Cell;
 
-    thread_local! {
+    // Turu: stored inside `super::TLS` to share one pthread_key_t on Android.
+    pub(super) struct Tls {
         // One-frame mode advances this every frame. Persistent mode advances it
         // only when a watched button state changes. 0 and 1 are reserved below.
-        static EPOCH: Cell<u64> = const { Cell::new(2) };
+        epoch: Cell<u64>,
+        ever_pending_removal: Cell<bool>,
+        stats: Cell<Stats>,
+        verified: [Cell<u64>; 3],
+        /// Since the last log line: nested frames (a goto's walks over the whole stage), how
+        /// often each of `BLOCKS` kept a walked clip from being settled, and a few of the
+        /// clips it was (not for "a child clip that is not settled": that one only passes
+        /// another clip's reason up).
+        nested: Cell<u64>,
+        blocked: [Cell<u64>; 15],
+        blocked_samples: std::cell::RefCell<Vec<(usize, String)>>,
+        // Measure the upper bound for avoiding idle stage/orphan script walks.
+        // Removed clips always run separately. Even an empty walk can refresh
+        // settled marks, so this is a diagnostic only.
+        script_actions: Cell<u64>,
+        quiet_walks: Cell<(u64, u64)>,
+    }
+
+    impl Tls {
+        pub(super) const fn new() -> Self {
+            Self {
+                epoch: Cell::new(2),
+                ever_pending_removal: Cell::new(false),
+                stats: Cell::new(Stats {
+                    visited: [0; 3],
+                    skipped: [0; 3],
+                    frames: 0,
+                    violations: 0,
+                    work: 0,
+                }),
+                verified: [const { Cell::new(0) }; 3],
+                nested: Cell::new(0),
+                blocked: [const { Cell::new(0) }; 15],
+                blocked_samples: std::cell::RefCell::new(Vec::new()),
+                script_actions: Cell::new(0),
+                quiet_walks: Cell::new((0, 0)),
+            }
+        }
+    }
+
+    #[inline]
+    fn with_tls<R>(f: impl FnOnce(&Tls) -> R) -> R {
+        super::TLS.with(|tls| f(&tls.settle))
     }
 
     pub fn new_frame() {
         if !keeps_marks() {
-            EPOCH.set(EPOCH.get() + 1);
+            with_tls(|tls| tls.epoch.set(tls.epoch.get() + 1));
         }
         // Turu: (for `RUFFLE_ERRORS_ONCE_AB`'s turns; the epoch above needn't move every frame.)
         crate::avm2::aqw_errors::new_frame(super::interp::frame());
@@ -5570,20 +5684,16 @@ pub mod settle {
         options().verify
     }
 
-    thread_local! {
-        static EVER_PENDING_REMOVAL: Cell<bool> = const { Cell::new(false) };
-    }
-
     /// An object was marked "pending removal" (AVM1: taken off by a tag while it has an
     /// unload handler, it stays for a frame). `Avm1::remove_pending` looks through the whole
     /// stage for such objects at the start of every frame; until one was ever marked (never,
     /// in an AS3 game) there is nothing to find, and with `lean_frames` it doesn't look.
     pub fn note_pending_removal() {
-        EVER_PENDING_REMOVAL.with(|e| e.set(true));
+        with_tls(|tls| tls.ever_pending_removal.set(true));
     }
 
     pub fn ever_pending_removal() -> bool {
-        EVER_PENDING_REMOVAL.with(Cell::get)
+        with_tls(|tls| tls.ever_pending_removal.get())
     }
 
     /// Whether settled marks are kept (and so have to be cleared) from frame to frame.
@@ -5610,19 +5720,15 @@ pub mod settle {
         work: u64,
     }
 
-    thread_local! {
-        static STATS: Cell<Stats> = const { Cell::new(Stats { visited: [0; 3], skipped: [0; 3], frames: 0, violations: 0, work: 0 }) };
-    }
-
     pub const ENTER: usize = 0;
     pub const CONSTRUCT: usize = 1;
     pub const SCRIPTS: usize = 2;
 
     fn stats(change: impl FnOnce(&mut Stats)) {
-        STATS.with(|s| {
-            let mut stats = s.get();
+        with_tls(|tls| {
+            let mut stats = tls.stats.get();
             change(&mut stats);
-            s.set(stats);
+            tls.stats.set(stats);
         });
     }
 
@@ -5705,29 +5811,12 @@ pub mod settle {
         "another kind of object inside",
     ];
 
-    thread_local! {
-        static VERIFIED: [Cell<u64>; 3] = const { [const { Cell::new(0) }; 3] };
-        /// Since the last log line: nested frames (a goto's walks over the whole stage), how
-        /// often each of `BLOCKS` kept a walked clip from being settled, and a few of the
-        /// clips it was (not for "a child clip that is not settled": that one only passes
-        /// another clip's reason up).
-        static NESTED: Cell<u64> = const { Cell::new(0) };
-        static BLOCKED: [Cell<u64>; 15] = const { [const { Cell::new(0) }; 15] };
-        static BLOCKED_SAMPLES: std::cell::RefCell<Vec<(usize, String)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    // Measure the upper bound for avoiding idle stage/orphan script walks.
-    // Removed clips always run separately. Even an empty walk can refresh
-    // settled marks, so this is a diagnostic only.
-    thread_local! {
-        static SCRIPT_ACTIONS: Cell<u64> = const { Cell::new(0) };
-        static QUIET_WALKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-    }
-
     /// A queued goto or a button's one-shot script order was consumed.
     pub fn script_action() {
-        SCRIPT_ACTIONS.set(SCRIPT_ACTIONS.get().wrapping_add(1));
+        with_tls(|tls| {
+            tls.script_actions
+                .set(tls.script_actions.get().wrapping_add(1))
+        });
     }
 
     pub struct ScriptProbe {
@@ -5740,26 +5829,29 @@ pub mod settle {
         let opts = options();
         (opts.trace_nested && (opts.scripts || opts.frames || opts.verify)).then(|| ScriptProbe {
             start: std::time::Instant::now(),
-            actions: SCRIPT_ACTIONS.get(),
+            actions: with_tls(|tls| tls.script_actions.get()),
             scripts: crate::frame_lifecycle::early_scripts::all_scripts(),
         })
     }
 
     impl ScriptProbe {
         pub fn finish(self) {
-            if self.actions == SCRIPT_ACTIONS.get()
-                && self.scripts == crate::frame_lifecycle::early_scripts::all_scripts()
-            {
-                let (count, nanos) = QUIET_WALKS.get();
-                QUIET_WALKS.set((count + 1, nanos + self.start.elapsed().as_nanos() as u64));
-            }
+            with_tls(|tls| {
+                if self.actions == tls.script_actions.get()
+                    && self.scripts == crate::frame_lifecycle::early_scripts::all_scripts()
+                {
+                    let (count, nanos) = tls.quiet_walks.get();
+                    tls.quiet_walks
+                        .set((count + 1, nanos + self.start.elapsed().as_nanos() as u64));
+                }
+            });
         }
     }
 
     /// A goto ran the walks for the whole stage (`frame_lifecycle::run_inner_goto_frame`).
     pub fn nested_frame() {
         if keeps_marks() || tracks_idle() {
-            NESTED.with(|n| n.set(n.get() + 1));
+            with_tls(|tls| tls.nested.set(tls.nested.get() + 1));
         }
     }
 
@@ -5769,13 +5861,13 @@ pub mod settle {
         if !(keeps_marks() || tracks_idle()) {
             return;
         }
-        let count = BLOCKED.with(|counts| {
-            counts[why].set(counts[why].get() + 1);
-            counts[why].get()
+        with_tls(|tls| {
+            let count = tls.blocked[why].get() + 1;
+            tls.blocked[why].set(count);
+            if why != 9 && count <= 3 {
+                tls.blocked_samples.borrow_mut().push((why, describe()));
+            }
         });
-        if why != 9 && count <= 3 {
-            BLOCKED_SAMPLES.with_borrow_mut(|samples| samples.push((why, describe())));
-        }
     }
 
     /// A walk did something for a clip: built its object, ran a frame script or a queued
@@ -5787,15 +5879,15 @@ pub mod settle {
     }
 
     pub fn work_count() -> u64 {
-        STATS.with(|s| s.get().work)
+        with_tls(|tls| tls.stats.get().work)
     }
 
     /// The check found a clip the lean walks would have skipped although it had work.
     pub fn violation(walk: &str, what: &str, object: String) {
-        let count = STATS.with(|s| {
-            let mut stats = s.get();
+        let count = with_tls(|tls| {
+            let mut stats = tls.stats.get();
             stats.violations += 1;
-            s.set(stats);
+            tls.stats.set(stats);
             stats.violations
         });
         if count <= 40 {
@@ -5814,10 +5906,10 @@ pub mod settle {
         if !(keeps_marks() || tracks_idle()) {
             return;
         }
-        let stats = STATS.with(|s| {
-            let mut stats = s.get();
+        let stats = with_tls(|tls| {
+            let mut stats = tls.stats.get();
             stats.frames += 1;
-            s.set(stats);
+            tls.stats.set(stats);
             stats
         });
         if stats.frames >= 150 {
@@ -5836,53 +5928,52 @@ pub mod settle {
                 per(stats.skipped[SCRIPTS]),
                 stats.violations,
             );
-            if lean_verify() {
-                VERIFIED.with(|counts| {
+            with_tls(|tls| {
+                if lean_verify() {
                     tracing::info!(
                         target: "ruffle_aqw_perf",
                         "settled clips checked in {} frames: construct_frame {}, frame scripts {}",
-                        stats.frames, counts[CONSTRUCT].take(), counts[SCRIPTS].take(),
+                        stats.frames,
+                        tls.verified[CONSTRUCT].take(),
+                        tls.verified[SCRIPTS].take(),
                     );
-                });
-            }
-            // What keeps the walks after a goto from skipping what the first walk did.
-            let nested = NESTED.take();
-            if nested > 0 && options().trace_nested {
-                let (quiet, nanos) = QUIET_WALKS.take();
-                tracing::info!(
-                    target: "ruffle_aqw_perf",
-                    "nested script walks: {quiet} of {nested} ran no scripts, queued jumps or special button orders, {:.1} us per game frame in those walks",
-                    per(nanos) / 1000.0,
-                );
-            }
-            let blocked =
-                BLOCKED.with(|counts| std::array::from_fn::<u64, 15, _>(|i| counts[i].take()));
-            let samples = BLOCKED_SAMPLES.take();
-            if nested > 0 {
-                let reasons = BLOCKS
-                    .iter()
-                    .zip(blocked)
-                    .filter(|&(_, n)| n > 0)
-                    .map(|(what, n)| format!("{what} {:.0}", per(n)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let samples = samples
-                    .iter()
-                    .map(|(why, clip)| format!("{}: {clip}", BLOCKS[*why]))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                tracing::info!(
-                    target: "ruffle_aqw_perf",
-                    "nested frames (gotos): {:.1} a frame; walked clips left unsettled, per frame: {reasons}; some of them: {samples}",
-                    per(nested),
-                );
-            }
-            STATS.with(|s| {
-                s.set(Stats {
+                }
+                // What keeps the walks after a goto from skipping what the first walk did.
+                let nested = tls.nested.take();
+                if nested > 0 && options().trace_nested {
+                    let (quiet, nanos) = tls.quiet_walks.take();
+                    tracing::info!(
+                        target: "ruffle_aqw_perf",
+                        "nested script walks: {quiet} of {nested} ran no scripts, queued jumps or special button orders, {:.1} us per game frame in those walks",
+                        per(nanos) / 1000.0,
+                    );
+                }
+                let blocked = std::array::from_fn::<u64, 15, _>(|i| tls.blocked[i].take());
+                let samples = tls.blocked_samples.take();
+                if nested > 0 {
+                    let reasons = BLOCKS
+                        .iter()
+                        .zip(blocked)
+                        .filter(|&(_, n)| n > 0)
+                        .map(|(what, n)| format!("{what} {:.0}", per(n)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let samples = samples
+                        .iter()
+                        .map(|(why, clip)| format!("{}: {clip}", BLOCKS[*why]))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    tracing::info!(
+                        target: "ruffle_aqw_perf",
+                        "nested frames (gotos): {:.1} a frame; walked clips left unsettled, per frame: {reasons}; some of them: {samples}",
+                        per(nested),
+                    );
+                }
+                tls.stats.set(Stats {
                     violations: stats.violations,
                     work: stats.work,
                     ..Stats::default()
-                })
+                });
             });
         }
     }
@@ -5893,18 +5984,18 @@ pub mod settle {
     pub(crate) fn bench_nested(context: &mut crate::context::UpdateContext<'_>, repeats: usize) {
         assert!(keeps_marks() || tracks_idle(), "set RUFFLE_LEAN_SCRIPTS=1");
         let clip = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
-        let blocked = || BLOCKED.with(|counts| counts.each_ref().map(Cell::get));
-        let before = STATS.get();
+        let blocked = || with_tls(|tls| tls.blocked.each_ref().map(Cell::get));
+        let before = with_tls(|tls| tls.stats.get());
         let previous = blocked();
-        let nested = NESTED.get();
+        let nested = with_tls(|tls| tls.nested.get());
         let start = std::time::Instant::now();
         for _ in 0..repeats {
             crate::frame_lifecycle::run_inner_goto_frame(context, &[], clip);
         }
         let elapsed = start.elapsed();
-        let count = NESTED.get() - nested;
+        let count = with_tls(|tls| tls.nested.get()) - nested;
         assert!(count >= repeats as u64);
-        let after = STATS.get();
+        let after = with_tls(|tls| tls.stats.get());
         println!("  {count} nested frames ({repeats} requested) in {elapsed:.2?}");
         for (phase, name) in [(CONSTRUCT, "construct_frame"), (SCRIPTS, "frame scripts")] {
             let visited = after.visited[phase] - before.visited[phase];
@@ -5943,13 +6034,13 @@ pub mod settle {
                 if !same_frame {
                     new_frame();
                 }
-                let before = STATS.get();
-                let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+                let before = with_tls(|tls| tls.stats.get());
+                let checked = with_tls(|tls| tls.verified.each_ref().map(Cell::get));
                 crate::frame_lifecycle::run_inner_goto_frame(context, &[], clip);
-                let after = STATS.get();
+                let after = with_tls(|tls| tls.stats.get());
                 for walk in [CONSTRUCT, SCRIPTS] {
                     assert!(after.visited[walk] > before.visited[walk]);
-                    assert!(VERIFIED.with(|counts| counts[walk].get()) > checked[walk]);
+                    assert!(with_tls(|tls| tls.verified[walk].get()) > checked[walk]);
                     assert_eq!(after.skipped[walk], before.skipped[walk]);
                 }
                 assert_eq!(after.violations, 0);
@@ -5978,9 +6069,9 @@ pub mod settle {
             let frame = clip.current_frame();
             for stop_or_play in [StopOrPlay::Play, StopOrPlay::Stop] {
                 assert!(clip.is_settled());
-                let nested = NESTED.get();
-                let before = STATS.get();
-                let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+                let nested = with_tls(|tls| tls.nested.get());
+                let before = with_tls(|tls| tls.stats.get());
+                let checked = with_tls(|tls| tls.verified.each_ref().map(Cell::get));
                 clip.goto_frame(
                     context,
                     GotoInfo {
@@ -5988,12 +6079,12 @@ pub mod settle {
                         stop_or_play,
                     },
                 );
-                assert_eq!(NESTED.get(), nested + 1);
+                assert_eq!(with_tls(|tls| tls.nested.get()), nested + 1);
                 assert_eq!(clip.current_frame(), frame);
-                let after = STATS.get();
+                let after = with_tls(|tls| tls.stats.get());
                 for walk in [CONSTRUCT, SCRIPTS] {
                     if lean_verify() {
-                        assert!(VERIFIED.with(|counts| counts[walk].get()) > checked[walk]);
+                        assert!(with_tls(|tls| tls.verified[walk].get()) > checked[walk]);
                     } else {
                         assert!(after.skipped[walk] > before.skipped[walk]);
                     }
@@ -6067,7 +6158,7 @@ pub mod settle {
             assert!(!root.is_settled() && other.is_settled());
             jump(context);
             assert!(hit.object2().is_some());
-            assert_eq!(STATS.get().violations, 0);
+            assert_eq!(with_tls(|tls| tls.stats.get().violations), 0);
         });
     }
 
@@ -6104,7 +6195,7 @@ pub mod settle {
                 run_inner_goto_frame(context, &[], root);
                 assert_eq!(later.is_settled(), options().enabled);
                 first.unsettle();
-                let before = STATS.get().skipped[phase];
+                let before = with_tls(|tls| tls.stats.get().skipped[phase]);
                 let mut seen = Vec::new();
                 let skip = options().enabled && !lean_verify();
                 let count = skip && (keeps_marks() || tracks_idle());
@@ -6112,7 +6203,7 @@ pub mod settle {
                     seen.push(child.depth());
                     if child.depth() == 2 {
                         assert_eq!(
-                            STATS.get().skipped[phase] - before,
+                            with_tls(|tls| tls.stats.get().skipped[phase]) - before,
                             if count { 1 } else { 0 }
                         );
                         // Simulate a script invalidating a later sibling while
@@ -6131,7 +6222,7 @@ pub mod settle {
                     assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
                 }
                 assert_eq!(
-                    STATS.get().skipped[phase] - before,
+                    with_tls(|tls| tls.stats.get().skipped[phase]) - before,
                     if count { 4 } else { 0 }
                 );
             }
@@ -6165,20 +6256,20 @@ pub mod settle {
             let manual = MovieClip::new(movie, context.gc());
             manual.set_manual_frame_construct(true);
             root.replace_at_depth(context, manual.into(), 2);
-            let before = STATS.get();
-            let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+            let before = with_tls(|tls| tls.stats.get());
+            let checked = with_tls(|tls| tls.verified.each_ref().map(Cell::get));
             run_inner_goto_frame(context, &[], root);
             assert!(manual.object2().is_none());
             assert!(!manual.is_settled() && !root.is_settled());
             manual.set_manual_frame_construct(false);
             run_inner_goto_frame(context, &[], root);
             assert!(manual.object2().is_some());
-            let after = STATS.get();
+            let after = with_tls(|tls| tls.stats.get());
             assert_eq!(after.violations, before.violations);
             for phase in [CONSTRUCT, SCRIPTS] {
                 if lean_verify() {
                     assert_eq!(after.skipped[phase], before.skipped[phase]);
-                    assert!(VERIFIED.with(|counts| counts[phase].get()) >= checked[phase] + 2);
+                    assert!(with_tls(|tls| tls.verified[phase].get()) >= checked[phase] + 2);
                 } else if options().enabled && (keeps_marks() || tracks_idle()) {
                     assert!(after.skipped[phase] >= before.skipped[phase] + 2);
                 }
@@ -6246,7 +6337,7 @@ pub mod settle {
         #[inline]
         pub fn is_set(&self) -> bool {
             let stamp = self.stamp.get();
-            stamp == 1 || (stamp != 0 && stamp == EPOCH.get())
+            stamp == 1 || (stamp != 0 && stamp == with_tls(|tls| tls.epoch.get()))
         }
 
         /// Called for a button and each of its mutable state roots. Replacing
@@ -6264,7 +6355,7 @@ pub mod settle {
         pub fn invalidate_buttons(&self) {
             if matches!(self.watch.get(), Watch::Watching) {
                 self.watch.set(Watch::Changed);
-                EPOCH.set(EPOCH.get() + 1);
+                with_tls(|tls| tls.epoch.set(tls.epoch.get() + 1));
             }
         }
 
@@ -6280,7 +6371,7 @@ pub mod settle {
                 visited(phase);
                 Walk::Run
             } else if lean_verify() {
-                VERIFIED.with(|counts| counts[phase].set(counts[phase].get() + 1));
+                with_tls(|tls| tls.verified[phase].set(tls.verified[phase].get() + 1));
                 visited(phase);
                 Walk::Verify
             } else {
@@ -6293,7 +6384,11 @@ pub mod settle {
             let opts = options();
             if opts.enabled {
                 let permanent = !buttons && (opts.scripts || opts.verify);
-                self.stamp.set(if permanent { 1 } else { EPOCH.get() });
+                self.stamp.set(if permanent {
+                    1
+                } else {
+                    with_tls(|tls| tls.epoch.get())
+                });
             }
         }
 

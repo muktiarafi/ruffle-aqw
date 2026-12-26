@@ -41,20 +41,55 @@ const MAX_TURN: f32 = 2.1;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
+// Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+struct InterpTls {
     /// SWF frames run so far (see `new_frame`).
-    static FRAME: Cell<u64> = const { Cell::new(1) };
+    frame: Cell<u64>,
     /// When the current SWF frame finished running (its picture became ready).
-    static FRAME_FINISHED: Cell<Option<Instant>> = const { Cell::new(None) };
+    frame_finished: Cell<Option<Instant>>,
     /// While the screen is drawn with interpolation: how far it is from the previous SWF frame
     /// (0) to the current one (1).
-    static BLEND: Cell<Option<f32>> = const { Cell::new(None) };
+    blend: Cell<Option<f32>>,
     /// How far from its place what is walked right now is drawn at the most, on the stage, as
     /// it's in a list being scrolled (see `widen`).
-    static SHIFT: Cell<(Twips, Twips)> = const { Cell::new((Twips::ZERO, Twips::ZERO)) };
-    static FOLLOW: Cell<Follow> = const { Cell::new(Follow { them: [(0, None); FOLLOWERS], frame: 0 }) };
+    shift: Cell<(Twips, Twips)>,
+    follow: Cell<Follow>,
     /// The length of a SWF frame in ms, as last given to `begin_render` (0: not yet).
-    static FRAME_MS: Cell<f64> = const { Cell::new(0.0) };
+    frame_ms: Cell<f64>,
+    test_amount: Cell<Option<f32>>,
+    test_clock: Cell<Option<u32>>,
+    dry_depth: Cell<u32>,
+    /// The dry walk's trackers and rhythms, by their address.
+    dry_states: std::cell::RefCell<std::collections::HashMap<usize, Option<Box<State>>>>,
+    dry_beats: std::cell::RefCell<std::collections::HashMap<usize, Option<Beat>>>,
+    /// How many looks were drawn in between two frames so far (see `note_blend`).
+    blends: Cell<u64>,
+}
+
+impl Default for InterpTls {
+    fn default() -> Self {
+        Self {
+            frame: Cell::new(1),
+            frame_finished: Cell::new(None),
+            blend: Cell::new(None),
+            shift: Cell::new((Twips::ZERO, Twips::ZERO)),
+            follow: Cell::new(Follow {
+                them: [(0, None); FOLLOWERS],
+                frame: 0,
+            }),
+            frame_ms: Cell::new(0.0),
+            test_amount: Cell::new(None),
+            test_clock: Cell::new(None),
+            dry_depth: Cell::new(0),
+            dry_states: std::cell::RefCell::new(std::collections::HashMap::new()),
+            dry_beats: std::cell::RefCell::new(std::collections::HashMap::new()),
+            blends: Cell::new(0),
+        }
+    }
+}
+
+thread_local! {
+    static TLS: InterpTls = InterpTls::default();
 }
 
 /// What is dragged with the mouse (`startDrag`: AQW's windows; or moved by a script of its own
@@ -94,31 +129,36 @@ fn live_drag() -> bool {
 /// Before a picture is drawn with interpolation: what is dragged, and where it's to be drawn
 /// (see `Follow`). Returns whether that has just begun (for any of it).
 pub(crate) fn follow(dragged: &[Dragged<'_>]) -> bool {
-    let before = FOLLOW.get();
-    if dragged.is_empty() || !live_drag() {
-        FOLLOW.set(Follow {
-            them: before.them.map(|(tracker, _)| (tracker, None)),
-            ..before
+    TLS.with(|tls| {
+        let before = tls.follow.get();
+        if dragged.is_empty() || !live_drag() {
+            tls.follow.set(Follow {
+                them: before.them.map(|(tracker, _)| (tracker, None)),
+                ..before
+            });
+            return false;
+        }
+        let mut them = [(0, None); FOLLOWERS];
+        for (to, &(tracker, at)) in them.iter_mut().zip(dragged) {
+            *to = (tracker as *const Tracker as usize, at);
+        }
+        tls.follow.set(Follow {
+            them,
+            frame: tls.frame.get(),
         });
-        return false;
-    }
-    let mut them = [(0, None); FOLLOWERS];
-    for (to, &(tracker, at)) in them.iter_mut().zip(dragged) {
-        *to = (tracker as *const Tracker as usize, at);
-    }
-    FOLLOW.set(Follow {
-        them,
-        frame: frame(),
-    });
-    let what = |them: [(usize, Option<_>); FOLLOWERS]| them.map(|(it, at)| (it, at.is_some()));
-    what(before.them) != what(them)
+        let what = |them: [(usize, Option<_>); FOLLOWERS]| them.map(|(it, at)| (it, at.is_some()));
+        what(before.them) != what(them)
+    })
 }
 
 /// What is dragged is walked from now on.
 pub(crate) fn widen_dragged() -> Shifted {
-    let before = SHIFT.get();
-    let far = Twips::from_pixels(FOLLOW_PX);
-    SHIFT.set((before.0 + far, before.1 + far));
+    let before = TLS.with(|tls| {
+        let before = tls.shift.get();
+        let far = Twips::from_pixels(FOLLOW_PX);
+        tls.shift.set((before.0 + far, before.1 + far));
+        before
+    });
     Shifted(before)
 }
 
@@ -148,7 +188,7 @@ pub struct Shifted((Twips, Twips));
 
 impl Drop for Shifted {
     fn drop(&mut self) {
-        SHIFT.set(self.0);
+        TLS.with(|tls| tls.shift.set(self.0));
     }
 }
 
@@ -166,18 +206,21 @@ pub fn widen(outer: impl FnOnce() -> Matrix, (x, y): (Twips, Twips)) -> Option<S
         Twips::new((a * x.get() as f32).abs() as i32 + (b * y.get() as f32).abs() as i32)
     };
     note_scroll();
-    let before = SHIFT.get();
-    SHIFT.set((
-        before.0 + far(outer.a, outer.c),
-        before.1 + far(outer.b, outer.d),
-    ));
+    let before = TLS.with(|tls| {
+        let before = tls.shift.get();
+        tls.shift.set((
+            before.0 + far(outer.a, outer.c),
+            before.1 + far(outer.b, outer.d),
+        ));
+        before
+    });
     Some(Shifted(before))
 }
 
 /// Where an object has to be for something of it to be seen: on the stage (`view`), or, in a
 /// list being scrolled, near it.
 pub fn cull_bounds(view: Rectangle<Twips>) -> Rectangle<Twips> {
-    let (x, y) = SHIFT.get();
+    let (x, y) = TLS.with(|tls| tls.shift.get());
     if (x, y) == (Twips::ZERO, Twips::ZERO) || !view.is_valid() {
         return view;
     }
@@ -199,62 +242,59 @@ pub fn enabled() -> bool {
 
 /// Called when a SWF frame starts running.
 pub fn new_frame() {
-    FRAME.with(|f| f.set(f.get() + 1));
+    TLS.with(|tls| tls.frame.set(tls.frame.get() + 1));
 }
 
 /// Called when a SWF frame finished running. Blending is timed from here, so how long the
 /// frame's scripts took doesn't make the motion skip ahead.
 pub fn frame_finished() {
-    FRAME_FINISHED.with(|f| f.set(Some(Instant::now())));
+    TLS.with(|tls| tls.frame_finished.set(Some(Instant::now())));
 }
 
 /// The number of the current SWF frame.
 pub fn frame() -> u64 {
-    FRAME.with(Cell::get)
+    TLS.with(|tls| tls.frame.get())
 }
 
 /// Called before the screen is drawn; `frame_ms` is the length of a SWF frame.
 pub fn begin_render(frame_ms: f64) {
-    FRAME_MS.with(|f| f.set(frame_ms));
-    let blend = if enabled() && frame_ms > 0.0 {
-        FRAME_FINISHED
-            .with(Cell::get)
-            .map(|started| {
-                (started.elapsed().as_secs_f64() * 1000.0 / frame_ms).clamp(0.0, 1.0) as f32
-            })
-            // (`RUFFLE_TEST_INTERP_AMOUNT=0.5`, testing: every picture is drawn that far
-            // between two frames, so two runs' in-between pictures can be compared.)
-            .map(|amount| test_amount().unwrap_or(amount))
-    } else {
-        None
-    };
-    BLEND.with(|b| b.set(blend));
-}
-
-thread_local! {
-    static TEST_AMOUNT: Cell<Option<f32>> = const { Cell::new(None) };
-    static TEST_CLOCK: Cell<Option<u32>> = const { Cell::new(None) };
+    TLS.with(|tls| {
+        tls.frame_ms.set(frame_ms);
+        let blend = if enabled() && frame_ms > 0.0 {
+            tls.frame_finished
+                .get()
+                .map(|started| {
+                    (started.elapsed().as_secs_f64() * 1000.0 / frame_ms).clamp(0.0, 1.0) as f32
+                })
+                // (`RUFFLE_TEST_INTERP_AMOUNT=0.5`, testing: every picture is drawn that far
+                // between two frames, so two runs' in-between pictures can be compared.)
+                .map(|amount| test_amount().unwrap_or(amount))
+        } else {
+            None
+        };
+        tls.blend.set(blend);
+    });
 }
 
 /// Testing: the next pictures are drawn this far between two frames, so that a benchmark's
 /// runs all draw the same pictures (exporter's `crowdbench`).
 #[doc(hidden)]
 pub fn set_test_amount(amount: f64) {
-    TEST_AMOUNT.with(|a| a.set(Some(amount.clamp(0.0, 1.0) as f32)));
+    TLS.with(|tls| tls.test_amount.set(Some(amount.clamp(0.0, 1.0) as f32)));
 }
 
 /// Testing: what `getTimer` says (in ms), so that scripts that read it do the same in every run.
 #[doc(hidden)]
 pub fn set_test_clock(ms: u32) {
-    TEST_CLOCK.with(|c| c.set(Some(ms)));
+    TLS.with(|tls| tls.test_clock.set(Some(ms)));
 }
 
 pub(crate) fn test_clock() -> Option<u32> {
-    TEST_CLOCK.with(Cell::get)
+    TLS.with(|tls| tls.test_clock.get())
 }
 
 fn test_amount() -> Option<f32> {
-    if let Some(amount) = TEST_AMOUNT.with(Cell::get) {
+    if let Some(amount) = TLS.with(|tls| tls.test_amount.get()) {
         return Some(amount);
     }
     static AMOUNT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -269,24 +309,26 @@ fn test_amount() -> Option<f32> {
 /// The unit tests of `scroll_window`: the picture being drawn is that one. `None`: none is.
 #[cfg(test)]
 pub(super) fn test_moment(frame: u64, amount: Option<f32>) {
-    FRAME.set(frame);
-    BLEND.set(amount);
+    TLS.with(|tls| {
+        tls.frame.set(frame);
+        tls.blend.set(amount);
+    });
 }
 
 /// Called after the screen was drawn (other drawing, such as `BitmapData.draw`, is never blended).
 pub fn end_render() {
-    BLEND.with(|b| b.set(None));
+    TLS.with(|tls| tls.blend.set(None));
 }
 
 /// Whether the screen is being drawn with interpolation right now.
 pub fn active() -> bool {
-    BLEND.with(Cell::get).is_some()
+    TLS.with(|tls| tls.blend.get().is_some())
 }
 
 /// While the screen is drawn with interpolation: how far it is from the previous SWF frame (0)
 /// to the current one (1).
 pub fn amount() -> Option<f32> {
-    BLEND.with(Cell::get)
+    TLS.with(|tls| tls.blend.get())
 }
 
 /// The transform an object is drawn with `t` of the way from how it looked on the previous
@@ -335,7 +377,7 @@ const MAX_HELD_MS: f64 = 140.0;
 
 /// `MAX_HELD_MS` in SWF frames: 4 at 30 fps, 3 at 24.
 fn max_held_frames() -> u8 {
-    let frame_ms = FRAME_MS.with(Cell::get);
+    let frame_ms = TLS.with(|tls| tls.frame_ms.get());
     if frame_ms > 0.0 {
         (MAX_HELD_MS / frame_ms).round().clamp(2.0, 60.0) as u8
     } else {
@@ -506,62 +548,48 @@ impl Clone for Tracker {
 /// Whether a dry walk was ever begun (so a walk that never makes one asks no thread-local).
 static DRY_USED: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static DRY_DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// The dry walk's trackers and rhythms, by their address.
-    static DRY_STATES: std::cell::RefCell<std::collections::HashMap<usize, Option<Box<State>>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static DRY_BEATS: std::cell::RefCell<std::collections::HashMap<usize, Option<Beat>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-thread_local! {
-    /// How many looks were drawn in between two frames so far (see `note_blend`).
-    static BLENDS: Cell<u64> = const { Cell::new(0) };
-}
-
 /// Something was drawn in between two frames (a transform, filters or a tween's ratio blended
 /// with the previous frame's, part of the way): a cached picture drawn with it is in between
 /// too (see `BitmapCache::aqw_moved_frame` in `display_object`). Not counted in a dry walk.
 pub fn note_blend() {
     if !dry() {
-        BLENDS.with(|b| b.set(b.get() + 1));
+        TLS.with(|tls| tls.blends.set(tls.blends.get() + 1));
     }
 }
 
 /// How many looks were drawn in between two frames so far.
 pub fn blends() -> u64 {
-    BLENDS.with(Cell::get)
+    TLS.with(|tls| tls.blends.get())
 }
 
 /// Whether a dry walk is under way (see above).
 #[inline]
 pub fn dry() -> bool {
-    DRY_USED.load(Ordering::Relaxed) && DRY_DEPTH.with(Cell::get) > 0
+    DRY_USED.load(Ordering::Relaxed) && TLS.with(|tls| tls.dry_depth.get()) > 0
 }
 
 /// A dry walk begins (they nest); `dry_end` follows.
 pub fn dry_begin() {
     DRY_USED.store(true, Ordering::Relaxed);
-    DRY_DEPTH.with(|d| d.set(d.get() + 1));
+    TLS.with(|tls| tls.dry_depth.set(tls.dry_depth.get() + 1));
 }
 
 pub fn dry_end() {
-    let left = DRY_DEPTH.with(|d| {
-        d.set(d.get().saturating_sub(1));
-        d.get()
+    TLS.with(|tls| {
+        let left = tls.dry_depth.get().saturating_sub(1);
+        tls.dry_depth.set(left);
+        if left == 0 {
+            tls.dry_states.borrow_mut().clear();
+            tls.dry_beats.borrow_mut().clear();
+        }
     });
-    if left == 0 {
-        DRY_STATES.with_borrow_mut(|states| states.clear());
-        DRY_BEATS.with_borrow_mut(|beats| beats.clear());
-    }
 }
 
 impl Rhythm {
     fn get(&self) -> Option<Beat> {
         if dry() {
             let key = self as *const Self as usize;
-            if let Some(beat) = DRY_BEATS.with_borrow(|beats| beats.get(&key).copied()) {
+            if let Some(beat) = TLS.with(|tls| tls.dry_beats.borrow().get(&key).copied()) {
                 return beat;
             }
         }
@@ -570,7 +598,11 @@ impl Rhythm {
 
     fn set(&self, beat: Option<Beat>) {
         if dry() {
-            DRY_BEATS.with_borrow_mut(|beats| beats.insert(self as *const Self as usize, beat));
+            TLS.with(|tls| {
+                tls.dry_beats
+                    .borrow_mut()
+                    .insert(self as *const Self as usize, beat)
+            });
         } else {
             self.0.set(beat);
         }
@@ -582,7 +614,7 @@ impl Tracker {
     fn take(&self) -> Option<Box<State>> {
         if dry() {
             let key = self as *const Self as usize;
-            if let Some(state) = DRY_STATES.with_borrow_mut(|states| states.remove(&key)) {
+            if let Some(state) = TLS.with(|tls| tls.dry_states.borrow_mut().remove(&key)) {
                 return state;
             }
             let real = self.0.take();
@@ -595,7 +627,11 @@ impl Tracker {
 
     fn put(&self, state: Option<Box<State>>) {
         if dry() {
-            DRY_STATES.with_borrow_mut(|states| states.insert(self as *const Self as usize, state));
+            TLS.with(|tls| {
+                tls.dry_states
+                    .borrow_mut()
+                    .insert(self as *const Self as usize, state)
+            });
         } else {
             self.0.set(state);
         }
@@ -613,7 +649,7 @@ impl Tracker {
         ratio: u16,
         scrolled: impl FnOnce() -> bool,
     ) -> Option<(Matrix, ColorTransform)> {
-        let Some(t) = BLEND.with(Cell::get) else {
+        let Some(t) = amount() else {
             return None;
         };
         let frame = frame();
@@ -682,13 +718,13 @@ impl Tracker {
 
     /// If it's dragged, or was in the frame before: where it's drawn (see `Follow::them`).
     fn follow(&self) -> Option<Option<(Twips, Twips)>> {
-        let follow = FOLLOW.get();
+        let (follow, cur_frame) = TLS.with(|tls| (tls.follow.get(), tls.frame.get()));
         let it = self as *const Self as usize;
         let (_, at) = follow
             .them
             .into_iter()
             .find(|(tracker, _)| *tracker == it)?;
-        (follow.frame + 1 >= frame()).then_some(at)
+        (follow.frame + 1 >= cur_frame).then_some(at)
     }
 
     /// Whether it's drawn at the mouse (`followed`), in every picture anew.
@@ -709,7 +745,7 @@ impl Tracker {
     /// (Not the rhythm of a shape tween or the filters: objects with those are always
     /// visited.)
     pub fn catch_up(&self, drawn_frame: u64, frame_before: bool) {
-        if BLEND.with(Cell::get).is_none() {
+        if amount().is_none() {
             return;
         }
         let Some(mut state) = self.take() else {
@@ -728,7 +764,7 @@ impl Tracker {
 
     /// The matrix `matrix` (the object's real one) is drawn with right now, without recording.
     pub fn peek(&self, matrix: Matrix) -> Matrix {
-        let Some(t) = BLEND.with(Cell::get) else {
+        let Some(t) = amount() else {
             return matrix;
         };
         if let Some(at) = self.follow() {
@@ -796,7 +832,7 @@ impl Tracker {
     /// Records `filters` (the object's real ones, after `blend`) and blends them with the
     /// previous frame's, e.g. a glow that pulses. Returns whether any changed.
     pub fn blend_filters(&self, filters: &mut [Filter]) -> bool {
-        let Some(t) = BLEND.with(Cell::get) else {
+        let Some(t) = amount() else {
             return false;
         };
         let Some(mut state) = self.take() else {
@@ -848,7 +884,7 @@ impl Tracker {
         rhythm: &Rhythm,
         travel_px: impl FnOnce() -> f32,
     ) -> TweenRatio {
-        let Some(t) = BLEND.with(Cell::get) else {
+        let Some(t) = amount() else {
             return TweenRatio::Real(ratio);
         };
         let frame = frame();
@@ -1303,7 +1339,7 @@ fn blend_color(from: &ColorTransform, to: &ColorTransform, t: f32) -> ColorTrans
 mod tests {
     #[test]
     fn what_is_dragged_is_drawn_at_the_mouse() {
-        use super::{BLEND, FRAME, Tracker, follow};
+        use super::{TLS, Tracker, follow};
         use crate::prelude::*;
         use ruffle_render::transform::Transform;
         let (dragged, other) = (Tracker::default(), Tracker::default());
@@ -1319,11 +1355,13 @@ mod tests {
             assert_eq!(tracker.peek(real), transform.matrix);
             transform.matrix.tx.to_pixels()
         };
-        BLEND.set(Some(0.5));
-        FRAME.set(10);
+        TLS.with(|tls| {
+            tls.blend.set(Some(0.5));
+            tls.frame.set(10);
+        });
         draw(&dragged, 10.0);
         draw(&other, 10.0);
-        FRAME.set(11);
+        TLS.with(|tls| tls.frame.set(11));
         assert_eq!(draw(&dragged, 20.0), 15.0);
         // Grabbed.
         assert!(follow(&[(&dragged, Some((px(34.0), Twips::ZERO)))]));
@@ -1331,7 +1369,7 @@ mod tests {
         assert_eq!(draw(&dragged, 20.0), 34.0);
         assert_eq!(draw(&other, 20.0), 15.0);
         for frame in [11, 12, 13] {
-            FRAME.set(frame);
+            TLS.with(|tls| tls.frame.set(frame));
             assert!(!follow(&[(&dragged, Some((px(41.0), Twips::ZERO)))]));
             assert_eq!(draw(&dragged, 36.0), 41.0);
         }
@@ -1339,21 +1377,21 @@ mod tests {
         assert!(!follow(&[]));
         assert!(!dragged.follows());
         assert_eq!(draw(&dragged, 44.0), 44.0);
-        FRAME.set(14);
+        TLS.with(|tls| tls.frame.set(14));
         assert_eq!(draw(&dragged, 45.0), 45.0);
         // Then it's drawn like anything else.
-        FRAME.set(15);
+        TLS.with(|tls| tls.frame.set(15));
         assert_eq!(draw(&dragged, 65.0), 55.0);
         // Another one is dragged, and at once this one again.
         assert!(follow(&[(&other, Some((px(1.0), Twips::ZERO)))]));
         assert!(follow(&[(&dragged, Some((px(2.0), Twips::ZERO)))]));
         // With another one, and what is in that: it moves in it, but isn't on its way.
         let inside = Tracker::default();
-        FRAME.set(20);
+        TLS.with(|tls| tls.frame.set(20));
         for tracker in [&dragged, &other, &inside] {
             draw(tracker, 10.0);
         }
-        FRAME.set(21);
+        TLS.with(|tls| tls.frame.set(21));
         let at = |x: f64| Some((px(x), Twips::ZERO));
         assert!(follow(&[
             (&dragged, at(33.0)),
@@ -1370,7 +1408,7 @@ mod tests {
             (&inside, None)
         ]));
         assert!(follow(&[(&dragged, at(35.0))]));
-        BLEND.set(None);
+        TLS.with(|tls| tls.blend.set(None));
     }
 
     /// Lean render: an object that stands still isn't visited by the walks that draw it from
@@ -1387,16 +1425,18 @@ mod tests {
         // Bit i: whether SWF frame i + 2 has a recorded walk (frame 1 always has one).
         for walks in 0u32..256 {
             for twice in [false, true] {
-                super::BLEND.with(|b| b.set(Some(0.25)));
+                super::TLS.with(|tls| {
+                    tls.blend.set(Some(0.25));
+                    tls.frame.set(1);
+                });
                 let (visited, skipped) = (super::Tracker::default(), super::Tracker::default());
-                super::FRAME.with(|f| f.set(1));
                 visited.blend(&mut at(10.0), 0, || false);
                 skipped.blend(&mut at(10.0), 0, || false);
                 let mut walked = vec![1u64];
                 for i in 0..8 {
                     if walks & (1 << i) != 0 {
                         let frame = i as u64 + 2;
-                        super::FRAME.with(|f| f.set(frame));
+                        super::TLS.with(|tls| tls.frame.set(frame));
                         visited.blend(&mut at(10.0), 0, || false);
                         if twice {
                             visited.blend(&mut at(10.0), 0, || false);
@@ -1405,7 +1445,7 @@ mod tests {
                     }
                 }
                 // It moves in frame 10, and is walked.
-                super::FRAME.with(|f| f.set(10));
+                super::TLS.with(|tls| tls.frame.set(10));
                 let last = *walked.last().unwrap();
                 skipped.catch_up(last, walked.contains(&(last - 1)));
                 let (mut a, mut b) = (at(40.0), at(40.0));
@@ -1416,14 +1456,14 @@ mod tests {
                 assert_eq!(from_a, from_b, "walks {walks:#b}");
                 assert!(a.same(&b), "walks {walks:#b}");
                 // And once more in the next frame.
-                super::FRAME.with(|f| f.set(11));
+                super::TLS.with(|tls| tls.frame.set(11));
                 let (mut a, mut b) = (at(70.0), at(70.0));
                 assert_eq!(
                     visited.blend(&mut a, 0, || false),
                     skipped.blend(&mut b, 0, || false)
                 );
                 assert!(a.same(&b));
-                super::BLEND.with(|b| b.set(None));
+                super::TLS.with(|tls| tls.blend.set(None));
             }
         }
     }
@@ -1438,13 +1478,15 @@ mod tests {
             matrix: Matrix::translate(Twips::from_pixels(x), Twips::ZERO),
             ..Default::default()
         };
-        BLEND.with(|b| b.set(Some(0.5)));
-        FRAME.with(|f| f.set(1));
+        TLS.with(|tls| {
+            tls.blend.set(Some(0.5));
+            tls.frame.set(1);
+        });
         let (real, twin) = (Tracker::default(), Tracker::default());
         real.blend(&mut at(10.0), 0, || false);
         twin.blend(&mut at(10.0), 0, || false);
         // In frame 2 it has moved: a dry walk blends it as a walk would, twice over.
-        FRAME.with(|f| f.set(2));
+        TLS.with(|tls| tls.frame.set(2));
         dry_begin();
         let mut dry = at(30.0);
         assert!(real.blend(&mut dry, 0, || false).is_some());
@@ -1462,17 +1504,17 @@ mod tests {
         );
         assert!(a.same(&b) && a.same(&dry));
         // And in the next frame too.
-        FRAME.with(|f| f.set(3));
+        TLS.with(|tls| tls.frame.set(3));
         let (mut a, mut b) = (at(30.0), at(30.0));
         assert_eq!(
             real.blend(&mut a, 0, || false),
             twin.blend(&mut b, 0, || false)
         );
-        BLEND.with(|b| b.set(None));
+        TLS.with(|tls| tls.blend.set(None));
     }
 
     fn dry_states_len() -> usize {
-        DRY_STATES.with_borrow(|states| states.len())
+        TLS.with(|tls| tls.dry_states.borrow().len())
     }
 
     #[test]
@@ -1579,12 +1621,12 @@ mod tests {
 
     #[test]
     fn a_scrolled_list_is_drawn_moving_further_than_anything_else() {
-        let old = (FRAME.get(), BLEND.replace(Some(0.5)));
+        let old = TLS.with(|tls| (tls.frame.get(), tls.blend.replace(Some(0.5))));
         let at = |x: f64, y: f64| Matrix::translate(Twips::from_pixels(x), Twips::from_pixels(y));
         // Moved from `from` to `to`: where it's drawn, and where a mask of its is.
         let drawn = |from: Matrix, to: Matrix, list: bool| {
             let tracker = Tracker::default();
-            FRAME.set(20);
+            TLS.with(|tls| tls.frame.set(20));
             tracker.blend(
                 &mut Transform {
                     matrix: from,
@@ -1594,7 +1636,7 @@ mod tests {
                 || false,
             );
             assert!(!tracker.was_drawn());
-            FRAME.set(21);
+            TLS.with(|tls| tls.frame.set(21));
             assert!(tracker.was_drawn());
             let mut transform = Transform {
                 matrix: to,
@@ -1623,8 +1665,10 @@ mod tests {
         assert_eq!(drawn(at(5.0, 10.0), at(5.0, -80.0), false), at(5.0, -35.0));
         assert_eq!(drawn(at(5.0, 10.0), at(5.0, -700.0), true), at(5.0, -700.0));
         assert_eq!(drawn(at(5.0, 10.0), at(6.0, -290.0), true), at(6.0, -290.0));
-        FRAME.set(old.0);
-        BLEND.set(old.1);
+        TLS.with(|tls| {
+            tls.frame.set(old.0);
+            tls.blend.set(old.1);
+        });
     }
 
     #[test]
@@ -1702,7 +1746,7 @@ mod tests {
         };
         let tracker = Tracker::default();
         let draw = |frame, size, expected, moving| {
-            FRAME.set(frame);
+            TLS.with(|tls| tls.frame.set(frame));
             tracker.blend(&mut Transform::default(), 0, || false);
             let mut filters = [blur(3.0), blur(size)];
             let before = blends();
@@ -1710,8 +1754,8 @@ mod tests {
             assert_eq!(filters, [blur(3.0), blur(expected)]);
             assert_eq!(blends() - before, u64::from(moving));
         };
-        let old_frame = FRAME.get();
-        let old_blend = BLEND.replace(Some(0.5));
+        let (old_frame, old_blend) =
+            TLS.with(|tls| (tls.frame.get(), tls.blend.replace(Some(0.5))));
         draw(10, 2.0, 2.0, false);
         draw(11, 2.0, 2.0, false);
         let state = tracker.take().unwrap();
@@ -1729,8 +1773,10 @@ mod tests {
         assert!(!tracker.blend_filters(&mut []));
         draw(14, 2.0, 2.0, false);
         draw(16, 6.0, 6.0, false);
-        BLEND.set(old_blend);
-        FRAME.set(old_frame);
+        TLS.with(|tls| {
+            tls.blend.set(old_blend);
+            tls.frame.set(old_frame);
+        });
     }
 
     #[test]
@@ -1776,13 +1822,13 @@ mod tests {
     /// `drawn` for an instance of a tween with the given rhythm, which travels `travel_px` on
     /// screen (a long way: 8 steps per move, so it's seen to move within a frame).
     fn drawn_among(tracker: &Tracker, rhythm: &Rhythm, ratio: u16, t: f32, travel_px: f32) -> u16 {
-        BLEND.with(|b| b.set(Some(t)));
+        TLS.with(|tls| tls.blend.set(Some(t)));
         let mut transform = Transform::default();
         tracker.blend(&mut transform, ratio, || false);
         let drawn = match tracker.ratio(ratio, rhythm, || travel_px) {
             TweenRatio::Real(ratio) | TweenRatio::Between { ratio, .. } => ratio,
         };
-        BLEND.with(|b| b.set(None));
+        TLS.with(|tls| tls.blend.set(None));
         drawn
     }
 
@@ -1902,13 +1948,13 @@ mod tests {
             }
             new_frame();
             for t in [0.0, 0.3, 0.7, 0.99] {
-                BLEND.with(|b| b.set(Some(t)));
+                TLS.with(|tls| tls.blend.set(Some(t)));
                 tracker.blend(&mut Transform::default(), ratio, || false);
                 match tracker.ratio(ratio, &rhythm, || 10_000.0) {
                     TweenRatio::Real(drawn) => assert!(real.contains(&drawn), "{drawn}"),
                     TweenRatio::Between { previous, .. } => assert_eq!(previous, ratio),
                 }
-                BLEND.with(|b| b.set(None));
+                TLS.with(|tls| tls.blend.set(None));
             }
             // And it's at its real ratio once the frame is over.
             assert_eq!(frame_of(&tracker, &rhythm, ratio), (ratio, ratio));

@@ -902,13 +902,10 @@ impl<'gc> Avm2<'gc> {
     /// enclosing SWF's, through the `Loader`s that loaded them, until a listener stops its
     /// propagation. An error in an `uncaughtError` listener isn't dispatched again.
     fn dispatch_uncaught_error(activation: &mut Activation<'_, 'gc>, error: &Error<'gc>) {
-        thread_local! {
-            static DISPATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
         let Some(value) = error.as_avm_error() else {
             return;
         };
-        if DISPATCHING.with(|d| d.replace(true)) {
+        if aqw_errors::begin_dispatch() {
             return;
         }
 
@@ -946,7 +943,7 @@ impl<'gc> Avm2<'gc> {
             movie = loader.display_object().movie();
         }
 
-        DISPATCHING.with(|d| d.set(false));
+        aqw_errors::end_dispatch();
     }
 }
 
@@ -985,10 +982,25 @@ pub mod aqw_errors {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+    #[derive(Default)]
+    struct ErrorsTls {
+        dispatching: Cell<bool>,
+        seen: RefCell<HashSet<String>>,
+        errors: Cell<u64>,
+        logged: Cell<u64>,
+    }
+
     thread_local! {
-        static SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-        static ERRORS: Cell<u64> = const { Cell::new(0) };
-        static LOGGED: Cell<u64> = const { Cell::new(0) };
+        static TLS: ErrorsTls = ErrorsTls::default();
+    }
+
+    pub(super) fn begin_dispatch() -> bool {
+        TLS.with(|tls| tls.dispatching.replace(true))
+    }
+
+    pub(super) fn end_dispatch() {
+        TLS.with(|tls| tls.dispatching.set(false));
     }
 
     static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -1021,33 +1033,34 @@ pub mod aqw_errors {
 
     /// Whether the error was seen before and needn't be traced (no counting).
     pub fn repeat(stringified: &str) -> bool {
-        active() && SEEN.with(|seen| seen.borrow().contains(&key(stringified)))
+        active() && TLS.with(|tls| tls.seen.borrow().contains(&key(stringified)))
     }
 
     /// Counts the error; true when it was seen before and isn't to be logged again.
     pub fn seen(stringified: &str) -> bool {
-        ERRORS.with(|c| c.set(c.get() + 1));
-        let first = SEEN.with(|seen| {
-            let mut seen = seen.borrow_mut();
-            // A game that throws ever-new errors mustn't grow this without end.
-            if seen.len() >= 10_000 {
-                seen.clear();
+        TLS.with(|tls| {
+            tls.errors.set(tls.errors.get() + 1);
+            let first = {
+                let mut seen = tls.seen.borrow_mut();
+                // A game that throws ever-new errors mustn't grow this without end.
+                if seen.len() >= 10_000 {
+                    seen.clear();
+                }
+                seen.insert(key(stringified))
+            };
+            let skip = !first && active();
+            if !skip {
+                tls.logged.set(tls.logged.get() + 1);
             }
-            seen.insert(key(stringified))
-        });
-        let skip = !first && active();
-        if !skip {
-            LOGGED.with(|c| c.set(c.get() + 1));
-        }
-        skip
+            skip
+        })
     }
 
     /// The counts since the last call, for the perf log.
     pub fn take() -> String {
+        let (errors, logged) = TLS.with(|tls| (tls.errors.replace(0), tls.logged.replace(0)));
         format!(
-            "uncaught AS3 errors {} (logged {}, repeats counted only: {})",
-            ERRORS.with(|c| c.replace(0)),
-            LOGGED.with(|c| c.replace(0)),
+            "uncaught AS3 errors {errors} (logged {logged}, repeats counted only: {})",
             if active() { "on" } else { "off" },
         )
     }

@@ -641,22 +641,19 @@ const DRAWN: usize = 0;
 const WALKED: usize = 1;
 const GAVE_UP: usize = 2;
 
-thread_local! {
-    static COUNTS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
-}
-
+// Turu: counts live in `super::TLS` (`layers_counts`) to share one pthread_key_t on Android.
 fn count_layer(which: usize) {
-    COUNTS.with(|counts| {
-        let mut now = counts.get();
+    super::TLS.with(|tls| {
+        let mut now = tls.layers_counts.get();
         now[which] += 1;
-        counts.set(now);
+        tls.layers_counts.set(now);
     });
 }
 
 /// For the log: how many times what's in a cached picture was drawn from its recording, was
 /// walked, and couldn't be drawn from the recording it had, since this was last asked.
 pub(super) fn take_counts() -> [u64; 3] {
-    COUNTS.with(|counts| counts.replace([0; 3]))
+    super::TLS.with(|tls| tls.layers_counts.replace([0; 3]))
 }
 
 #[cfg(test)]

@@ -255,41 +255,60 @@ fn run_frame_script_cleanup<'gc>(context: &mut UpdateContext<'gc>) {
 pub mod early_scripts {
     use std::cell::Cell;
 
-    thread_local! {
+    // Turu: single TLS slot to stay within Android Bionic's 128 pthread_key_t limit.
+    struct EarlyScriptsTls {
         /// A display object was given a parent, or a frame script was set for a clip's
         /// frame, at a time when the frame's own script phase will not come by it any more
         /// (see `changed`).
-        static PARENTED: Cell<bool> = const { Cell::new(false) };
+        parented: Cell<bool>,
         /// How often that mark was set, by the phase it was set in (Enter, Construct,
         /// FrameScripts, Exit, Idle).
-        static MARKS: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
+        marks: Cell<[u64; 5]>,
         /// Lines written about clips drawn before their script (see `drawn_waiting`).
-        static LINES: Cell<u64> = const { Cell::new(0) };
-        static RUNNING: Cell<bool> = const { Cell::new(false) };
+        lines: Cell<u64>,
+        running: Cell<bool>,
         /// (runs that found a script, scripts run in them, clips drawn with their script
         /// still waiting)
-        static COUNTS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+        counts: Cell<(u64, u64, u64)>,
         /// Every frame script run, early or not (for the offline proof in `aqw_bench`).
-        static ALL_SCRIPTS: Cell<u64> = const { Cell::new(0) };
+        all_scripts: Cell<u64>,
         /// (walks of the stage for waiting scripts, microseconds they took)
-        static WALKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        walks: Cell<(u64, u64)>,
+    }
+
+    impl EarlyScriptsTls {
+        const fn new() -> Self {
+            Self {
+                parented: Cell::new(false),
+                marks: Cell::new([0; 5]),
+                lines: Cell::new(0),
+                running: Cell::new(false),
+                counts: Cell::new((0, 0, 0)),
+                all_scripts: Cell::new(0),
+                walks: Cell::new((0, 0)),
+            }
+        }
+    }
+
+    thread_local! {
+        static TLS: EarlyScriptsTls = const { EarlyScriptsTls::new() };
     }
 
     /// For the log: what looking for waiting scripts costs: (walks of the stage, microseconds
     /// in all), so far.
     pub fn walks() -> (u64, u64) {
-        WALKS.get()
+        TLS.with(|tls| tls.walks.get())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn all_scripts() -> u64 {
-        ALL_SCRIPTS.get()
+        TLS.with(|tls| tls.all_scripts.get())
     }
 
     /// Whether `run` has something to look at (asked before a picture is drawn: some code
     /// between frames does not come through `Player::update`, a finished load for one).
     pub fn waiting() -> bool {
-        PARENTED.get() && enabled()
+        TLS.with(|tls| tls.parented.get()) && enabled()
     }
 
     pub fn enabled() -> bool {
@@ -325,7 +344,7 @@ pub mod early_scripts {
     /// frame's own script phase; in `run`, only if early scripts apply to its movie.
     #[inline]
     pub fn may_run(url: &str) -> bool {
-        !RUNNING.get() || applies_to(url)
+        !TLS.with(|tls| tls.running.get()) || applies_to(url)
     }
 
     /// A display object was given a parent, or a clip a script for the frame it is on. In
@@ -336,86 +355,91 @@ pub mod early_scripts {
     #[inline]
     pub fn changed(phase: super::FramePhase) {
         use super::FramePhase;
-        if !matches!(phase, FramePhase::Enter | FramePhase::Construct) || RUNNING.get() {
-            if !PARENTED.replace(true) {
-                let index = match phase {
-                    FramePhase::Enter => 0,
-                    FramePhase::Construct => 1,
-                    FramePhase::FrameScripts => 2,
-                    FramePhase::Exit => 3,
-                    FramePhase::Idle => 4,
-                };
-                let mut marks = MARKS.get();
-                marks[index] += 1;
-                MARKS.set(marks);
+        TLS.with(|tls| {
+            if !matches!(phase, FramePhase::Enter | FramePhase::Construct) || tls.running.get() {
+                if !tls.parented.replace(true) {
+                    let index = match phase {
+                        FramePhase::Enter => 0,
+                        FramePhase::Construct => 1,
+                        FramePhase::FrameScripts => 2,
+                        FramePhase::Exit => 3,
+                        FramePhase::Idle => 4,
+                    };
+                    let mut marks = tls.marks.get();
+                    marks[index] += 1;
+                    tls.marks.set(marks);
+                }
             }
-        }
+        });
     }
 
     /// For the log: how often the mark was set first in the script phase, the exit phase and
     /// between frames.
     pub fn marks() -> (u64, u64, u64) {
-        let marks = MARKS.get();
+        let marks = TLS.with(|tls| tls.marks.get());
         (marks[2], marks[3], marks[4])
     }
 
     /// A frame script is about to run.
     #[inline]
     pub fn script() {
-        ALL_SCRIPTS.set(ALL_SCRIPTS.get() + 1);
-        if RUNNING.get() {
-            COUNTS.with(|c| {
-                let (runs, scripts, drawn) = c.get();
-                c.set((runs, scripts + 1, drawn));
-            });
-        }
+        TLS.with(|tls| {
+            tls.all_scripts.set(tls.all_scripts.get() + 1);
+            if tls.running.get() {
+                let (runs, scripts, drawn) = tls.counts.get();
+                tls.counts.set((runs, scripts + 1, drawn));
+            }
+        });
     }
 
     /// A clip is drawn while a frame script of its current frame has yet to run. Returns
     /// whether to write a line about it: the first sixty, then one in two thousand.
     pub fn drawn_waiting() -> bool {
-        let drawn = COUNTS.with(|c| {
-            let (runs, scripts, drawn) = c.get();
-            c.set((runs, scripts, drawn + 1));
-            drawn + 1
-        });
-        if !enabled() {
-            return false;
-        }
-        let lines = LINES.get();
-        if lines < 60 || drawn % 2000 == 0 {
-            LINES.set(lines + 1);
-            true
-        } else {
-            false
-        }
+        TLS.with(|tls| {
+            let (runs, scripts, drawn) = tls.counts.get();
+            let drawn = drawn + 1;
+            tls.counts.set((runs, scripts, drawn));
+            if !enabled() {
+                return false;
+            }
+            let lines = tls.lines.get();
+            if lines < 60 || drawn % 2000 == 0 {
+                tls.lines.set(lines + 1);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Whether the mark is set (for those lines).
     pub fn marked() -> bool {
-        PARENTED.get()
+        TLS.with(|tls| tls.parented.get())
     }
 
     /// For the log: (runs that found a script, scripts run early, clips drawn with their
     /// script still waiting), so far.
     pub fn counts() -> (u64, u64, u64) {
-        COUNTS.get()
+        TLS.with(|tls| tls.counts.get())
     }
 
     /// Called when code that ran between frames has returned.
     pub fn run(context: &mut crate::context::UpdateContext<'_>) {
         use super::FramePhase;
-        if *context.frame_phase != FramePhase::Idle || !PARENTED.replace(false) || !enabled() {
+        if *context.frame_phase != FramePhase::Idle
+            || !TLS.with(|tls| tls.parented.replace(false))
+            || !enabled()
+        {
             return;
         }
         let stage = context.stage;
         if !crate::display_object::TDisplayObject::movie(stage).is_action_script_3() {
             return;
         }
-        let before = COUNTS.get().1;
+        let before = TLS.with(|tls| tls.counts.get().1);
         let started = std::time::Instant::now();
         let mut walks = 0;
-        RUNNING.set(true);
+        TLS.with(|tls| tls.running.set(true));
         // (A script run here can put more clips on the stage: a few rounds, and what is left
         // then waits for the frame.)
         for _ in 0..4 {
@@ -436,23 +460,23 @@ pub mod early_scripts {
                 }
             }
             *context.frame_phase = FramePhase::Idle;
-            if !PARENTED.replace(false) {
+            if !TLS.with(|tls| tls.parented.replace(false)) {
                 break;
             }
         }
-        RUNNING.set(false);
-        PARENTED.set(false);
-        let (all_walks, micros) = WALKS.get();
-        WALKS.set((
-            all_walks + walks,
-            micros + started.elapsed().as_micros() as u64,
-        ));
-        if COUNTS.get().1 != before {
-            COUNTS.with(|c| {
-                let (runs, scripts, drawn) = c.get();
-                c.set((runs + 1, scripts, drawn));
-            });
-        }
+        TLS.with(|tls| {
+            tls.running.set(false);
+            tls.parented.set(false);
+            let (all_walks, micros) = tls.walks.get();
+            tls.walks.set((
+                all_walks + walks,
+                micros + started.elapsed().as_micros() as u64,
+            ));
+            let (runs, scripts, drawn) = tls.counts.get();
+            if scripts != before {
+                tls.counts.set((runs + 1, scripts, drawn));
+            }
+        });
     }
 }
 
