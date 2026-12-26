@@ -148,6 +148,251 @@ pub struct BitmapCache {
     /// is known of its last redraws (see `visible_part`).
     aqw_part: Option<visible_part::Part>,
     aqw_redraws: visible_part::History,
+
+    /// Turu: true when this cache was created automatically for a settled subtree with many
+    /// complex blends (e.g. Overlay), rather than by AS3 `cacheAsBitmap` or filters. Hidden from
+    /// AS3's `cacheAsBitmap` getter and alpha-mask checks.
+    auto_blend: bool,
+
+    /// Turu: consecutive SWF frames an `auto_blend` cache had to redraw; drops the cache and
+    /// enters cooldown if it reaches `AUTO_BLEND_MAX_REDRAW_STREAK` so animating clips don't
+    /// thrash.
+    auto_redraw_streak: u8,
+
+    /// Turu: last SWF frame (`interp::frame()`) that evaluated `auto_redraw_streak`, so
+    /// interpolated in-between pictures don't count multiple times per SWF frame.
+    auto_last_frame: u64,
+}
+
+/// Turu: per-object settling and cooldown state for automatic complex-blend bitmap caching.
+#[derive(Clone, Debug)]
+struct AutoBlendState {
+    settle: u8,
+    cooldown: u8,
+    last_frame: u64,
+    settle_matrix: Option<[f32; 4]>,
+}
+
+impl Default for AutoBlendState {
+    fn default() -> Self {
+        Self {
+            settle: 0,
+            cooldown: 0,
+            last_frame: u64::MAX,
+            settle_matrix: None,
+        }
+    }
+}
+
+impl AutoBlendState {
+    fn reset_settle(&mut self) {
+        self.settle = 0;
+        self.settle_matrix = None;
+    }
+
+    fn enter_cooldown(&mut self, swf_frame: u64) {
+        self.reset_settle();
+        self.cooldown = AUTO_BLEND_COOLDOWN_FRAMES;
+        self.last_frame = swf_frame;
+    }
+
+    /// Advances cooldown by at most one step per SWF frame. Returns true if the object is still
+    /// in cooldown (so callers should keep walking it under `lean_render` until it exits).
+    fn tick_cooldown(&mut self, swf_frame: u64) -> bool {
+        if self.cooldown == 0 {
+            return false;
+        }
+        if swf_frame != self.last_frame {
+            self.cooldown -= 1;
+            self.last_frame = swf_frame;
+        }
+        true
+    }
+
+    /// Records one eligible uncached render on `swf_frame` with linear transform `matrix`.
+    /// Returns true when the container has settled for `AUTO_BLEND_SETTLE_FRAMES` SWF frames
+    /// without invalidation or linear transform changes.
+    fn record_eligible(&mut self, swf_frame: u64, matrix: [f32; 4]) -> bool {
+        if swf_frame == self.last_frame {
+            return false;
+        }
+        self.last_frame = swf_frame;
+        if self.settle_matrix == Some(matrix) {
+            self.settle = self.settle.saturating_add(1);
+        } else {
+            self.settle = 1;
+            self.settle_matrix = Some(matrix);
+        }
+        if self.settle >= AUTO_BLEND_SETTLE_FRAMES {
+            self.reset_settle();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Turu: minimum complex blends (Overlay/HardLight/etc.) in a settled container's commands to
+/// auto-cache it as a bitmap, collapsing dozens of per-frame backdrop copies and render passes
+/// into one textured quad.
+const AUTO_BLEND_THRESHOLD: usize = 4;
+/// Turu: frames a qualifying container must render without invalidation before auto-caching.
+const AUTO_BLEND_SETTLE_FRAMES: u8 = 2;
+/// Turu: consecutive redraws before an auto-cached container drops its cache and backs off.
+const AUTO_BLEND_MAX_REDRAW_STREAK: u8 = 4;
+/// Turu: frames to wait before re-evaluating an auto-cached container after thrashing.
+const AUTO_BLEND_COOLDOWN_FRAMES: u8 = 30;
+/// Turu: maximum width/height (pixels) eligible for auto blend caching.
+const AUTO_BLEND_MAX_DIM: f64 = 1024.0;
+
+/// Turu: auto blend caching is on by default unless `RUFFLE_NO_AUTO_BLEND_CACHE` is set.
+fn auto_blend_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_NO_AUTO_BLEND_CACHE").is_none())
+}
+
+fn is_complex_blend(mode: &RenderBlendMode) -> bool {
+    matches!(
+        mode,
+        RenderBlendMode::Builtin(
+            swf::BlendMode::Overlay
+                | swf::BlendMode::HardLight
+                | swf::BlendMode::Darken
+                | swf::BlendMode::Lighten
+                | swf::BlendMode::Difference
+                | swf::BlendMode::Invert
+        )
+    )
+}
+
+fn is_unsafe_auto_blend(mode: &RenderBlendMode) -> bool {
+    matches!(
+        mode,
+        RenderBlendMode::Shader(_)
+            | RenderBlendMode::Builtin(swf::BlendMode::Alpha | swf::BlendMode::Erase)
+    )
+}
+
+fn scan_auto_blend_commands(
+    commands: &[ruffle_render::commands::Command],
+    mask_stencil_depth: &mut u32,
+    seen_base: &mut bool,
+    complex_count: &mut usize,
+    top_level: bool,
+) -> bool {
+    use ruffle_render::commands::Command;
+    for command in commands {
+        match command {
+            Command::PushMask | Command::DeactivateMask => {
+                *mask_stencil_depth += 1;
+            }
+            Command::ActivateMask | Command::PopMask => {
+                *mask_stencil_depth = mask_stencil_depth.saturating_sub(1);
+            }
+            Command::RenderShape { .. }
+            | Command::RenderBitmap { .. }
+            | Command::DrawRect { .. }
+            | Command::DrawLine { .. }
+            | Command::DrawLineRect { .. } => {
+                if top_level && *mask_stencil_depth == 0 {
+                    *seen_base = true;
+                }
+            }
+            Command::RenderStage3D { .. } => return false,
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                let mut inner_depth = 0;
+                if !scan_auto_blend_commands(
+                    &maskee_commands.commands,
+                    &mut inner_depth,
+                    seen_base,
+                    complex_count,
+                    false,
+                ) {
+                    return false;
+                }
+                inner_depth = 0;
+                if !scan_auto_blend_commands(
+                    &mask_commands.commands,
+                    &mut inner_depth,
+                    seen_base,
+                    complex_count,
+                    false,
+                ) {
+                    return false;
+                }
+            }
+            Command::Blend(sub, mode) => {
+                if is_unsafe_auto_blend(mode) {
+                    return false;
+                }
+                if top_level && *mask_stencil_depth == 0 {
+                    if !*seen_base
+                        && !matches!(
+                            mode,
+                            RenderBlendMode::Builtin(
+                                swf::BlendMode::Normal | swf::BlendMode::Layer
+                            )
+                        )
+                    {
+                        return false;
+                    }
+                    if is_complex_blend(mode) {
+                        *complex_count += 1;
+                    }
+                }
+                let mut inner_depth = 0;
+                if !scan_auto_blend_commands(
+                    &sub.commands,
+                    &mut inner_depth,
+                    seen_base,
+                    complex_count,
+                    false,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Turu: counts top-level complex blends in `commands` and checks that a non-mask normal base
+/// draw precedes the first complex blend (so flattening into a transparent cache texture doesn't
+/// lose backdrop pixels) and that no Stage3D, Alpha, Erase, or Shader blend is present anywhere
+/// in the subtree.
+fn analyze_auto_blend_commands(commands: &[ruffle_render::commands::Command]) -> (usize, bool) {
+    let mut mask_stencil_depth = 0;
+    let mut seen_base = false;
+    let mut complex_count = 0usize;
+    if !scan_auto_blend_commands(
+        commands,
+        &mut mask_stencil_depth,
+        &mut seen_base,
+        &mut complex_count,
+        true,
+    ) {
+        return (0, false);
+    }
+    (complex_count, seen_base)
+}
+
+fn auto_blend_object_eligible(
+    this: DisplayObject<'_>,
+    blend_mode: ExtendedBlendMode,
+    color_transform: &ColorTransform,
+) -> bool {
+    blend_mode == ExtendedBlendMode::Normal
+        && *color_transform == ColorTransform::IDENTITY
+        && this.as_container().is_some()
+        && this.as_stage().is_none()
+        && !this.is_root()
+        && this.parent().is_some_and(|p| p.as_stage().is_none())
+        && this.masker().is_none()
+        && this.maskee().is_none()
+        && this.scroll_rect().is_none()
 }
 
 impl BitmapCache {
@@ -955,6 +1200,9 @@ struct DisplayObjectBaseMut {
     // Most objects never use cacheAsBitmap or filters. Allocate the cache only
     // when recheck_cache_as_bitmap enables it, keeping the common case small.
     cache: Option<Box<BitmapCache>>,
+
+    /// Turu: settling and cooldown state for automatic complex-blend bitmap caching.
+    auto_blend: AutoBlendState,
 }
 
 impl Default for DisplayObjectBase<'_> {
@@ -964,6 +1212,7 @@ impl Default for DisplayObjectBase<'_> {
                 filters: Default::default(),
                 blend_shader: None,
                 cache: None,
+                auto_blend: Default::default(),
             }),
             parent: Default::default(),
             place_frame: Default::default(),
@@ -1595,6 +1844,29 @@ impl<'gc> DisplayObjectBase<'gc> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
+    /// Turu: true when a bitmap cache is active for rendering (either explicit Flash
+    /// `cacheAsBitmap`/filters or an automatic complex-blend cache).
+    fn has_render_bitmap_cache(&self) -> bool {
+        self.cell.borrow().cache.is_some()
+    }
+
+    /// Turu: true while the bitmap cache is an automatic complex-blend one.
+    fn has_auto_blend_cache(&self) -> bool {
+        let cell = self.cell.borrow();
+        cell.cache.as_ref().is_some_and(|cache| cache.auto_blend)
+    }
+
+    /// Turu: gives the automatic cache up: for a while (`AUTO_BLEND_COOLDOWN_FRAMES` from
+    /// `cooldown_from`), or until the object can have one again.
+    fn drop_auto_blend_cache(&self, cooldown_from: Option<u64>) {
+        let mut cell = self.cell.borrow_mut();
+        cell.cache = None;
+        match cooldown_from {
+            Some(swf_frame) => cell.auto_blend.enter_cooldown(swf_frame),
+            None => cell.auto_blend.reset_settle(),
+        }
+    }
+
     /// Invalidates a cached bitmap, if it exists.
     /// This may only be called once per frame - the first call will return true, regardless of
     /// if there was a cache.
@@ -1606,8 +1878,12 @@ impl<'gc> DisplayObjectBase<'gc> {
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
-        if let Some(cache) = &mut *self.bitmap_cache_mut() {
-            cache.make_dirty();
+        {
+            let mut write = self.cell.borrow_mut();
+            write.auto_blend.reset_settle();
+            if let Some(cache) = &mut write.cache {
+                cache.make_dirty();
+            }
         }
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, true);
         true
@@ -1621,8 +1897,10 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut write = self.cell.borrow_mut();
         let should_cache = self.is_bitmap_cached_preference() || !write.filters.is_empty();
         if should_cache {
-            write.cache.get_or_insert_default();
-        } else {
+            let cache = write.cache.get_or_insert_default();
+            cache.auto_blend = false;
+            cache.auto_redraw_streak = 0;
+        } else if write.cache.as_ref().is_some_and(|c| !c.auto_blend) {
             write.cache = None;
         }
     }
@@ -1760,7 +2038,7 @@ pub fn render_base<'gc>(
             &context.commands,
             this,
             &options,
-            context.use_bitmap_cache && this.is_bitmap_cached(),
+            context.use_bitmap_cache && this.base().has_render_bitmap_cache(),
         ),
         None => false,
     };
@@ -1845,7 +2123,30 @@ pub fn render_base<'gc>(
         _ => false,
     };
 
-    let cache_info = if context.use_bitmap_cache && this.is_bitmap_cached() {
+    let swf_frame = interp::frame();
+    let mut auto_cache_dropped = false;
+    let mut draw_cache = context.use_bitmap_cache && this.base().has_render_bitmap_cache();
+    if draw_cache && this.base().has_auto_blend_cache() {
+        if context.is_offscreen
+            || !options.apply_transform
+            || !options.apply_matrix
+            || !options.skip_masks
+        {
+            // Turu: a draw it isn't for (into another picture, or without its transform).
+            draw_cache = false;
+        } else if !auto_blend_object_eligible(
+            this,
+            blend_mode,
+            &context.transform_stack.transform().color_transform,
+        ) {
+            draw_cache = false;
+            if !interp::dry() {
+                this.base().drop_auto_blend_cache(None);
+                auto_cache_dropped = true;
+            }
+        }
+    }
+    let cache_info = if draw_cache {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
         // AQW build: times the reduction of the cached pictures this one is drawn into.
@@ -1878,12 +2179,21 @@ pub fn render_base<'gc>(
         // AQW build: logged after the cache borrow ends (it reads the object's filters).
         let mut log_oversize = false;
         let oversize_matrix = base_transform.matrix;
+        // Turu: an automatic cache that is redrawn all the time, or can't be made, is given up.
+        let mut drop_auto = false;
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let base_transform = cache_transform;
             let bounds = stabilize_cache_bounds(cache, bounds, &base_transform.matrix);
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
-            if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
+            let fits = if cache.auto_blend {
+                scale == 1.0
+                    && (1.0..=AUTO_BLEND_MAX_DIM).contains(&width)
+                    && (1.0..=AUTO_BLEND_MAX_DIM).contains(&height)
+            } else {
+                width <= u16::MAX as f64 && height <= u16::MAX as f64
+            };
+            if fits {
                 let width = width as u32;
                 let height = height as u32;
                 let mut filter_rect = Rectangle {
@@ -1953,6 +2263,16 @@ pub fn render_base<'gc>(
                         .aqw_part
                         .is_some_and(|part| view.is_none_or(|view| !part.covers(view, &filters)));
                 let redraw = redraw || part_missing;
+                if cache.auto_blend && !dry && swf_frame != cache.auto_last_frame {
+                    cache.auto_last_frame = swf_frame;
+                    if !redraw {
+                        cache.auto_redraw_streak = 0;
+                    } else if cache.bitmap.is_some() && !shapes_pending {
+                        // (The first picture, and shapes that got ready, aren't thrashing.)
+                        cache.auto_redraw_streak = cache.auto_redraw_streak.saturating_add(1);
+                        drop_auto = cache.auto_redraw_streak >= AUTO_BLEND_MAX_REDRAW_STREAK;
+                    }
+                }
                 if dry {
                     if redraw {
                         let why = if contents_moving {
@@ -1991,6 +2311,8 @@ pub fn render_base<'gc>(
                         part: visible_part::Part::origin(cache.aqw_part),
                         snapshot: false,
                     });
+                } else if drop_auto {
+                    cache_info = None;
                 } else if redraw {
                     cache.aqw_moved_frame = if filters_blended { interp::frame() } else { 0 };
                     let (texture_width, texture_height) = cache_texture_size(
@@ -2027,6 +2349,7 @@ pub fn render_base<'gc>(
                         draw_offset,
                         acceptable,
                     );
+                    drop_auto = cache.auto_blend && cache.bitmap.is_none();
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         fresh,
                         bitmap,
@@ -2057,6 +2380,9 @@ pub fn render_base<'gc>(
             } else if interp::dry() {
                 self_check::unsure("a cached object in it is too big to cache");
                 cache_info = None;
+            } else if cache.auto_blend {
+                drop_auto = true;
+                cache_info = None;
             } else {
                 if !cache.warned_for_oversize {
                     tracing::warn!(
@@ -2070,6 +2396,10 @@ pub fn render_base<'gc>(
                 cache_info = None;
             }
         }
+        if drop_auto {
+            this.base().drop_auto_blend_cache(Some(swf_frame));
+            auto_cache_dropped = true;
+        }
         if log_oversize {
             // AQW build: say which part of the object has the huge bounds.
             aqw_log_oversize_parts(this, &oversize_matrix, &view_matrix, 0);
@@ -2081,6 +2411,11 @@ pub fn render_base<'gc>(
     } else {
         None
     };
+
+    if auto_cache_dropped {
+        replay::changed();
+        replay::mark_dirty(&this.base());
+    }
 
     // We can't hold `cache` (which will hold `base`), so this is split up
     if let Some(cache_info) = cache_info {
@@ -2219,6 +2554,7 @@ pub fn render_base<'gc>(
             &options,
         );
     } else {
+        let cmd_start = context.commands.commands.len();
         if let Some(background) = this.opaque_background() {
             // This is intended for use with cacheAsBitmap, but can be set for non-cached objects too
             // It wants the entire bounding box to be cleared before any draws happen
@@ -2237,6 +2573,78 @@ pub fn render_base<'gc>(
             |context| this.render_self(context),
             &options,
         );
+        // Turu: auto-cache settled containers with many complex blends (Overlay/HardLight/etc.)
+        // so static blend-heavy armors collapse dozens of render passes into one bitmap quad.
+        let cur_transform = context.transform_stack.transform();
+        if !auto_cache_dropped
+            && auto_blend_cache_enabled()
+            && context.use_bitmap_cache
+            && context.renderer.is_offscreen_supported()
+            && !interp::dry()
+            && !context.is_offscreen
+            && options.apply_transform
+            && options.apply_matrix
+            && options.skip_masks
+            && auto_blend_object_eligible(this, blend_mode, &cur_transform.color_transform)
+        {
+            let mut needs_replay_dirty = false;
+            let mut needs_replay_changed = false;
+            let (in_cooldown, already_cached) = {
+                let base = this.base();
+                let mut cell = base.cell.borrow_mut();
+                let in_cooldown = cell.auto_blend.tick_cooldown(swf_frame);
+                (in_cooldown, cell.cache.is_some())
+            };
+            if in_cooldown {
+                // Keep walking under `lean_render` so cooldown advances while idle instead of
+                // freezing permanently in a reused static branch.
+                needs_replay_dirty = true;
+            } else if !already_cached {
+                let (complex_count, has_base) =
+                    analyze_auto_blend_commands(&context.commands.commands[cmd_start..]);
+                let eligible = if complex_count >= AUTO_BLEND_THRESHOLD && has_base {
+                    let bounds = this.render_bounds_with_transform(
+                        &cur_transform.matrix,
+                        false,
+                        &filter_view_matrix(context.stage.view_matrix()),
+                    );
+                    let width = bounds.width().to_pixels().ceil();
+                    let height = bounds.height().to_pixels().ceil();
+                    (1.0..=AUTO_BLEND_MAX_DIM).contains(&width)
+                        && (1.0..=AUTO_BLEND_MAX_DIM).contains(&height)
+                } else {
+                    false
+                };
+                let base = this.base();
+                let mut cell = base.cell.borrow_mut();
+                if eligible {
+                    let m = cur_transform.matrix;
+                    let lin = [m.a, m.b, m.c, m.d];
+                    if cell.auto_blend.record_eligible(swf_frame, lin) {
+                        cell.cache = Some(Box::new(BitmapCache {
+                            auto_blend: true,
+                            auto_last_frame: u64::MAX,
+                            ..Default::default()
+                        }));
+                        needs_replay_changed = true;
+                        needs_replay_dirty = true;
+                    } else {
+                        // Walk once more on the next SWF frame (even under lean render) so
+                        // settling advances — including when cooldown exited on this same SWF
+                        // frame and deferred the first settle step.
+                        needs_replay_dirty = true;
+                    }
+                } else {
+                    cell.auto_blend.reset_settle();
+                }
+            }
+            if needs_replay_changed {
+                replay::changed();
+            }
+            if needs_replay_dirty {
+                replay::mark_dirty(&this.base());
+            }
+        }
     }
 
     if let Some(original_commands) = original_commands {
@@ -3663,7 +4071,12 @@ pub trait TDisplayObject<'gc>:
     /// Whether this display object is using a bitmap cache, whether by preference or necessity.
     #[no_dynamic]
     fn is_bitmap_cached(self) -> bool {
-        self.base().cell.borrow().cache.is_some()
+        self.base()
+            .cell
+            .borrow()
+            .cache
+            .as_ref()
+            .is_some_and(|c| !c.auto_blend)
     }
 
     /// Explicitly sets the preference of this display object to be cached into a bitmap rendering.
@@ -5932,5 +6345,211 @@ fn stabilize_cache_bounds(
         y_min: matrix.ty + Twips::new(snap(rel_y, phase_y)),
         x_max: bounds.x_max,
         y_max: bounds.y_max,
+    }
+}
+
+#[cfg(test)]
+mod auto_blend_cache_tests {
+    use super::*;
+    use ruffle_render::commands::Command;
+
+    fn blend_cmd(mode: swf::BlendMode) -> Command {
+        Command::Blend(CommandList::new(), RenderBlendMode::Builtin(mode))
+    }
+
+    fn base_rect() -> Command {
+        Command::DrawRect {
+            color: Color::WHITE,
+            matrix: Matrix::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn counts_complex_blends_after_base_draw() {
+        let cmds = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Multiply),
+            blend_cmd(swf::BlendMode::HardLight),
+            blend_cmd(swf::BlendMode::Add),
+            blend_cmd(swf::BlendMode::Darken),
+            blend_cmd(swf::BlendMode::Overlay),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (4, true));
+    }
+
+    #[test]
+    fn rejects_complex_blend_before_base_draw() {
+        let cmds = vec![
+            blend_cmd(swf::BlendMode::Overlay),
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (0, false));
+    }
+
+    #[test]
+    fn ignores_trivial_blends_only() {
+        let cmds = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Multiply),
+            blend_cmd(swf::BlendMode::Add),
+            blend_cmd(swf::BlendMode::Screen),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (0, true));
+    }
+
+    #[test]
+    fn mask_stencil_draws_do_not_count_as_base() {
+        let cmds = vec![
+            Command::PushMask,
+            base_rect(),
+            Command::ActivateMask,
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::DeactivateMask,
+            base_rect(),
+            Command::PopMask,
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (0, false));
+    }
+
+    #[test]
+    fn base_draw_after_activate_mask_allows_complex_blends() {
+        let cmds = vec![
+            Command::PushMask,
+            base_rect(),
+            Command::ActivateMask,
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::DeactivateMask,
+            base_rect(),
+            Command::PopMask,
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (4, true));
+    }
+
+    #[test]
+    fn rejects_alpha_and_erase_blends_flat_and_nested() {
+        let flat = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Alpha),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&flat), (0, false));
+
+        let mut inner = CommandList::new();
+        inner.commands.push(blend_cmd(swf::BlendMode::Erase));
+        let nested = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::Blend(inner, RenderBlendMode::Builtin(swf::BlendMode::Layer)),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&nested), (0, false));
+    }
+
+    #[test]
+    fn rejects_nested_stage3d_in_blend_and_alpha_mask() {
+        #[derive(Debug)]
+        struct DummyBitmap;
+        impl ruffle_render::bitmap::BitmapHandleImpl for DummyBitmap {}
+
+        let stage3d = Command::RenderStage3D {
+            bitmap: ruffle_render::bitmap::BitmapHandle(std::sync::Arc::new(DummyBitmap)),
+            transform: Transform::default(),
+        };
+        let mut blend_sub = CommandList::new();
+        blend_sub.commands.push(stage3d.clone());
+        let in_blend = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::Blend(blend_sub, RenderBlendMode::Builtin(swf::BlendMode::Normal)),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&in_blend), (0, false));
+
+        let mut maskee = CommandList::new();
+        maskee.commands.push(stage3d);
+        let in_alpha_mask = vec![
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            Command::RenderAlphaMask {
+                maskee_commands: maskee,
+                mask_commands: CommandList::new(),
+            },
+        ];
+        assert_eq!(analyze_auto_blend_commands(&in_alpha_mask), (0, false));
+    }
+
+    #[test]
+    fn auto_blend_state_gates_per_swf_frame_and_resets_on_matrix_change() {
+        let mut state = AutoBlendState::default();
+        let id = [1.0, 0.0, 0.0, 1.0];
+        let rot = [0.8, 0.6, -0.6, 0.8];
+
+        // Same SWF frame (interpolated in-between pictures) only counts once.
+        assert!(!state.record_eligible(10, id));
+        assert!(!state.record_eligible(10, id));
+        assert_eq!(state.settle, 1);
+
+        // Changing linear matrix resets settle to 1 instead of settling.
+        assert!(!state.record_eligible(11, rot));
+        assert_eq!(state.settle, 1);
+
+        // Next SWF frame with same matrix settles and returns true.
+        assert!(state.record_eligible(12, rot));
+        assert_eq!(state.settle, 0);
+
+        // Cooldown advances at most once per SWF frame.
+        state.enter_cooldown(12);
+        assert!(state.tick_cooldown(12));
+        assert_eq!(state.cooldown, AUTO_BLEND_COOLDOWN_FRAMES);
+        assert!(state.tick_cooldown(13));
+        assert_eq!(state.cooldown, AUTO_BLEND_COOLDOWN_FRAMES - 1);
+        assert!(state.tick_cooldown(13));
+        assert_eq!(state.cooldown, AUTO_BLEND_COOLDOWN_FRAMES - 1);
+
+        // Cooldown 1 -> 0 followed by a same-frame walk defers settle to the next SWF frame.
+        state.cooldown = 1;
+        state.last_frame = 39;
+        assert!(state.tick_cooldown(40));
+        assert_eq!(state.cooldown, 0);
+        assert!(!state.tick_cooldown(40));
+        assert!(!state.record_eligible(40, rot));
+        assert_eq!(state.settle, 0);
+        assert!(!state.record_eligible(41, rot));
+        assert_eq!(state.settle, 1);
+        assert!(state.record_eligible(42, rot));
+    }
+
+    #[test]
+    fn rejects_non_normal_backdrop_blend_before_base_draw() {
+        let cmds = vec![
+            blend_cmd(swf::BlendMode::Multiply),
+            base_rect(),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+            blend_cmd(swf::BlendMode::Overlay),
+        ];
+        assert_eq!(analyze_auto_blend_commands(&cmds), (0, false));
     }
 }
