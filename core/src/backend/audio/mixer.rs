@@ -841,7 +841,12 @@ mod converter_tests {
     /// A tone keeps its pitch and its size at every pair of rates, in pieces of any length.
     #[test]
     fn a_tone_stays_the_same_tone() {
-        for (from, to) in [(48000u32, 44100u32), (44100, 48000), (48000, 192000), (48000, 16000)] {
+        for (from, to) in [
+            (48000u32, 44100u32),
+            (44100, 48000),
+            (48000, 192000),
+            (48000, 16000),
+        ] {
             let mut converter = AudioConverter::new((2, from), (2, to));
             let tone = |rate: u32, n: usize| {
                 (n as f64 * 440.0 * std::f64::consts::TAU / f64::from(rate)).sin() as f32 * 0.5
@@ -857,7 +862,10 @@ mod converter_tests {
                     }
                 });
                 for frame in out.chunks_exact(2) {
-                    assert!((frame[0] - tone(to, made)).abs() < 0.002, "{from} to {to} at {made}");
+                    assert!(
+                        (frame[0] - tone(to, made)).abs() < 0.002,
+                        "{from} to {to} at {made}"
+                    );
                     assert_eq!(frame[1], -frame[0]);
                     made += 1;
                 }

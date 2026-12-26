@@ -423,7 +423,10 @@ static LIBRARY_GC: LibraryGcCounts = LibraryGcCounts {
 /// AQW build: (tested, revived) so far.
 pub fn library_gc_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (LIBRARY_GC.tested.load(Relaxed), LIBRARY_GC.revived.load(Relaxed))
+    (
+        LIBRARY_GC.tested.load(Relaxed),
+        LIBRARY_GC.revived.load(Relaxed),
+    )
 }
 
 /// AQW build: one in this many of the loaded libraries, and of their characters, is tested in
@@ -574,7 +577,10 @@ fn extra_backing_counts_each_unlisted_movie_buffer_once() {
         stats.observe(&mut seen, &known.to_subslice(&known.data()[1..64]));
         assert_eq!(stats.extra_buffers, 0);
         for offset in [0, 32, 3200] {
-            stats.observe(&mut seen, &extra.to_subslice(&extra.data()[offset..offset + 1]));
+            stats.observe(
+                &mut seen,
+                &extra.to_subslice(&extra.data()[offset..offset + 1]),
+            );
         }
         assert_eq!((stats.extra_buffers, stats.extra_bytes), (1, 4096));
     });
@@ -879,13 +885,14 @@ impl<'gc> Library<'gc> {
             }
             let in_use = anchored.contains(addr)
                 || !library.swf.is_dead(fc)
-                || library
-                    .characters
-                    .values()
-                    .any(|c| character_in_use(fc, c));
-            LIBRARY_GC.tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                || library.characters.values().any(|c| character_in_use(fc, c));
+            LIBRARY_GC
+                .tested
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if in_use {
-                LIBRARY_GC.revived.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LIBRARY_GC
+                    .revived
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 library.aqw_gc.testing.set(false);
                 let backoff = (library.aqw_gc.backoff.get() * 2 + 1).min(max_wait());
                 library.aqw_gc.backoff.set(backoff);

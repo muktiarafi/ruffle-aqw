@@ -138,7 +138,10 @@ unsafe extern "system" fn crash_filter(
     // SAFETY: Windows passes a valid EXCEPTION_POINTERS with a valid exception record.
     let (code, address) = unsafe {
         let record = &*(*info).ExceptionRecord;
-        (record.ExceptionCode as u32, record.ExceptionAddress as usize)
+        (
+            record.ExceptionCode as u32,
+            record.ExceptionAddress as usize,
+        )
     };
     let module = module_at(address);
     let in_mugetsu = module.as_ref().is_none_or(|module| module.is_main_exe);
@@ -158,9 +161,10 @@ unsafe extern "system" fn crash_filter(
     let record = format!(
         "fatal native crash: exception 0x{code:08X} in {} at offset 0x{:X} (thread {thread}, \
         {}, Vulkan starting: {vulkan_starting}, DirectX 12 starting: {dx12_starting})",
-        module
-            .as_ref()
-            .map_or_else(|| "an unknown module".to_string(), |m| m.path.display().to_string()),
+        module.as_ref().map_or_else(
+            || "an unknown module".to_string(),
+            |m| m.path.display().to_string()
+        ),
         module.as_ref().map_or(0, |m| m.offset),
         crate::mugetsu::exit_phase()
     );
@@ -212,10 +216,16 @@ unsafe extern "system" fn crash_filter(
         && ((vulkan_starting && module.is_graphics_driver())
             || (dx12_starting && (module.is_graphics_driver() || module.is_direct3d())))
     {
-        let api = if vulkan_starting { "Vulkan" } else { "DirectX 12" };
+        let api = if vulkan_starting {
+            "Vulkan"
+        } else {
+            "DirectX 12"
+        };
         let (hint, offer_restart) = record_graphics_crash(vulkan_starting, &module.path);
-        let message = format!("The graphics driver crashed while Mugetsu was starting {api} \
-            (in {file_name}).\n\n{hint}");
+        let message = format!(
+            "The graphics driver crashed while Mugetsu was starting {api} \
+            (in {file_name}).\n\n{hint}"
+        );
         if message_box(&message, offer_restart) && offer_restart {
             start_again();
         }
@@ -282,7 +292,12 @@ fn raw_stack() -> String {
     let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 62];
     // SAFETY: the buffer and its length match; the hash is optional.
     let count = unsafe {
-        RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        RtlCaptureStackBackTrace(
+            0,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
     };
     let mut text = String::from("stack (module+offset):\n");
     for frame in &frames[..count as usize] {
@@ -374,13 +389,22 @@ fn recovery_advice(
     forced: bool,
 ) -> (&'static str, bool) {
     if !recorded {
-        ("Mugetsu could not save the recovery setting. Check your graphics driver before restarting.", false)
+        (
+            "Mugetsu could not save the recovery setting. Check your graphics driver before restarting.",
+            false,
+        )
     } else if other_failed {
-        ("Vulkan and DirectX 12 have both crashed during startup. Update your graphics driver and \
-         Windows. In Auto mode Mugetsu can try OpenGL if available.", false)
+        (
+            "Vulkan and DirectX 12 have both crashed during startup. Update your graphics driver and \
+         Windows. In Auto mode Mugetsu can try OpenGL if available.",
+            false,
+        )
     } else if forced {
-        ("A forced graphics choice can repeat this crash. Use Auto and start Mugetsu without \
-         the --graphics (-g) option.", false)
+        (
+            "A forced graphics choice can repeat this crash. Use Auto and start Mugetsu without \
+         the --graphics (-g) option.",
+            false,
+        )
     } else if vulkan {
         ("Click OK to restart Mugetsu and try DirectX 12.", true)
     } else {
@@ -555,9 +579,21 @@ mod graphics_menu {
         EVENTS.with(|e| *e.borrow_mut() = Some(events));
         let current = mugetsu::saved_graphics();
         let items = [
-            (AUTOMATIC, "Graphics: Automatic (recommended)", current.is_none()),
-            (VULKAN, "Graphics: Vulkan", current == Some(Graphics::Vulkan)),
-            (DX12, "Graphics: DirectX 12", current == Some(Graphics::Dx12)),
+            (
+                AUTOMATIC,
+                "Graphics: Automatic (recommended)",
+                current.is_none(),
+            ),
+            (
+                VULKAN,
+                "Graphics: Vulkan",
+                current == Some(Graphics::Vulkan),
+            ),
+            (
+                DX12,
+                "Graphics: DirectX 12",
+                current == Some(Graphics::Dx12),
+            ),
         ];
         // SAFETY: `hwnd` is our live window, on its own thread; the strings outlive the calls.
         // The replaced window procedure is kept and called for everything else.
@@ -595,7 +631,8 @@ mod graphics_menu {
             if let Some(choice) = choice {
                 EVENTS.with(|e| {
                     if let Some(events) = &*e.borrow() {
-                        let _ = events.send_event(RuffleEvent::MugetsuSetting(Setting::Graphics(choice)));
+                        let _ = events
+                            .send_event(RuffleEvent::MugetsuSetting(Setting::Graphics(choice)));
                     }
                 });
                 return 0;
@@ -626,7 +663,6 @@ mod graphics_menu {
             }
         }
     }
-
 }
 
 fn hwnd_of(window: &winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {

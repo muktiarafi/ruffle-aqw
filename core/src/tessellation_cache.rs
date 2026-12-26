@@ -93,8 +93,7 @@ mod made_for {
     }
 
     pub(super) fn on() -> bool {
-        crate::display_object::replay::lean_verify()
-            || crate::display_object::self_check::any()
+        crate::display_object::replay::lean_verify() || crate::display_object::self_check::any()
     }
 
     pub(super) fn note(handle: &ShapeHandle, cache: u32) {
@@ -145,7 +144,8 @@ pub(crate) fn made_alike(a: &ShapeHandle, b: &ShapeHandle) -> bool {
 pub(crate) fn describe_tessellation(handle: &ShapeHandle) -> String {
     format!(
         "{}{}",
-        made_for::cache_of(handle).map_or_else(|| "cache unknown".to_string(), |id| format!("cache {id}")),
+        made_for::cache_of(handle)
+            .map_or_else(|| "cache unknown".to_string(), |id| format!("cache {id}")),
         if crate::display_object::graphic::deferred_shapes::is_placeholder(handle) {
             ", a stand-in"
         } else {
@@ -223,7 +223,12 @@ impl Measure {
         let squash = ((sum + spread) / (sum - spread).max(f32::EPSILON)).sqrt();
         let detail = ruffle / scale;
         let stretch = if squash > 1.3 {
-            [(a * a + b * b) / det, (a * c + b * d) / det, (c * c + d * d) / det, detail]
+            [
+                (a * a + b * b) / det,
+                (a * c + b * d) / det,
+                (c * c + d * d) / det,
+                detail,
+            ]
         } else {
             [1.0, 0.0, 1.0, detail]
         };
@@ -277,8 +282,7 @@ impl Measure {
     fn near_stretch(&self, cached: &Measure) -> bool {
         let [x0, y0, z0, d0] = self.stretch;
         let [x1, y1, z1, d1] = cached.stretch;
-        (x0 - x1).abs() + (y0 - y1).abs() + (z0 - z1).abs() < 0.3
-            && (d0 / d1 - 1.0).abs() < 0.2
+        (x0 - x1).abs() + (y0 - y1).abs() + (z0 - z1).abs() < 0.3 && (d0 / d1 - 1.0).abs() < 0.2
     }
 }
 
@@ -296,7 +300,8 @@ fn min_size() -> f32 {
 }
 
 /// AQW build: see `set_min_size` (the f32's bits).
-static MIN_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32.0f32.to_bits());
+static MIN_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(32.0f32.to_bits());
 
 /// AQW build: sets the size detailed shapes are tessellated for at least (see
 /// `at_least_min_size`), before the first one is. The desktop player keeps the old 8 px on a
@@ -346,13 +351,12 @@ pub(crate) fn near_scale(target: f32, cached: f32) -> bool {
 pub(crate) fn set_clock(secs: u32) {
     thread_local!(static PICTURES: Cell<u32> = const { Cell::new(0) });
     static BY_PICTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let secs = if *BY_PICTURE
-        .get_or_init(|| std::env::var_os("RUFFLE_TEST_PICTURE_CLOCK").is_some())
-    {
-        PICTURES.replace(PICTURES.get() + 1) / 15
-    } else {
-        secs
-    };
+    let secs =
+        if *BY_PICTURE.get_or_init(|| std::env::var_os("RUFFLE_TEST_PICTURE_CLOCK").is_some()) {
+            PICTURES.replace(PICTURES.get() + 1) / 15
+        } else {
+            secs
+        };
     CLOCK.with(|c| c.set(secs));
 }
 
@@ -562,8 +566,7 @@ impl TessellationCache {
             capacity()
         };
         if self.len() >= room
-            && let Some(oldest) =
-                (0..self.len()).min_by_key(|&index| self.entries[index].turn)
+            && let Some(oldest) = (0..self.len()).min_by_key(|&index| self.entries[index].turn)
         {
             self.remove(oldest);
         }

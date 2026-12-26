@@ -142,7 +142,10 @@ impl BlurPlan {
         if both && slots > MAX_SLOTS / 2 {
             // A full page only has room for one direction. As before, overwrite
             // the buffer between draws while both axes are active.
-            return BlurDraw { upload: slots, offset: 0 };
+            return BlurDraw {
+                upload: slots,
+                offset: 0,
+            };
         }
         if both && !horizontal {
             // The horizontal draw staged both arrays together.
@@ -502,11 +505,7 @@ impl FilterBatch {
         })
     }
 
-    fn glow_pipeline(
-        &self,
-        descriptors: &Descriptors,
-        blurred: Channels,
-    ) -> &wgpu::RenderPipeline {
+    fn glow_pipeline(&self, descriptors: &Descriptors, blurred: Channels) -> &wgpu::RenderPipeline {
         let alpha = blurred == Channels::Alpha;
         self.glow_pipelines[usize::from(alpha)].get_or_init(|| {
             Self::pipeline(
@@ -567,8 +566,8 @@ impl FilterBatch {
         count: usize,
     ) -> wgpu::BufferViewMut {
         debug_assert!((1..=MAX_SLOTS).contains(&count));
-        let size = wgpu::BufferSize::new((count * size_of::<T>()) as u64)
-            .expect("at least one slot");
+        let size =
+            wgpu::BufferSize::new((count * size_of::<T>()) as u64).expect("at least one slot");
         staging_belt.write_buffer(draw_encoder, &self.instances, 0, size)
     }
 
@@ -948,13 +947,21 @@ fn staged_filter_instances_match_the_packed_array() {
 #[test]
 fn blur_passes_keep_the_longest_active_slot_on_each_axis() {
     let blur_passes = |slots: &[_]| BlurPlan::new(slots).passes;
-    let slot = Slot { x: 0, y: 0, width: 4, height: 8 };
+    let slot = Slot {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 8,
+    };
     let blur = |x: f32, y: f32, passes| {
-        (slot, Some(BlurFilterArgs {
-            blur_x: swf::Fixed16::from_f32(x),
-            blur_y: swf::Fixed16::from_f32(y),
-            flags: swf::BlurFilterFlags::from_passes(passes),
-        }))
+        (
+            slot,
+            Some(BlurFilterArgs {
+                blur_x: swf::Fixed16::from_f32(x),
+                blur_y: swf::Fixed16::from_f32(y),
+                flags: swf::BlurFilterFlags::from_passes(passes),
+            }),
+        )
     };
     assert_eq!(blur_passes(&[]), [0, 0]);
     assert_eq!(blur_passes(&[(slot, None), blur(1.0, 0.0, 3)]), [0, 0]);
@@ -986,7 +993,13 @@ fn packed_blurs_reproduce_every_per_draw_upload() {
                     writes += 1;
                     records += step.upload;
                     let dest = &mut buffer[..step.upload * stride];
-                    step.write(wgpu::WriteOnly::from_mut(dest), slots, page, pass, horizontal);
+                    step.write(
+                        wgpu::WriteOnly::from_mut(dest),
+                        slots,
+                        page,
+                        pass,
+                        horizontal,
+                    );
                 }
                 // The previous path generated a fresh array for every active draw.
                 let expected: Vec<_> = blur_instances(slots, page, pass, horizontal).collect();
@@ -1005,7 +1018,12 @@ fn packed_blurs_reproduce_every_per_draw_upload() {
             flags: swf::BlurFilterFlags::from_passes(count),
         })
     };
-    let slot = Slot { x: 0, y: 1, width: 8, height: 9 };
+    let slot = Slot {
+        x: 0,
+        y: 1,
+        width: 8,
+        height: 9,
+    };
     let pair = (slot, blur(2.5, 7.0, 3));
     assert_eq!(check(&[]), (0, 0));
     assert_eq!(check(&[(slot, None), (slot, blur(0.0, 1.0, 31))]), (0, 0));

@@ -50,11 +50,31 @@ fn supports_shared_overlay_uploads(backend: Backend, vendor: u32, kind: wgpu::De
 #[test]
 fn shared_uploads_are_specific_to_integrated_radeon_vulkan() {
     use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
-    assert!(supports_shared_overlay_uploads(Backend::Vulkan, 0x1002, IntegratedGpu));
-    assert!(!supports_shared_overlay_uploads(Backend::Vulkan, 0x1002, DiscreteGpu));
-    assert!(!supports_shared_overlay_uploads(Backend::Dx12, 0x1002, IntegratedGpu));
-    assert!(!supports_shared_overlay_uploads(Backend::Vulkan, 0x8086, IntegratedGpu));
-    assert!(!supports_shared_overlay_uploads(Backend::Dx12, 0x10de, DiscreteGpu));
+    assert!(supports_shared_overlay_uploads(
+        Backend::Vulkan,
+        0x1002,
+        IntegratedGpu
+    ));
+    assert!(!supports_shared_overlay_uploads(
+        Backend::Vulkan,
+        0x1002,
+        DiscreteGpu
+    ));
+    assert!(!supports_shared_overlay_uploads(
+        Backend::Dx12,
+        0x1002,
+        IntegratedGpu
+    ));
+    assert!(!supports_shared_overlay_uploads(
+        Backend::Vulkan,
+        0x8086,
+        IntegratedGpu
+    ));
+    assert!(!supports_shared_overlay_uploads(
+        Backend::Dx12,
+        0x10de,
+        DiscreteGpu
+    ));
 }
 
 impl Debug for Descriptors {
@@ -223,11 +243,7 @@ impl Descriptors {
     /// AQW build: whether blends on a target of one sample a pixel can be drawn in piles (see
     /// `surface::piles`). Unless `warm_up` made it, their pipeline is made in the background the
     /// first time a picture has blends for it (`readers`), and they can't until it's done.
-    pub(crate) fn can_pile(
-        self: &Arc<Self>,
-        format: wgpu::TextureFormat,
-        readers: usize,
-    ) -> bool {
+    pub(crate) fn can_pile(self: &Arc<Self>, format: wgpu::TextureFormat, readers: usize) -> bool {
         use crate::surface::piles::{Wanted, wanted};
         if self.bind_layouts.piles.is_none() || wanted() == Wanted::Never {
             return false;
@@ -282,7 +298,9 @@ impl Descriptors {
         pipelines
             .entry((msaa_sample_count, format))
             .or_insert_with(|| {
-                let _timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
+                let _timer = crate::perf_counters::timers::Scoped::new(
+                    crate::perf_counters::timers::PIPELINE,
+                );
                 let copy_texture_pipeline_layout =
                     &self
                         .device
@@ -348,7 +366,8 @@ impl Descriptors {
             .or_default()
             .clone();
         cell.get_or_init(|| {
-            let _timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
+            let _timer =
+                crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
             Arc::new(Pipelines::new(
                 &self.device,
                 &self.shaders,

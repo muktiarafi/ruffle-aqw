@@ -92,7 +92,9 @@ pub(super) struct Part {
 
 impl Part {
     pub(super) fn origin(part: Option<Self>) -> Point<i32> {
-        part.map_or(Point::new(0, 0), |part| Point::new(part.x as i32, part.y as i32))
+        part.map_or(Point::new(0, 0), |part| {
+            Point::new(part.x as i32, part.y as i32)
+        })
     }
 
     /// Whether everything that is needed in `view` is in it.
@@ -156,8 +158,14 @@ fn part(full: (u32, u32), view: View, filters: &[Filter]) -> Option<Part> {
         return None;
     }
     let reach = reach(filters)?;
-    let (x, width) = stepped(needed(view.corner.0, full.0, view.window.0, reach.0), full.0);
-    let (y, height) = stepped(needed(view.corner.1, full.1, view.window.1, reach.1), full.1);
+    let (x, width) = stepped(
+        needed(view.corner.0, full.0, view.window.0, reach.0),
+        full.0,
+    );
+    let (y, height) = stepped(
+        needed(view.corner.1, full.1, view.window.1, reach.1),
+        full.1,
+    );
     // (Worth a texture of another size only when it saves at least a quarter.)
     (u64::from(width) * u64::from(height) * 4 <= area * 3).then_some(Part {
         x,
@@ -192,15 +200,27 @@ fn stepped((from, to): (u32, u32), size: u32) -> (u32, u32) {
 /// `None`: not known, or not a distance. (The filters as scaled for the picture.)
 fn reach(filters: &[Filter]) -> Option<(f64, f64)> {
     let blur = |x: f64, y: f64, passes: u8| {
-        let one = |size: f64| if size > 1.0 { ((size - 1.0) / 2.0).ceil() + 1.0 } else { 0.0 };
+        let one = |size: f64| {
+            if size > 1.0 {
+                ((size - 1.0) / 2.0).ceil() + 1.0
+            } else {
+                0.0
+            }
+        };
         (one(x) * f64::from(passes), one(y) * f64::from(passes))
     };
     let mut reach = (0.0, 0.0);
     for filter in filters {
         let ((x, y), distance) = match filter {
             Filter::ColorMatrixFilter(_) => ((0.0, 0.0), 0.0),
-            Filter::BlurFilter(f) => (blur(f.blur_x.to_f64(), f.blur_y.to_f64(), f.num_passes()), 0.0),
-            Filter::GlowFilter(f) => (blur(f.blur_x.to_f64(), f.blur_y.to_f64(), f.num_passes()), 0.0),
+            Filter::BlurFilter(f) => (
+                blur(f.blur_x.to_f64(), f.blur_y.to_f64(), f.num_passes()),
+                0.0,
+            ),
+            Filter::GlowFilter(f) => (
+                blur(f.blur_x.to_f64(), f.blur_y.to_f64(), f.num_passes()),
+                0.0,
+            ),
             Filter::DropShadowFilter(f) => (
                 blur(f.blur_x.to_f64(), f.blur_y.to_f64(), f.num_passes()),
                 f.distance.to_f64(),
@@ -235,7 +255,10 @@ mod tests {
     }
 
     fn view(x: f64, y: f64) -> View {
-        View { corner: (x, y), window: (1920, 1080) }
+        View {
+            corner: (x, y),
+            window: (1920, 1080),
+        }
     }
 
     /// What is drawn into a part lands on the pixel it has in the whole picture.
@@ -268,7 +291,10 @@ mod tests {
     /// Drawn again in `frames` frames in a row.
     fn after(frames: u64, full: (u32, u32), at: View, filters: &[Filter]) -> Option<Part> {
         let mut history = History::default();
-        (0..frames).map(|n| history.redraw(100 + n, full, Some(at), filters)).last().flatten()
+        (0..frames)
+            .map(|n| history.redraw(100 + n, full, Some(at), filters))
+            .last()
+            .flatten()
     }
 
     #[test]
@@ -335,7 +361,10 @@ mod tests {
             history.missed();
         }
         for n in 0..9 {
-            assert_eq!(history.redraw(n, full, Some(view(-120.0, -760.0)), &filters), None);
+            assert_eq!(
+                history.redraw(n, full, Some(view(-120.0, -760.0)), &filters),
+                None
+            );
         }
     }
 
@@ -344,6 +373,9 @@ mod tests {
         assert_eq!(reach(&[]), Some((0.0, 0.0)));
         // 11 px wide: 5 each way, and one for the fraction; three times.
         assert_eq!(reach(&[blur(11.0, 3)]), Some((18.0, 18.0)));
-        assert_eq!(reach(&[blur(11.0, 3), blur(1.0, 3), blur(4.0, 1)]), Some((21.0, 21.0)));
+        assert_eq!(
+            reach(&[blur(11.0, 3), blur(1.0, 3), blur(4.0, 1)]),
+            Some((21.0, 21.0))
+        );
     }
 }

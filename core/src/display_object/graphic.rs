@@ -181,8 +181,7 @@ impl<'gc> Graphic<'gc> {
         cache: &Rc<RefCell<TessellationCache>>,
         current_scale: Measure,
     ) -> Option<ShapeHandle> {
-        let mut current_scale =
-            current_scale.at_least_min_size(&shape.shape_bounds, shape.records);
+        let mut current_scale = current_scale.at_least_min_size(&shape.shape_bounds, shape.records);
         // Since graphics are created from a shared shape, we may be able to reuse a
         // cached tessellation from another instance at a similar scale.
         let found = cache.borrow_mut().find_near_and_touch(&mut current_scale);
@@ -255,10 +254,7 @@ impl<'gc> Graphic<'gc> {
     /// keeps the parts outside the grid at their size: corners aren't scaled, the side parts
     /// only along the side, the center normally. Returns the sliced shape's handle and the
     /// matrix to draw it with (the parent's scale is in the shape's points instead).
-    fn sliced_handle(
-        self,
-        context: &mut RenderContext<'_, 'gc>,
-    ) -> Option<(ShapeHandle, Matrix)> {
+    fn sliced_handle(self, context: &mut RenderContext<'_, 'gc>) -> Option<(ShapeHandle, Matrix)> {
         let parent = self.parent()?;
         let grid = parent.scaling_grid();
         if grid.width() <= Twips::ZERO || grid.height() <= Twips::ZERO {
@@ -313,7 +309,13 @@ impl<'gc> Graphic<'gc> {
             sliced.push(entry);
             found
         };
-        let handle = Self::handle_for(context, |_| Some(shared.movie), &shape, &cache, current_scale)?;
+        let handle = Self::handle_for(
+            context,
+            |_| Some(shared.movie),
+            &shape,
+            &cache,
+            current_scale,
+        )?;
         Some((handle, matrix))
     }
 }
@@ -388,9 +390,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&crate::display_object::interp::cull_bounds(context.stage.view_bounds()))
+            && !self.world_bounds(BoundsMode::Engine).intersects(
+                &crate::display_object::interp::cull_bounds(context.stage.view_bounds()),
+            )
         {
             // Off-screen; culled
             return;
@@ -424,15 +426,13 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             // mesh. Use the same cache for instances, deferred work and replay.
             let shared = self.0.shared.get();
             let cache = shared.mesh_cache();
-            if let Some(handle) =
-                Self::handle_for(
-                    context,
-                    |_| Some(shared.movie),
-                    &shared.shape,
-                    cache,
-                    current_scale,
-                )
-            {
+            if let Some(handle) = Self::handle_for(
+                context,
+                |_| Some(shared.movie),
+                &shared.shape,
+                cache,
+                current_scale,
+            ) {
                 context.commands.render_shape(handle, transform);
                 // AQW build: recorded for frame interpolation's next pictures (see `replay`).
                 if let Some(recorder) = context.recorder.as_deref_mut()
@@ -542,7 +542,8 @@ struct GraphicShared<'gc> {
 
 impl GraphicShared<'_> {
     fn mesh_cache(&self) -> &Rc<RefCell<TessellationCache>> {
-        self.scaled_handle.get_or_init(TessellationCache::new_shared)
+        self.scaled_handle
+            .get_or_init(TessellationCache::new_shared)
     }
 }
 
@@ -705,7 +706,11 @@ pub mod shared_shapes {
                 bitmap_ids: ruffle_render::backend::shape_bitmap_ids(&shape).into(),
                 source,
                 parsed: Mutex::new(Some(Arc::new(shape))),
-                used: AtomicU32::new(if held { TICK.load(Ordering::Relaxed) } else { KEPT }),
+                used: AtomicU32::new(if held {
+                    TICK.load(Ordering::Relaxed)
+                } else {
+                    KEPT
+                }),
                 this: this.clone(),
             });
             if held {
@@ -809,7 +814,8 @@ pub mod shared_shapes {
         /// The parse: the one held, or read from the tag again (and then held for a while).
         pub fn get(&self) -> Arc<swf::Shape> {
             if self.used.load(Ordering::Relaxed) != KEPT {
-                self.used.store(TICK.load(Ordering::Relaxed), Ordering::Relaxed);
+                self.used
+                    .store(TICK.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             let shape = {
                 let mut parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -901,7 +907,11 @@ pub mod shared_shapes {
                 if now.wrapping_sub(used) < keep_ticks {
                     return true;
                 }
-                let parse = lazy.parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let parse = lazy
+                    .parsed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
                 dropped.extend(parse);
                 false
             });
@@ -1060,7 +1070,10 @@ pub mod shared_shapes {
             let shape = reader.read_define_shape(1).unwrap();
             matches!(
                 &shape.styles.fill_styles[0],
-                swf::FillStyle::Bitmap { is_smoothed: true, .. }
+                swf::FillStyle::Bitmap {
+                    is_smoothed: true,
+                    ..
+                }
             )
         };
         assert!(!smoothed(7));
@@ -1136,8 +1149,8 @@ pub mod deferred_shapes {
     use crate::library::{Library, MovieLibrarySource};
     use crate::tag_utils::SwfMovie;
     use crate::tessellation_cache::{Measure, TessellationCache};
-    use ruffle_render::backend::{BitmapCacheEntry, RenderBackend, ShapeHandle, ShapeHandleImpl};
     use ruffle_render::backend::null::NullBitmapSource;
+    use ruffle_render::backend::{BitmapCacheEntry, RenderBackend, ShapeHandle, ShapeHandleImpl};
     use ruffle_render::bitmap::{
         BitmapHandle, BitmapHandleImpl, BitmapSize, BitmapSource, PixelRegion, SyncHandle,
     };
@@ -1333,7 +1346,12 @@ pub mod deferred_shapes {
         static BUDGET: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
         *BUDGET.get_or_init(|| {
             let value = std::env::var("RUFFLE_SHAPE_BUDGET").ok()?;
-            let ms = value.trim().parse::<f64>().ok().filter(|ms| *ms >= 2.0).unwrap_or(4.0);
+            let ms = value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|ms| *ms >= 2.0)
+                .unwrap_or(4.0);
             Some(Duration::from_secs_f64(ms.min(1000.0) / 1000.0))
         })
     }
@@ -1389,7 +1407,10 @@ pub mod deferred_shapes {
         let waiting = PENDING_CACHES.with_borrow(|pending| {
             pending.get(&key).map(|(_, tickets)| {
                 RUNNING.with_borrow(|running| {
-                    tickets.ids.iter().any(|ticket| running.contains_key(ticket))
+                    tickets
+                        .ids
+                        .iter()
+                        .any(|ticket| running.contains_key(ticket))
                 })
             })
         });
@@ -1710,9 +1731,11 @@ pub mod deferred_shapes {
             // The tickets the frame can't do without (see the module), this frame's or not.
             RUNNING.with_borrow(|running| {
                 results.reserve(running.len());
-                results.extend(running.iter().map(|(&ticket, job)| {
-                    (key(&job.placeholder), Resolution::Pending(ticket))
-                }));
+                results.extend(
+                    running
+                        .iter()
+                        .map(|(&ticket, job)| (key(&job.placeholder), Resolution::Pending(ticket))),
+                );
             });
             let mut needed = HashSet::new();
             needs(commands, &results, false, &mut needed);
@@ -1743,7 +1766,8 @@ pub mod deferred_shapes {
                         put_off += 1;
                         continue;
                     }
-                    let Some(job) = RUNNING.with_borrow_mut(|running| running.remove(&ticket)) else {
+                    let Some(job) = RUNNING.with_borrow_mut(|running| running.remove(&ticket))
+                    else {
                         continue;
                     };
                     let (micros, vertices) = (tessellated.micros, tessellated.vertices);
@@ -1883,7 +1907,10 @@ pub mod deferred_shapes {
                 if jobs.is_empty() {
                     0
                 } else {
-                    tickets.iter().filter(|&ticket| jobs.contains_key(ticket)).count()
+                    tickets
+                        .iter()
+                        .filter(|&ticket| jobs.contains_key(ticket))
+                        .count()
                 }
             });
             if waiting > 0 || put_off > 0 {
@@ -2135,7 +2162,10 @@ pub mod deferred_shapes {
             Command::DeactivateMask,
             draw(0),
             Command::PopMask,
-            Command::RenderAlphaMask { maskee_commands: one(2), mask_commands: one(3) },
+            Command::RenderAlphaMask {
+                maskee_commands: one(2),
+                mask_commands: one(3),
+            },
             Command::Blend(one(4), RenderBlendMode::Builtin(BlendMode::Erase)),
             Command::Blend(one(5), RenderBlendMode::Builtin(BlendMode::Alpha)),
         ]);
@@ -2172,11 +2202,15 @@ pub mod deferred_shapes {
             Command::ActivateMask,
             Command::DeactivateMask,
             Command::PopMask,
-            Command::RenderAlphaMask { maskee_commands, mask_commands },
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            },
             Command::Blend(erase, _),
             Command::Blend(alpha, _),
             Command::RenderShape { shape, .. },
-        ] = commands.commands.as_slice() else {
+        ] = commands.commands.as_slice()
+        else {
             panic!("unexpected command order after patching");
         };
         assert!(Arc::ptr_eq(&shape.0, &ordinary.0));
@@ -2278,7 +2312,11 @@ pub mod deferred_shapes {
                 ShapeJob::Lazy(lazy) => lazy.bitmap_ids(),
             };
             let kept = ids.iter().map(|&id| {
-                (id, source.bitmap_size(id), source.bitmap_handle(id, renderer))
+                (
+                    id,
+                    source.bitmap_size(id),
+                    source.bitmap_handle(id, renderer),
+                )
             });
             Self(kept.collect())
         }
@@ -2412,10 +2450,17 @@ pub mod deferred_shapes {
 
     /// Makes the held draws, in order, with their shapes, which are waited for.
     fn let_go(renderer: &mut dyn RenderBackend) {
-        let Held { mut shapes, draws, since } = HELD.take();
+        let Held {
+            mut shapes,
+            draws,
+            since,
+        } = HELD.take();
         let started = Instant::now();
-        let tickets: Vec<u64> =
-            shapes.iter().filter(|shape| shape.made.is_none()).map(|shape| shape.ticket).collect();
+        let tickets: Vec<u64> = shapes
+            .iter()
+            .filter(|shape| shape.made.is_none())
+            .map(|shape| shape.ticket)
+            .collect();
         if !tickets.is_empty() {
             for (ticket, made) in renderer.collect_shapes(None, &[], &tickets) {
                 match shapes.binary_search_by_key(&ticket, |shape| shape.ticket) {
@@ -2429,12 +2474,17 @@ pub mod deferred_shapes {
         let (count, mut work) = (shapes.len(), 0);
         let mut results = Resolutions::default();
         let walking = DRAW.with_borrow(Option::is_some);
-        for HeldShape { job, bitmaps, made, .. } in &mut shapes {
+        for HeldShape {
+            job, bitmaps, made, ..
+        } in &mut shapes
+        {
             let handle = made.take().and_then(|made| {
                 work += made.micros;
                 renderer.upload_tessellated(made, bitmaps)
             });
-            job.cache.borrow_mut().replace(&job.placeholder, handle.clone());
+            job.cache
+                .borrow_mut()
+                .replace(&job.placeholder, handle.clone());
             if walking {
                 LATE.with_borrow_mut(|late| late.push((job.placeholder.clone(), handle.clone())));
             }
@@ -2469,7 +2519,11 @@ pub mod deferred_shapes {
         }
         ruffle_render::held::forget();
         for shape in HELD.take().shapes {
-            shape.job.cache.borrow_mut().replace(&shape.job.placeholder, None);
+            shape
+                .job
+                .cache
+                .borrow_mut()
+                .replace(&shape.job.placeholder, None);
         }
     }
 
@@ -2528,7 +2582,9 @@ pub mod deferred_shapes {
                         job.scale.scale,
                         job.scale.stretch,
                     );
-                    job.cache.borrow_mut().replace(&job.placeholder, Some(handle.clone()));
+                    job.cache
+                        .borrow_mut()
+                        .replace(&job.placeholder, Some(handle.clone()));
                     let result = Resolution::Finished(Some(handle));
                     draw.patch(&std::iter::once((key(&job.placeholder), result)).collect());
                 }
@@ -2546,7 +2602,12 @@ pub mod deferred_shapes {
                 let Measure { scale, stretch } = job.scale;
                 let shape = job.shape.clone();
                 let made = renderer.start_needed_shape(ticket, shape, scale, stretch, &bitmaps);
-                shapes.push(HeldShape { ticket, job, bitmaps, made });
+                shapes.push(HeldShape {
+                    ticket,
+                    job,
+                    bitmaps,
+                    made,
+                });
             }
             let drawn = Drawn::default();
             let held = HELD.with_borrow_mut(|held| {
@@ -2636,17 +2697,31 @@ pub mod deferred_shapes {
                 assert_eq!(needed, self.started);
                 let shape = |ticket| {
                     let data = Box::new(ticket);
-                    (ticket, TessellatedShape { data, micros: 0, vertices: 0, indices: 0 })
+                    (
+                        ticket,
+                        TessellatedShape {
+                            data,
+                            micros: 0,
+                            vertices: 0,
+                            indices: 0,
+                        },
+                    )
                 };
                 // (In any order.)
-                std::mem::take(&mut self.started).into_iter().rev().map(shape).collect()
+                std::mem::take(&mut self.started)
+                    .into_iter()
+                    .rev()
+                    .map(shape)
+                    .collect()
             }
             fn upload_tessellated(
                 &mut self,
                 shape: TessellatedShape,
                 _: &dyn BitmapSource,
             ) -> Option<ShapeHandle> {
-                Some(ShapeHandle(Arc::new(Made(Some(*shape.data.downcast::<u64>().unwrap())))))
+                Some(ShapeHandle(Arc::new(Made(Some(
+                    *shape.data.downcast::<u64>().unwrap(),
+                )))))
             }
             fn register_shape(&mut self, _: DistilledShape, _: &dyn BitmapSource) -> ShapeHandle {
                 ShapeHandle(Arc::new(Made(None)))
@@ -2662,12 +2737,16 @@ pub mod deferred_shapes {
                 let shapes = commands.commands.iter().map(|command| match command {
                     Command::RenderShape { shape, .. } => {
                         let any: &dyn std::any::Any = &*shape.0;
-                        any.downcast_ref::<Made>().expect("a shape that is made").0.is_some()
+                        any.downcast_ref::<Made>()
+                            .expect("a shape that is made")
+                            .0
+                            .is_some()
                     }
                     Command::RenderBitmap { .. } => true,
                     other => panic!("{other:?}"),
                 });
-                self.notes.push(format!("draw {} {}", name(&handle), shapes.count()));
+                self.notes
+                    .push(format!("draw {} {}", name(&handle), shapes.count()));
                 Some(Box::new(Sync(name(&handle))))
             }
             fn update_texture(
@@ -2735,9 +2814,18 @@ pub mod deferred_shapes {
         }
 
         fn notes(holds: bool) -> Notes {
-            let dimensions = ViewportDimensions { width: 1, height: 1, scale_factor: 1.0 };
+            let dimensions = ViewportDimensions {
+                width: 1,
+                height: 1,
+                scale_factor: 1.0,
+            };
             let null = NullRenderer::new(dimensions);
-            Notes { null, started: Vec::new(), notes: Vec::new(), holds }
+            Notes {
+                null,
+                started: Vec::new(),
+                notes: Vec::new(),
+                holds,
+            }
         }
 
         fn empty_shape() -> swf::Shape {
@@ -2747,15 +2835,20 @@ pub mod deferred_shapes {
                 shape_bounds: Default::default(),
                 edge_bounds: Default::default(),
                 flags: swf::ShapeFlag::empty(),
-                styles: swf::ShapeStyles { fill_styles: Vec::new(), line_styles: Vec::new() },
+                styles: swf::ShapeStyles {
+                    fill_styles: Vec::new(),
+                    line_styles: Vec::new(),
+                },
                 shape: Vec::new(),
             }
         }
 
         type Cache = Rc<RefCell<TessellationCache>>;
 
-        const SCALE: Measure =
-            Measure { scale: 1.0, stretch: NO_STRETCH };
+        const SCALE: Measure = Measure {
+            scale: 1.0,
+            stretch: NO_STRETCH,
+        };
 
         /// Walks over the shape of `cache`, as a draw into a bitmap does.
         fn walk(cache: &Cache, commands: &mut CommandList) {
@@ -2784,9 +2877,18 @@ pub mod deferred_shapes {
         ) -> Option<Box<dyn SyncHandle>> {
             let bounds = PixelRegion::for_whole_size(1, 1);
             let handle = BitmapHandle(Arc::new(Texture(target)));
-            let picture = Picture { handle, commands, bounds };
+            let picture = Picture {
+                handle,
+                commands,
+                bounds,
+            };
             let quality = StageQuality::Best;
-            let draw = BitmapDraw { filtered: Vec::new(), picture, sharp: None, quality };
+            let draw = BitmapDraw {
+                filtered: Vec::new(),
+                picture,
+                sharp: None,
+                quality,
+            };
             scope.draw(&Library::empty(), renderer, draw)
         }
 
@@ -2815,7 +2917,9 @@ pub mod deferred_shapes {
         fn update(renderer: &mut Notes, target: &'static str) {
             let bitmap = Bitmap::new(1, 1, BitmapFormat::Rgba, vec![0; 4]);
             let handle = BitmapHandle(Arc::new(Texture(target)));
-            renderer.update_texture(&handle, bitmap, PixelRegion::for_whole_size(1, 1)).unwrap();
+            renderer
+                .update_texture(&handle, bitmap, PixelRegion::for_whole_size(1, 1))
+                .unwrap();
         }
 
         #[test]
@@ -2841,7 +2945,11 @@ pub mod deferred_shapes {
             let any: &dyn std::any::Any = &*sync;
             assert_eq!(any.downcast_ref::<Sync>().unwrap().0, "two");
             let all = [
-                "draw one 1", "draw two 3", "draw three 1", "draw four 3", "draw five 1",
+                "draw one 1",
+                "draw two 3",
+                "draw three 1",
+                "draw four 3",
+                "draw five 1",
                 "draw six 0",
             ];
             assert_eq!(renderer.notes, all);
@@ -2865,7 +2973,10 @@ pub mod deferred_shapes {
             update(renderer, "four");
             walk(&d, &mut commands);
             end(scope, renderer, "five", commands).unwrap();
-            assert_eq!(renderer.notes[2..], ["draw three 2", "update four", "draw five 2"]);
+            assert_eq!(
+                renderer.notes[2..],
+                ["draw three 2", "update four", "draw five 2"]
+            );
             assert!(LATE.with_borrow(Vec::is_empty));
         }
 
@@ -2896,7 +3007,11 @@ pub mod deferred_shapes {
             draw(renderer, "one", &[&a, &b]);
             forget_held_draws();
             assert!(!ruffle_render::held::any());
-            assert!(a.borrow_mut().find_near_and_touch(&mut SCALE.clone()).is_none());
+            assert!(
+                a.borrow_mut()
+                    .find_near_and_touch(&mut SCALE.clone())
+                    .is_none()
+            );
             renderer.started.clear();
             update(renderer, "two");
             assert_eq!(renderer.notes, ["update two"]);

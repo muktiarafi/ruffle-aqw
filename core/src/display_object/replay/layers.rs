@@ -96,10 +96,7 @@ impl<'gc> Layer<'gc> {
     fn give_up(&mut self) {
         if let Some(program) = self.program.take() {
             for object in &program.node_objects[1..] {
-                object
-                    .base()
-                    .interp
-                    .catch_up(self.drawn, self.drawn_before);
+                object.base().interp.catch_up(self.drawn, self.drawn_before);
             }
         }
     }
@@ -120,7 +117,11 @@ impl<'gc> Layers<'gc> {
         self.generation = 0;
         let frame = interp::frame();
         if self.frame != frame {
-            self.pictures_before = if self.frame + 1 == frame { self.pictures } else { 0 };
+            self.pictures_before = if self.frame + 1 == frame {
+                self.pictures
+            } else {
+                0
+            };
             self.pictures = 0;
             self.frame = frame;
             // (Two frames: the last picture was the last frame's.)
@@ -446,11 +447,13 @@ impl Outline {
         while next < part.end as usize {
             let inner = &parts[next];
             let matrix = *matrix * inner.matrix;
-            bounds = bounds.union(&if inner.end as usize == next + 1 && inner.filters.is_none() {
-                matrix * inner.bounds
-            } else {
-                Self::part(parts, next, &matrix, view)
-            });
+            bounds = bounds.union(
+                &if inner.end as usize == next + 1 && inner.filters.is_none() {
+                    matrix * inner.bounds
+                } else {
+                    Self::part(parts, next, &matrix, view)
+                },
+            );
             next = inner.end as usize;
         }
         for filter in part.filters.iter().flatten() {
@@ -521,7 +524,10 @@ impl Rim {
             .copied()
             .filter(|(x, _)| !x.is_nan())
             .collect();
-        if points.iter().any(|(x, y)| !(x.abs() < 1e8 && y.abs() < 1e8)) {
+        if points
+            .iter()
+            .any(|(x, y)| !(x.abs() < 1e8 && y.abs() < 1e8))
+        {
             return None;
         }
         let around = hull(points);
@@ -565,7 +571,11 @@ impl Rim {
             }
             open.push(rim.len());
             rim.push(Part {
-                bounds: if kept[at] { part.bounds } else { Rectangle::default() },
+                bounds: if kept[at] {
+                    part.bounds
+                } else {
+                    Rectangle::default()
+                },
                 ..part.clone()
             });
         }
@@ -657,7 +667,9 @@ mod tests {
     fn the_rim_measures_what_all_parts_do() {
         let mut seed = 11u64;
         let mut random = |low: f64, high: f64| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             low + (seed >> 40) as f64 / (1u64 << 24) as f64 * (high - low)
         };
         fn turned(angle: f64, x: f64, y: f64, slant: f64, tx: f64, ty: f64) -> Matrix {
@@ -703,7 +715,12 @@ mod tests {
                         y_max: Twips::new((y + random(1.0, 1500.0)) as i32),
                     }
                 };
-                parts.push(Part { matrix, bounds, filters: None, end: parts.len() as u32 + 1 });
+                parts.push(Part {
+                    matrix,
+                    bounds,
+                    filters: None,
+                    end: parts.len() as u32 + 1,
+                });
                 if clip {
                     open.push(parts.len() - 1);
                 } else if open.len() > 1 && random(0.0, 1.0) < 0.15 {
@@ -738,6 +755,9 @@ mod tests {
                 );
             }
         }
-        assert!(pruned > 30 && held * 3 > measured && held < measured, "{pruned} {held} {measured}");
+        assert!(
+            pruned > 30 && held * 3 > measured && held < measured,
+            "{pruned} {held} {measured}"
+        );
     }
 }

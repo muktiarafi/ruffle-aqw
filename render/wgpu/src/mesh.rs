@@ -163,13 +163,11 @@ impl PendingDraw {
         let index_format = index_format(draw.vertices.len());
         let vertices = draw.vertices.into_iter();
         let vertices = match &draw.draw_type {
-            TessDrawType::Color => {
-                vertex_buffer.add_strided_bytes::<{ size_of::<PosColorVertex>() }>(
+            TessDrawType::Color => vertex_buffer
+                .add_strided_bytes::<{ size_of::<PosColorVertex>() }>(
                     vertices.map(|v| bytemuck::cast(PosColorVertex::from(v))),
-                )
-            }
-            TessDrawType::Gradient { matrix, .. }
-            | TessDrawType::Bitmap(Bitmap { matrix, .. }) => {
+                ),
+            TessDrawType::Gradient { matrix, .. } | TessDrawType::Bitmap(Bitmap { matrix, .. }) => {
                 vertex_buffer.add_strided_bytes::<{ size_of::<PosUvVertex>() }>(
                     vertices.map(|v| bytemuck::cast(PosUvVertex::from_tessellator(v, matrix))),
                 )
@@ -335,7 +333,11 @@ pub(crate) fn ramp_of(
         // Advance at most one stop per pixel, even for repeated or unsorted ratios.
         let rgb = |c: swf::Color| [c.r, c.g, c.b].map(|v| convert(v as f32));
         let mut left = rgb(records[0].color);
-        let mut right = if next == last { left } else { rgb(records[next].color) };
+        let mut right = if next == last {
+            left
+        } else {
+            rgb(records[next].color)
+        };
         for t in 0..GRADIENT_SIZE {
             if last + 1 < records.len() && t > records[next].ratio as usize {
                 last += 1;
@@ -349,8 +351,7 @@ pub(crate) fn ramp_of(
             let last_record = &records[last];
             let next_record = &records[next];
 
-            let a = if t <= last_record.ratio as usize || last_record.ratio == next_record.ratio
-            {
+            let a = if t <= last_record.ratio as usize || last_record.ratio == next_record.ratio {
                 // We are before the first gradient record,
                 // or this record's ratio is equal to the next one,
                 // meaning we need to do a full stop of this color for 1 pixel.
@@ -424,7 +425,7 @@ impl SharedGradient {
                             buffer: uniforms.buffer(),
                             offset: uniforms.offset(),
                             size: wgpu::BufferSize::new(
-                                std::mem::size_of::<GradientUniforms>() as u64,
+                                std::mem::size_of::<GradientUniforms>() as u64
                             ),
                         }),
                     },
@@ -523,23 +524,39 @@ mod tests {
     fn bounds_cover_the_geometry() {
         use ruffle_render::tessellator::{Draw, DrawType, Mesh, Vertex};
         let px = swf::Twips::from_pixels;
-        let declared = swf::Rectangle { x_min: px(0.0), y_min: px(0.0), x_max: px(10.0), y_max: px(10.0) };
+        let declared = swf::Rectangle {
+            x_min: px(0.0),
+            y_min: px(0.0),
+            x_max: px(10.0),
+            y_max: px(10.0),
+        };
         let mesh = |points: &[(f32, f32)]| Mesh {
             draws: vec![Draw {
                 draw_type: DrawType::Color,
-                vertices: points.iter().map(|&(x, y)| Vertex { x, y, color: swf::Color::BLACK }).collect(),
+                vertices: points
+                    .iter()
+                    .map(|&(x, y)| Vertex {
+                        x,
+                        y,
+                        color: swf::Color::BLACK,
+                    })
+                    .collect(),
                 indices: Vec::new(),
                 mask_index_count: 0,
             }],
             gradients: Vec::new(),
         };
         // (Inside: as declared, and nothing drawn changes nothing.)
-        assert_eq!(super::with_geometry(declared.clone(), &mesh(&[(2.0, 3.0), (9.0, 9.0)])), declared);
+        assert_eq!(
+            super::with_geometry(declared.clone(), &mesh(&[(2.0, 3.0), (9.0, 9.0)])),
+            declared
+        );
         assert_eq!(super::with_geometry(declared.clone(), &mesh(&[])), declared);
         let larger = super::with_geometry(declared.clone(), &mesh(&[(2.0, -28.5), (9.0, 12.0)]));
         assert!(larger.y_min <= px(-28.5) && larger.y_max >= px(12.0));
         assert!(larger.x_min == declared.x_min && larger.x_max == declared.x_max);
-        let undeclared = super::with_geometry(swf::Rectangle::default(), &mesh(&[(1.0, 2.0), (3.0, 4.0)]));
+        let undeclared =
+            super::with_geometry(swf::Rectangle::default(), &mesh(&[(1.0, 2.0), (3.0, 4.0)]));
         assert!(undeclared.is_valid() && undeclared.x_max >= px(3.0));
     }
 
@@ -547,11 +564,26 @@ mod tests {
     fn ramp_keeps_pixel_order_and_linear_conversion() {
         use swf::{Color, GradientRecord};
         let records = [
-            GradientRecord { ratio: 9, color: Color::from_rgb(0x120109, 41) },
-            GradientRecord { ratio: 57, color: Color::from_rgb(0xAFF201, 173) },
-            GradientRecord { ratio: 57, color: Color::from_rgb(0x0104FF, 255) },
-            GradientRecord { ratio: 53, color: Color::from_rgb(0x000A0B, 0) },
-            GradientRecord { ratio: 212, color: Color::from_rgb(0xFEBCCA, 109) },
+            GradientRecord {
+                ratio: 9,
+                color: Color::from_rgb(0x120109, 41),
+            },
+            GradientRecord {
+                ratio: 57,
+                color: Color::from_rgb(0xAFF201, 173),
+            },
+            GradientRecord {
+                ratio: 57,
+                color: Color::from_rgb(0x0104FF, 255),
+            },
+            GradientRecord {
+                ratio: 53,
+                color: Color::from_rgb(0x000A0B, 0),
+            },
+            GradientRecord {
+                ratio: 212,
+                color: Color::from_rgb(0xFEBCCA, 109),
+            },
         ];
         for mode in [GradientInterpolation::Rgb, GradientInterpolation::LinearRgb] {
             assert_eq!(ramp_of(&[], mode), [0; GRADIENT_SIZE * 4]);
@@ -575,7 +607,9 @@ mod tests {
                     };
                     let rgb = |v: u8| match mode {
                         GradientInterpolation::Rgb => v as f32,
-                        GradientInterpolation::LinearRgb => srgb_to_linear(v as f32 / 255.0) * 255.0,
+                        GradientInterpolation::LinearRgb => {
+                            srgb_to_linear(v as f32 / 255.0) * 255.0
+                        }
                     };
                     let (x, y) = (l.color, r.color);
                     let expected = [

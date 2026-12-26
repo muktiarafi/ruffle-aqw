@@ -7,12 +7,12 @@ pub mod target;
 
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
+use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::TexturePool;
 use crate::dynamic_transforms::DynamicTransforms;
 use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
-use crate::buffer_builder::BufferBuilder;
 use crate::surface::commands::{AtlasPage, Chunk, CommandRenderer, DrawCommand, draw_chunks};
 use crate::surface::target::PoolOrArcTexture;
 use crate::utils::run_copy_pipeline;
@@ -98,7 +98,8 @@ impl Surface {
         let flash_aa = ruffle_render::tessellator::flash_aa_switch();
         // (Logged when it changes: offscreen drawing makes surfaces all the time.)
         {
-            static LAST: std::sync::Mutex<Option<(bool, StageQuality)>> = std::sync::Mutex::new(None);
+            static LAST: std::sync::Mutex<Option<(bool, StageQuality)>> =
+                std::sync::Mutex::new(None);
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             if *last != Some((flash_aa, quality)) {
                 *last = Some((flash_aa, quality));
@@ -296,7 +297,13 @@ impl Surface {
             b: f64::from(clear.b) / 255.0,
             a: f64::from(clear.a) / 255.0,
         };
-        let key = (self.size.width, self.size.height, self.quality, self.format, clear);
+        let key = (
+            self.size.width,
+            self.size.height,
+            self.quality,
+            self.format,
+            clear,
+        );
         if stage.as_ref().is_some_and(|stage| stage.key != key) {
             *stage = None;
         }
@@ -309,11 +316,8 @@ impl Surface {
             });
             let now = std::time::Instant::now();
             if stage.still.wants(commands.commands.len(), now) {
-                let units = commands::stage_units(
-                    &commands.commands,
-                    self.size.width,
-                    self.size.height,
-                );
+                let units =
+                    commands::stage_units(&commands.commands, self.size.width, self.size.height);
                 match stage.still.picture(&units, now) {
                     Decision::Whole => None,
                     Decision::Over(picture) => Some((stage, units, picture)),
@@ -370,13 +374,15 @@ impl Surface {
                 areas: Vec::with_capacity(parts.len() + clears.len()),
             };
             for &area in clears {
-                drawn.commands.push(ruffle_render::commands::Command::DrawRect {
-                    color: clear,
-                    matrix: ruffle_render::matrix::Matrix::scale(
-                        self.size.width as f32,
-                        self.size.height as f32,
-                    ),
-                });
+                drawn
+                    .commands
+                    .push(ruffle_render::commands::Command::DrawRect {
+                        color: clear,
+                        matrix: ruffle_render::matrix::Matrix::scale(
+                            self.size.width as f32,
+                            self.size.height as f32,
+                        ),
+                    });
                 placed.clips.push(Some(to_rect(area)));
                 placed.areas.push(area);
             }
@@ -523,8 +529,13 @@ pub(crate) struct ChunkSink<'a> {
     /// A complex blend waiting for the next chunk, which may be merged into its pass.
     /// (Its texture, mode, whether it needs the stencil, where it goes, what it's clipped to.)
     #[expect(clippy::type_complexity)]
-    pending_blend:
-        Option<(PoolOrArcTexture, ComplexBlend, bool, Option<LayerRect>, Option<LayerRect>)>,
+    pending_blend: Option<(
+        PoolOrArcTexture,
+        ComplexBlend,
+        bool,
+        Option<LayerRect>,
+        Option<LayerRect>,
+    )>,
     /// The bind groups (this target's blend buffer, an atlas page) of the blends read from
     /// pages so far (`DrawCommand::BlendAtlas`): a handful of pages for hundreds of blends.
     page_binds: Vec<(Arc<AtlasPage>, wgpu::BindGroup)>,
@@ -614,9 +625,14 @@ impl ChunkSink<'_> {
             } => {
                 self.flush(descriptors, dynamic_transforms, draw_encoder, texture_pool);
                 match blend_mode {
-                    ChunkBlendMode::Shader(shader) => {
-                        self.shader_blend(texture, shader, needs_stencil, descriptors, draw_encoder, texture_pool)
-                    }
+                    ChunkBlendMode::Shader(shader) => self.shader_blend(
+                        texture,
+                        shader,
+                        needs_stencil,
+                        descriptors,
+                        draw_encoder,
+                        texture_pool,
+                    ),
                     ChunkBlendMode::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
                         if matches!(self.blend_parent, LayerRef::None) =>
                     {
@@ -684,7 +700,15 @@ impl ChunkSink<'_> {
         // One transform upload can feed multiple passes. Each leading overlay must be
         // drawn before taking the next backdrop, including any pending MSAA resolve.
         let mut pending = chunk;
-        while let [first, DrawCommand::BlendAtlas { separate_pass: true, .. }, ..] = pending {
+        while let [
+            first,
+            DrawCommand::BlendAtlas {
+                separate_pass: true,
+                ..
+            },
+            ..,
+        ] = pending
+        {
             debug_assert!(!needs_stencil && matches!(first, DrawCommand::BlendAtlas { .. }));
             self.draw_pass(
                 std::slice::from_ref(first),
@@ -743,8 +767,10 @@ impl ChunkSink<'_> {
                 && Arc::ptr_eq(&self.page_binds[last].0, page)
             {
                 last
-            } else if let Some(index) =
-                self.page_binds.iter().position(|(known, _)| Arc::ptr_eq(known, page))
+            } else if let Some(index) = self
+                .page_binds
+                .iter()
+                .position(|(known, _)| Arc::ptr_eq(known, page))
             {
                 index
             } else {
@@ -760,9 +786,7 @@ impl ChunkSink<'_> {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    page.texture.view(),
-                                ),
+                                resource: wgpu::BindingResource::TextureView(page.texture.view()),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -858,9 +882,7 @@ impl ChunkSink<'_> {
                     index: 0,
                     channels: 0xFF,
                     name: "background".to_string(),
-                    texture: Some(ImageInputTexture::TextureRef(
-                        parent_blend_buffer.texture(),
-                    )),
+                    texture: Some(ImageInputTexture::TextureRef(parent_blend_buffer.texture())),
                 },
                 PixelBenderShaderArgument::ImageInput {
                     index: 1,
@@ -982,16 +1004,21 @@ impl ChunkSink<'_> {
                     render_pass.set_stencil_reference(self.num_masks);
                 }
             }
-            render_pass
-                .set_pipeline(self.pipelines.complex_blends[blend_mode].pipeline_for(self.mask_state));
+            render_pass.set_pipeline(
+                self.pipelines.complex_blends[blend_mode].pipeline_for(self.mask_state),
+            );
         } else {
-            render_pass.set_pipeline(self.pipelines.complex_blends[blend_mode].stencilless_pipeline());
+            render_pass
+                .set_pipeline(self.pipelines.complex_blends[blend_mode].stencilless_pipeline());
         }
 
         render_pass.set_bind_group(2, &blend_bind_group, &[]);
 
         render_pass.set_vertex_buffer(0, descriptors.quad.vertices_pos.slice(..));
-        render_pass.set_index_buffer(descriptors.quad.indices.slice(..), wgpu::IndexFormat::Uint32);
+        render_pass.set_index_buffer(
+            descriptors.quad.indices.slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
 
         if let Some(rect) = rect {
             render_pass.set_viewport(

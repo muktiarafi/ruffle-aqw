@@ -1494,16 +1494,24 @@ mod tests {
         let paths = converter.into_commands();
         assert_eq!(paths.len(), 520);
         for (i, path) in paths.iter().enumerate() {
-            let DrawPath::Stroke { style, is_closed, commands } = path else {
+            let DrawPath::Stroke {
+                style,
+                is_closed,
+                commands,
+            } = path
+            else {
                 panic!("unexpected fill");
             };
             assert!(!*is_closed);
             assert_eq!(std::ptr::eq(*style, &shape.styles.line_styles[0]), i < 517);
             let x = i as f64;
-            assert_eq!(commands.as_slice(), &[
-                DrawCommand::MoveTo(swf::Point::from_pixels(x, 0.0)),
-                DrawCommand::LineTo(swf::Point::from_pixels(x, 1.0)),
-            ]);
+            assert_eq!(
+                commands.as_slice(),
+                &[
+                    DrawCommand::MoveTo(swf::Point::from_pixels(x, 0.0)),
+                    DrawCommand::LineTo(swf::Point::from_pixels(x, 1.0)),
+                ]
+            );
         }
     }
 

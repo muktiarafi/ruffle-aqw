@@ -129,7 +129,10 @@ pub fn before_call<'gc>(
     if role == Role::Notify
         && !activation.avm2().hidden_lists.delivering
         && is_hidden(list)
-        && let Some(event) = arguments.to_slice().first().and_then(|event| event.as_object())
+        && let Some(event) = arguments
+            .to_slice()
+            .first()
+            .and_then(|event| event.as_object())
     {
         let kind = kind_of(activation, event)?;
         if is(kind, CLICKED) {
@@ -244,7 +247,12 @@ fn deliver<'gc>(activation: &mut Activation<'_, 'gc>, list: Object<'gc>, kept: K
         let arguments = [event.into()];
         let arguments = FunctionArgs::from_slice(&arguments);
         if let Err(error) = Value::from(list).call_public_property(name, arguments, activation) {
-            Avm2::uncaught_error(activation, None, error, "Error in a list that was told late");
+            Avm2::uncaught_error(
+                activation,
+                None,
+                error,
+                "Error in a list that was told late",
+            );
         }
     }
     activation.avm2().hidden_lists.delivering = was;

@@ -96,7 +96,10 @@ fn initial_present_mode(backend: wgpu::Backend, vendor: u32, uncapped: bool) -> 
 fn only_uncapped_radeon_vulkan_changes_initial_presentation() {
     use wgpu::Backend::{Dx12, Gl, Vulkan};
     use wgpu::PresentMode as Mode;
-    assert_eq!(initial_present_mode(Vulkan, 0x1002, true), Mode::AutoNoVsync);
+    assert_eq!(
+        initial_present_mode(Vulkan, 0x1002, true),
+        Mode::AutoNoVsync
+    );
     assert_eq!(initial_present_mode(Vulkan, 0x1002, false), Mode::default());
     assert_eq!(initial_present_mode(Vulkan, 0x10de, true), Mode::default());
     assert_eq!(initial_present_mode(Dx12, 0x1002, true), Mode::default());
@@ -150,8 +153,20 @@ fn dx12_early_start_is_limited_to_the_profiled_path() {
     assert!(!can_prepare_dx12_movie(Dx12, 0x10de, DiscreteGpu, 4, true));
     assert!(!can_prepare_dx12_movie(Dx12, 0x10de, DiscreteGpu, 8, false));
     assert!(!can_prepare_dx12_movie(Dx12, 0x1002, DiscreteGpu, 8, true));
-    assert!(!can_prepare_dx12_movie(Dx12, 0x10de, IntegratedGpu, 8, true));
-    assert!(!can_prepare_dx12_movie(Vulkan, 0x10de, DiscreteGpu, 8, true));
+    assert!(!can_prepare_dx12_movie(
+        Dx12,
+        0x10de,
+        IntegratedGpu,
+        8,
+        true
+    ));
+    assert!(!can_prepare_dx12_movie(
+        Vulkan,
+        0x10de,
+        DiscreteGpu,
+        8,
+        true
+    ));
 }
 
 impl GuiController {
@@ -179,14 +194,13 @@ impl GuiController {
             #[cfg(windows)]
             crate::windows::test_native_crash();
             let surface = instance.create_surface(window.clone())?;
-            let (adapter, device, queue) =
-                futures::executor::block_on(request_adapter_and_device(
-                    backend,
-                    &instance,
-                    Some(&surface),
-                    preferences.graphics_power_preference().into(),
-                ))
-                .map_err(|e| anyhow!(e.to_string()))?;
+            let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+                backend,
+                &instance,
+                Some(&surface),
+                preferences.graphics_power_preference().into(),
+            ))
+            .map_err(|e| anyhow!(e.to_string()))?;
             Ok((instance, surface, adapter, device, queue))
         };
         // A device error may allow one retry. Do not enumerate the failed
@@ -232,9 +246,9 @@ impl GuiController {
         if !off.is_empty() {
             tracing::info!("Drawing speed-ups switched off: {off:?}");
         }
-        ruffle_render_wgpu::set_transient_textures_enabled(
-            !crate::mugetsu::exe_flag("no-transient-memory"),
-        );
+        ruffle_render_wgpu::set_transient_textures_enabled(!crate::mugetsu::exe_flag(
+            "no-transient-memory",
+        ));
         tracing::info!(
             "Using graphics API {} on {} (type: {:?})",
             adapter_info.backend.to_str(),
@@ -486,7 +500,11 @@ impl GuiController {
     /// before a resize. Says what it got.
     pub fn set_vsync(&self, vsync: bool) -> &'static str {
         let (mode, got, immediate) = if vsync {
-            (wgpu::PresentMode::Fifo, "in step with the monitor (v-sync)", false)
+            (
+                wgpu::PresentMode::Fifo,
+                "in step with the monitor (v-sync)",
+                false,
+            )
         } else {
             let has = lock(&self.surface)
                 .surface
@@ -536,7 +554,9 @@ impl GuiController {
     pub fn reconfigure_surface(&self) {
         {
             let mut slot = lock(&self.surface);
-            let SurfaceSlot { surface, config, .. } = &mut *slot;
+            let SurfaceSlot {
+                surface, config, ..
+            } = &mut *slot;
             config.width = self.size.width;
             config.height = self.size.height;
             // AQW build: (with the render thread: nothing submits meanwhile.)
@@ -741,7 +761,11 @@ impl GuiController {
             let Some(state) = render_thread::target_state::<MovieView>(player.renderer()) else {
                 return fresh(player);
             };
-            if self.movie_binds.as_ref().is_none_or(|(known, _)| *known != state) {
+            if self
+                .movie_binds
+                .as_ref()
+                .is_none_or(|(known, _)| *known != state)
+            {
                 let binds = fresh(player)?;
                 // (Reading it counted as a change of state itself.)
                 let state = render_thread::target_state::<MovieView>(player.renderer())?;
@@ -929,7 +953,10 @@ mod amd_startup_tests {
         assert_eq!(retry(B::DX12, true), None);
         assert_eq!(retry(B::GL, true), None);
         assert_eq!(retry_backend(B::DX12, B::VULKAN, B::empty(), true), None);
-        assert_eq!(retry_backend(B::DX12, B::DX12, B::empty(), false), Some(B::VULKAN));
+        assert_eq!(
+            retry_backend(B::DX12, B::DX12, B::empty(), false),
+            Some(B::VULKAN)
+        );
     }
 
     #[test]
@@ -1029,12 +1056,7 @@ fn present_frame(
     let mut egui_renderer = lock(egui_renderer);
     for (id, image_deltas) in frame.textures_delta.set.drain() {
         for image_delta in &image_deltas {
-            egui_renderer.update_texture(
-                &descriptors.device,
-                &descriptors.queue,
-                id,
-                image_delta,
-            );
+            egui_renderer.update_texture(&descriptors.device, &descriptors.queue, id, image_delta);
         }
     }
     let mut slot = lock(surface);
@@ -1066,7 +1088,9 @@ fn present_frame(
             // platform-specific reasons, wgpu bugs?).
             // Testing on Vulkan shows that reconfiguring the surface works in that case.
             tracing::warn!("Surface became unavailable: {:?}, reconfiguring", state);
-            let SurfaceSlot { surface, config, .. } = &mut *slot;
+            let SurfaceSlot {
+                surface, config, ..
+            } = &mut *slot;
             // AQW build: (with the render thread: nothing submits meanwhile.)
             let _gate = ruffle_render_wgpu::render_thread::reconfiguring();
             surface.configure(&descriptors.device, config);
@@ -1145,7 +1169,11 @@ fn present_frame(
             crate::gui::movie::blit(movie_view_renderer, movie, &mut render_pass);
         }
 
-        egui_renderer.render(&mut render_pass, &frame.primitives, &frame.screen_descriptor);
+        egui_renderer.render(
+            &mut render_pass,
+            &frame.primitives,
+            &frame.screen_descriptor,
+        );
 
         #[cfg(feature = "tracy_images")]
         {
@@ -1200,7 +1228,9 @@ fn free_textures(egui_renderer: &mut egui_wgpu::Renderer, frame: &mut GuiFrame) 
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn load_system_fonts(
@@ -1431,7 +1461,11 @@ fn fps_counter(ctx: &egui::Context, top: f64) -> usize {
     let text = format!("{fps:.0} FPS");
     let origin = pos2(8.0, top as f32 / ctx.pixels_per_point() + 8.0);
     let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::new("mugetsu_fps")));
-    let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), Color32::from_rgb(232, 234, 242));
+    let galley = painter.layout_no_wrap(
+        text,
+        FontId::monospace(12.0),
+        Color32::from_rgb(232, 234, 242),
+    );
     let badge = Rect::from_min_size(origin, galley.size() + vec2(22.0, 8.0));
     let dot = if fps >= 50.0 {
         Color32::from_rgb(124, 220, 140)
@@ -1440,8 +1474,16 @@ fn fps_counter(ctx: &egui::Context, top: f64) -> usize {
     } else {
         Color32::from_rgb(240, 120, 110)
     };
-    painter.rect_filled(badge, CornerRadius::same(7), Color32::from_rgba_premultiplied(14, 16, 22, 200));
+    painter.rect_filled(
+        badge,
+        CornerRadius::same(7),
+        Color32::from_rgba_premultiplied(14, 16, 22, 200),
+    );
     painter.circle_filled(pos2(badge.left() + 9.0, badge.center().y), 3.0, dot);
-    painter.galley(badge.left_top() + vec2(16.0, 4.0), galley, Color32::from_rgb(232, 234, 242));
+    painter.galley(
+        badge.left_top() + vec2(16.0, 4.0),
+        galley,
+        Color32::from_rgb(232, 234, 242),
+    );
     3
 }

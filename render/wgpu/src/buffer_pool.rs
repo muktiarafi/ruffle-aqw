@@ -179,7 +179,11 @@ fn idle_budget(integrated: bool) -> u64 {
     let limit = limit << 20;
     if MEMORY_PRESSURE.load(Ordering::Relaxed) {
         let pressure = PRESSURE_MB << 20;
-        if limit == 0 { pressure } else { limit.min(pressure) }
+        if limit == 0 {
+            pressure
+        } else {
+            limit.min(pressure)
+        }
     } else {
         limit
     }
@@ -359,7 +363,12 @@ impl TexturePool {
                 .unwrap_or(0);
             let allowed = budget.saturating_sub(others);
             if total > allowed {
-                total = trim_idle(&mut self.pools, total, allowed, self.frame.saturating_sub(1));
+                total = trim_idle(
+                    &mut self.pools,
+                    total,
+                    allowed,
+                    self.frame.saturating_sub(1),
+                );
             }
         }
         if let Ok(mut idle) = POOL_IDLE.lock() {
@@ -609,7 +618,12 @@ mod texture_bucket_tests {
         };
         let mut pools = TextureBuckets::default();
         for frame in 1..=4 {
-            drop(pools.entry(key(frame as u32)).or_default().take(frame, |_| ()));
+            drop(
+                pools
+                    .entry(key(frame as u32))
+                    .or_default()
+                    .take(frame, |_| ()),
+            );
         }
         let busy = pools.entry(key(5)).or_default().take(0, |_| ());
         let total = snapshot_idle(&mut pools);

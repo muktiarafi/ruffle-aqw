@@ -96,14 +96,20 @@ fn live_drag() -> bool {
 pub(crate) fn follow(dragged: &[Dragged<'_>]) -> bool {
     let before = FOLLOW.get();
     if dragged.is_empty() || !live_drag() {
-        FOLLOW.set(Follow { them: before.them.map(|(tracker, _)| (tracker, None)), ..before });
+        FOLLOW.set(Follow {
+            them: before.them.map(|(tracker, _)| (tracker, None)),
+            ..before
+        });
         return false;
     }
     let mut them = [(0, None); FOLLOWERS];
     for (to, &(tracker, at)) in them.iter_mut().zip(dragged) {
         *to = (tracker as *const Tracker as usize, at);
     }
-    FOLLOW.set(Follow { them, frame: frame() });
+    FOLLOW.set(Follow {
+        them,
+        frame: frame(),
+    });
     let what = |them: [(usize, Option<_>); FOLLOWERS]| them.map(|(it, at)| (it, at.is_some()));
     what(before.them) != what(them)
 }
@@ -213,7 +219,9 @@ pub fn begin_render(frame_ms: f64) {
     let blend = if enabled() && frame_ms > 0.0 {
         FRAME_FINISHED
             .with(Cell::get)
-            .map(|started| (started.elapsed().as_secs_f64() * 1000.0 / frame_ms).clamp(0.0, 1.0) as f32)
+            .map(|started| {
+                (started.elapsed().as_secs_f64() * 1000.0 / frame_ms).clamp(0.0, 1.0) as f32
+            })
             // (`RUFFLE_TEST_INTERP_AMOUNT=0.5`, testing: every picture is drawn that far
             // between two frames, so two runs' in-between pictures can be compared.)
             .map(|amount| test_amount().unwrap_or(amount))
@@ -398,7 +406,11 @@ impl State {
             // and on an uneven rhythm (3 or 4 frames) that was every few moves. This way it
             // starts each move from where it has got to, so it's always under way, and one
             // that moves on evenly in time is drawn at an even speed.
-            if gap <= max { self.ratio_span.max(gap) } else { self.ratio_span }
+            if gap <= max {
+                self.ratio_span.max(gap)
+            } else {
+                self.ratio_span
+            }
         } else if regular(gap) && regular(self.ratio_gap) {
             // A rhythm: two intervals in a row of a few frames each.
             gap.max(self.ratio_gap)
@@ -672,7 +684,10 @@ impl Tracker {
     fn follow(&self) -> Option<Option<(Twips, Twips)>> {
         let follow = FOLLOW.get();
         let it = self as *const Self as usize;
-        let (_, at) = follow.them.into_iter().find(|(tracker, _)| *tracker == it)?;
+        let (_, at) = follow
+            .them
+            .into_iter()
+            .find(|(tracker, _)| *tracker == it)?;
         (follow.frame + 1 >= frame()).then_some(at)
     }
 
@@ -753,7 +768,9 @@ impl Tracker {
     /// window, see `scroll_window`).
     pub(super) fn take_removed(&self) -> bool {
         let mut state = self.take();
-        let removed = state.as_mut().is_some_and(|state| std::mem::take(&mut state.removed));
+        let removed = state
+            .as_mut()
+            .is_some_and(|state| std::mem::take(&mut state.removed));
         self.put(state);
         removed
     }
@@ -769,7 +786,9 @@ impl Tracker {
     /// Whether it was drawn in the frame before this one as well.
     pub fn was_drawn(&self) -> bool {
         let state = self.take();
-        let was = state.as_ref().is_some_and(|s| s.previous_at(frame()).is_some());
+        let was = state
+            .as_ref()
+            .is_some_and(|s| s.previous_at(frame()).is_some());
         self.put(state);
         was
     }
@@ -857,7 +876,11 @@ impl Tracker {
         self.put(state);
         if let Some((from, p)) = held {
             let delta = (i32::from(ratio) - i32::from(from)).unsigned_abs();
-            let steps = if delta == 0 { 1 } else { tween_steps(delta, travel_px) };
+            let steps = if delta == 0 {
+                1
+            } else {
+                tween_steps(delta, travel_px)
+            };
             if steps > 1 {
                 return held_ratio(from, ratio, p, steps);
             }
@@ -877,7 +900,11 @@ impl Tracker {
             // drawn as an in-between (`TweenRatio::Real` ratios are tessellated for keeps,
             // however slow that is).
             let delta = (i32::from(ratio) - i32::from(from)).unsigned_abs();
-            let steps = if delta == 0 { 1 } else { tween_steps(delta, travel_px) };
+            let steps = if delta == 0 {
+                1
+            } else {
+                tween_steps(delta, travel_px)
+            };
             return held_ratio(from, ratio, t, steps);
         }
         let delta = (i32::from(ratio) - i32::from(previous)).unsigned_abs();
@@ -905,7 +932,8 @@ fn held_ratio(from: u16, to: u16, p: f32, steps: u32) -> TweenRatio {
         return TweenRatio::Real(to);
     }
     let steps = steps as f32;
-    let blended = i32::from(from) + (delta as f32 * ((p.max(0.0) * steps).floor() / steps)).round() as i32;
+    let blended =
+        i32::from(from) + (delta as f32 * ((p.max(0.0) * steps).floor() / steps)).round() as i32;
     let stepped = ((blended + 8) / 16 * 16).clamp(0, 65535);
     if (stepped - i32::from(to)) * delta.signum() >= 0 {
         TweenRatio::Real(to)
@@ -954,8 +982,14 @@ fn by_distance() -> bool {
 /// moves `moved_px` pixels on screen in the frame.
 fn steps_for(by_ratio: u32, moved_px: f32) -> u32 {
     // (A size that isn't a number, e.g. from a broken matrix, counts as no movement.)
-    let by_distance = (moved_px / TWEEN_STEP_PX).ceil().clamp(1.0, MAX_TWEEN_STEPS as f32);
-    by_ratio.max(if by_distance.is_nan() { 1 } else { by_distance as u32 })
+    let by_distance = (moved_px / TWEEN_STEP_PX)
+        .ceil()
+        .clamp(1.0, MAX_TWEEN_STEPS as f32);
+    by_ratio.max(if by_distance.is_nan() {
+        1
+    } else {
+        by_distance as u32
+    })
 }
 
 /// How a shape tween is drawn right now (see `Tracker::ratio`).
@@ -1005,7 +1039,12 @@ fn lerp_twips(from: Twips, to: Twips, t: f32) -> Twips {
 #[derive(Clone, Copy)]
 enum Axis {
     Linear,
-    Turn { from_len: f32, to_len: f32, from_angle: f32, turn: f32 },
+    Turn {
+        from_len: f32,
+        to_len: f32,
+        from_angle: f32,
+        turn: f32,
+    },
 }
 
 /// None means a turn too sharp to interpolate. This is also a reusable result.
@@ -1113,12 +1152,23 @@ fn prepare_axis(from: (f32, f32), to: (f32, f32)) -> Option<Axis> {
     if turn.abs() > MAX_TURN {
         return None;
     }
-    Some(Axis::Turn { from_len, to_len, from_angle, turn })
+    Some(Axis::Turn {
+        from_len,
+        to_len,
+        from_angle,
+        turn,
+    })
 }
 
 #[inline]
 fn sample_axis(axis: Axis, from: (f32, f32), to: (f32, f32), t: f32) -> (f32, f32) {
-    let Axis::Turn { from_len, to_len, from_angle, turn } = axis else {
+    let Axis::Turn {
+        from_len,
+        to_len,
+        from_angle,
+        turn,
+    } = axis
+    else {
         return (lerp(from.0, to.0, t), lerp(from.1, to.1, t));
     };
     let angle = from_angle + turn * t;
@@ -1203,7 +1253,11 @@ fn blend_filter(from: &Filter, to: &Filter, t: f32) -> Option<Filter> {
         (Filter::GradientGlowFilter(from), Filter::GradientGlowFilter(to))
             if from.flags == to.flags
                 && from.colors.len() == to.colors.len()
-                && from.colors.iter().zip(&to.colors).all(|(a, b)| a.ratio == b.ratio) =>
+                && from
+                    .colors
+                    .iter()
+                    .zip(&to.colors)
+                    .all(|(a, b)| a.ratio == b.ratio) =>
         {
             Filter::GradientGlowFilter(swf::GradientFilter {
                 colors: from
@@ -1301,12 +1355,20 @@ mod tests {
         }
         FRAME.set(21);
         let at = |x: f64| Some((px(x), Twips::ZERO));
-        assert!(follow(&[(&dragged, at(33.0)), (&other, at(4.0)), (&inside, None)]));
+        assert!(follow(&[
+            (&dragged, at(33.0)),
+            (&other, at(4.0)),
+            (&inside, None)
+        ]));
         assert!(dragged.follows() && other.follows() && !inside.follows());
         for (tracker, x) in [(&dragged, 33.0), (&other, 4.0), (&inside, 20.0)] {
             assert_eq!(draw(tracker, 20.0), x);
         }
-        assert!(!follow(&[(&dragged, at(35.0)), (&other, at(6.0)), (&inside, None)]));
+        assert!(!follow(&[
+            (&dragged, at(35.0)),
+            (&other, at(6.0)),
+            (&inside, None)
+        ]));
         assert!(follow(&[(&dragged, at(35.0))]));
         BLEND.set(None);
     }
@@ -1347,13 +1409,19 @@ mod tests {
                 let last = *walked.last().unwrap();
                 skipped.catch_up(last, walked.contains(&(last - 1)));
                 let (mut a, mut b) = (at(40.0), at(40.0));
-                let (from_a, from_b) = (visited.blend(&mut a, 0, || false), skipped.blend(&mut b, 0, || false));
+                let (from_a, from_b) = (
+                    visited.blend(&mut a, 0, || false),
+                    skipped.blend(&mut b, 0, || false),
+                );
                 assert_eq!(from_a, from_b, "walks {walks:#b}");
                 assert!(a.same(&b), "walks {walks:#b}");
                 // And once more in the next frame.
                 super::FRAME.with(|f| f.set(11));
                 let (mut a, mut b) = (at(70.0), at(70.0));
-                assert_eq!(visited.blend(&mut a, 0, || false), skipped.blend(&mut b, 0, || false));
+                assert_eq!(
+                    visited.blend(&mut a, 0, || false),
+                    skipped.blend(&mut b, 0, || false)
+                );
                 assert!(a.same(&b));
                 super::BLEND.with(|b| b.set(None));
             }
@@ -1388,12 +1456,18 @@ mod tests {
         assert_eq!(dry_states_len(), 0);
         // The real walk after it finds the tracker as the twin's, which no dry walk saw.
         let (mut a, mut b) = (at(30.0), at(30.0));
-        assert_eq!(real.blend(&mut a, 0, || false), twin.blend(&mut b, 0, || false));
+        assert_eq!(
+            real.blend(&mut a, 0, || false),
+            twin.blend(&mut b, 0, || false)
+        );
         assert!(a.same(&b) && a.same(&dry));
         // And in the next frame too.
         FRAME.with(|f| f.set(3));
         let (mut a, mut b) = (at(30.0), at(30.0));
-        assert_eq!(real.blend(&mut a, 0, || false), twin.blend(&mut b, 0, || false));
+        assert_eq!(
+            real.blend(&mut a, 0, || false),
+            twin.blend(&mut b, 0, || false)
+        );
         BLEND.with(|b| b.set(None));
     }
 
@@ -1433,7 +1507,14 @@ mod tests {
             (Matrix::rotate(3.0), Matrix::rotate(-2.9)),
             (Matrix::rotate(-3.0), Matrix::rotate(2.9)),
             (origin, Matrix::rotate(2.6)),
-            (origin, Matrix { c: 0.35, d: 1.1, ..origin }),
+            (
+                origin,
+                Matrix {
+                    c: 0.35,
+                    d: 1.1,
+                    ..origin
+                },
+            ),
         ];
         for t in [0.25, 0.0, 0.625, 1.0, 0.5] {
             let mut next = 0;
@@ -1464,7 +1545,10 @@ mod tests {
         for to in [
             Matrix::IDENTITY,
             Matrix::translate(Twips::new(13), Twips::new(-31)),
-            Matrix { tx: Twips::new(3000), ..Matrix::rotate(1.0) },
+            Matrix {
+                tx: Twips::new(3000),
+                ..Matrix::rotate(1.0)
+            },
             Matrix::scale(-1.0, 1.0),
         ] {
             let at = blend_matrix_with(&Matrix::IDENTITY, &to, 0.5, Some((&mut plans, &mut next)));
@@ -1501,14 +1585,27 @@ mod tests {
         let drawn = |from: Matrix, to: Matrix, list: bool| {
             let tracker = Tracker::default();
             FRAME.set(20);
-            tracker.blend(&mut Transform { matrix: from, ..Default::default() }, 0, || false);
+            tracker.blend(
+                &mut Transform {
+                    matrix: from,
+                    ..Default::default()
+                },
+                0,
+                || false,
+            );
             assert!(!tracker.was_drawn());
             FRAME.set(21);
             assert!(tracker.was_drawn());
-            let mut transform = Transform { matrix: to, ..Default::default() };
+            let mut transform = Transform {
+                matrix: to,
+                ..Default::default()
+            };
             let look = tracker.blend(&mut transform, 0, || list).unwrap();
             // A replay gets there too.
-            let mut replayed = Transform { matrix: to, ..Default::default() };
+            let mut replayed = Transform {
+                matrix: to,
+                ..Default::default()
+            };
             replay_look(look, &mut replayed, 0.5, &mut Vec::new(), &mut 0);
             assert_eq!(replayed.matrix, transform.matrix);
             assert_eq!(tracker.peek(to), transform.matrix);
@@ -1518,7 +1615,10 @@ mod tests {
             transform.matrix
         };
         assert_eq!(drawn(at(5.0, 10.0), at(5.0, -290.0), true), at(5.0, -140.0));
-        assert_eq!(drawn(at(5.0, 10.0), at(5.0, -290.0), false), at(5.0, -290.0));
+        assert_eq!(
+            drawn(at(5.0, 10.0), at(5.0, -290.0), false),
+            at(5.0, -290.0)
+        );
         // Anything moves this far, and nothing further than that, or sideways as well.
         assert_eq!(drawn(at(5.0, 10.0), at(5.0, -80.0), false), at(5.0, -35.0));
         assert_eq!(drawn(at(5.0, 10.0), at(5.0, -700.0), true), at(5.0, -700.0));
@@ -1530,7 +1630,12 @@ mod tests {
     #[test]
     fn more_is_drawn_around_the_stage_while_a_list_is_scrolled() {
         let px = Twips::from_pixels;
-        let stage = Rectangle { x_min: px(0.0), x_max: px(960.0), y_min: px(0.0), y_max: px(550.0) };
+        let stage = Rectangle {
+            x_min: px(0.0),
+            x_max: px(960.0),
+            y_min: px(0.0),
+            y_max: px(550.0),
+        };
         let grown = |x: f64, y: f64| Rectangle {
             x_min: px(-x),
             x_max: px(960.0 + x),
@@ -1574,7 +1679,10 @@ mod tests {
                 flags: swf::GlowFilterFlags::empty(),
             })
         };
-        assert_eq!(blend_filter(&glow(2.0, 0), &glow(6.0, 200), 0.5), Some(glow(4.0, 100)));
+        assert_eq!(
+            blend_filter(&glow(2.0, 0), &glow(6.0, 200), 0.5),
+            Some(glow(4.0, 100))
+        );
         let blur = Filter::BlurFilter(swf::BlurFilter {
             blur_x: Fixed16::from_f32(4.0),
             blur_y: Fixed16::from_f32(4.0),
@@ -1707,7 +1815,10 @@ mod tests {
             .windows(2)
             .map(|pair| i32::from(pair[1]) - i32::from(pair[0]))
             .collect();
-        assert!(steps.iter().all(|step| (600..=890).contains(step)), "{steps:?} {ends:?}");
+        assert!(
+            steps.iter().all(|step| (600..=890).contains(step)),
+            "{steps:?} {ends:?}"
+        );
         // And it's never ahead of its real ratio.
         assert!(ends.iter().all(|end| *end <= ratio));
     }
@@ -1728,7 +1839,10 @@ mod tests {
         // The move after the long interval is still drawn through its 3 frames.
         ratio += 745;
         let first = frame_of(&tracker, &rhythm, ratio);
-        assert!(first.0 <= ratio - 745 + 16 && first.1 < ratio - 400, "{first:?}");
+        assert!(
+            first.0 <= ratio - 745 + 16 && first.1 < ratio - 400,
+            "{first:?}"
+        );
         frame_of(&tracker, &rhythm, ratio);
         frame_of(&tracker, &rhythm, ratio);
         assert_eq!(frame_of(&tracker, &rhythm, ratio), (ratio, ratio));
@@ -1818,9 +1932,16 @@ mod tests {
         let second = Tracker::default();
         let shown: Vec<(u16, u16)> = (0..3).map(|_| frame_of(&second, &rhythm, 1490)).collect();
         assert!(shown[0].0 <= 16 && shown[0].1 < 700, "{shown:?}");
-        assert!(shown.windows(2).all(|pair| pair[0].1 <= pair[1].0 && pair[1].0 < pair[1].1));
+        assert!(
+            shown
+                .windows(2)
+                .all(|pair| pair[0].1 <= pair[1].0 && pair[1].0 < pair[1].1)
+        );
         let moved = frame_of(&second, &rhythm, 1490 + 2235);
-        assert!(moved.0.abs_diff(1490) <= 16 && moved.1 < 1490 + 1000, "{moved:?}");
+        assert!(
+            moved.0.abs_diff(1490) <= 16 && moved.1 < 1490 + 1000,
+            "{moved:?}"
+        );
 
         // One that comes on screen far from the start is drawn where it is; its first move a
         // few frames later (the others' rhythm still fresh) is drawn through the interval.
@@ -1858,7 +1979,10 @@ mod tests {
         // Once its rhythm is known (the third move, frame 9), it moves in every frame and
         // never backwards, one interval behind its real ratio.
         let held = &shown[9..];
-        assert!(held.windows(2).all(|pair| pair[0].1 <= pair[1].0 && pair[1].0 <= pair[1].1));
+        assert!(
+            held.windows(2)
+                .all(|pair| pair[0].1 <= pair[1].0 && pair[1].0 <= pair[1].1)
+        );
         let moves = held.windows(2).filter(|pair| pair[1].0 > pair[0].0).count();
         assert!(moves >= 7, "{held:?}");
         // Right after a move it's still near where it was, and reaches it by the next move.
@@ -1888,7 +2012,10 @@ mod tests {
 
     #[test]
     fn held_ratios_step_to_the_real_one() {
-        let between = |ratio| TweenRatio::Between { ratio, previous: 3235 };
+        let between = |ratio| TweenRatio::Between {
+            ratio,
+            previous: 3235,
+        };
         // (1000 -> 3235 in 3 steps; rounded to 16.)
         assert_eq!(held_ratio(1000, 3235, 0.0, 3), between(1008));
         assert_eq!(held_ratio(1000, 3235, 0.4, 3), between(1744));

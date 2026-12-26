@@ -49,7 +49,11 @@ impl ArenaSlice {
         if data.len() as u64 == size {
             view.copy_from_slice(data);
         } else {
-            write_padded(view.slice(..), (self.data_start - self.range.start) as usize, data);
+            write_padded(
+                view.slice(..),
+                (self.data_start - self.range.start) as usize,
+                data,
+            );
         }
     }
 }
@@ -160,9 +164,13 @@ impl ArenaInner {
         }
         // No other allocation (including a deferred one) still uses this chunk.
         // Avoid growing the free list of a buffer we are about to drop.
-        if chunk.dedicated || self.chunks.iter().enumerate().any(|(i, c)| {
-            i != chunk_index && c.as_ref().is_some_and(|c| !c.dedicated)
-        }) {
+        if chunk.dedicated
+            || self
+                .chunks
+                .iter()
+                .enumerate()
+                .any(|(i, c)| i != chunk_index && c.as_ref().is_some_and(|c| !c.dedicated))
+        {
             self.chunks[chunk_index] = None;
         } else {
             let chunk = self.chunks[chunk_index].as_mut().expect("shared chunk");
@@ -282,9 +290,15 @@ impl BufferArena {
         limit: u64,
     ) -> Result<(ArenaSlice, ArenaSlice, bool), ArenaOutOfMemory> {
         let v = self
-            .reserve(device, vertices.len(), crate::surface::commands::VERTEX_BASE_MULTIPLE)?
+            .reserve(
+                device,
+                vertices.len(),
+                crate::surface::commands::VERTEX_BASE_MULTIPLE,
+            )?
             .expect("nonempty vertices");
-        let i = self.reserve(device, indices.len(), 1)?.expect("nonempty indices");
+        let i = self
+            .reserve(device, indices.len(), 1)?
+            .expect("nonempty indices");
         if let Some(size) = adjacent_size(&v.range, &i.range, v.chunk == i.chunk, limit) {
             let mut view = belt.write_buffer(encoder, &v.buffer, v.range.start, size);
             write_geometry(
@@ -377,7 +391,10 @@ impl BufferArena {
                 .live
                 .range((chunk_index, 0)..(chunk_index, start + size))
                 .any(|(&(_, s), &e)| s < start + size && start < e);
-            assert!(!overlap, "arena: overlapping allocation at {chunk_index}:{start}+{size}");
+            assert!(
+                !overlap,
+                "arena: overlapping allocation at {chunk_index}:{start}+{size}"
+            );
             inner.live.insert((chunk_index, start), start + size);
         }
         let buffer = inner.chunks[chunk_index]
@@ -447,7 +464,13 @@ mod tests {
             }
             assert!(expected.front().is_none_or(|(due, _)| *due > frame + 1));
             pending.recycle(ready);
-            assert!(pending.slots.iter().filter(|slot| slot.is_empty()).all(|s| s.capacity() <= 256));
+            assert!(
+                pending
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.is_empty())
+                    .all(|s| s.capacity() <= 256)
+            );
         }
         assert!(expected.is_empty());
     }

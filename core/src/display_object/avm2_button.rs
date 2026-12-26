@@ -325,7 +325,10 @@ impl<'gc> Avm2Button<'gc> {
         if special_order {
             super::settle::script_action();
         }
-        super::settle::walk_children(self.all_state_children(special_order), super::settle::SCRIPTS)
+        super::settle::walk_children(
+            self.all_state_children(special_order),
+            super::settle::SCRIPTS,
+        )
     }
 
     /// Get the display object that represents a particular button state.
@@ -348,7 +351,9 @@ impl<'gc> Avm2Button<'gc> {
         }
         for state in self.all_state_children(false) {
             match state {
-                DisplayObject::Graphic(_) | DisplayObject::MorphShape(_) | DisplayObject::Text(_)
+                DisplayObject::Graphic(_)
+                | DisplayObject::MorphShape(_)
+                | DisplayObject::Text(_)
                     if state.object2().is_some() => {}
                 DisplayObject::MovieClip(clip)
                     if clip.id() == 0 && clip.is_settled() && clip.base().settled.watch() => {}
@@ -989,7 +994,10 @@ mod tests {
             assert!(clip.parent().is_none());
             first.construct_frame(context);
             first.run_frame_scripts(context);
-            assert_eq!(clip.is_settled(), std::env::var_os("RUFFLE_NO_SETTLE").is_none());
+            assert_eq!(
+                clip.is_settled(),
+                std::env::var_os("RUFFLE_NO_SETTLE").is_none()
+            );
             let skip = clip.is_settled() && !settle::lean_verify();
             assert_eq!(second.script_states().count(), if skip { 0 } else { 1 });
 

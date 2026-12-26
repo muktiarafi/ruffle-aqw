@@ -99,9 +99,8 @@ impl Pipelines {
         blend: ComplexBlend,
     ) -> &ShapePipeline {
         self.complex_blends_page[blend].get_or_init(|| {
-            let _timer = crate::perf_counters::timers::Scoped::new(
-                crate::perf_counters::timers::PIPELINE,
-            );
+            let _timer =
+                crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
             let layouts = &descriptors.bind_layouts;
             create_shape_pipeline(
                 &format!("Complex Blend from a page: {blend:?}"),
@@ -128,9 +127,8 @@ impl Pipelines {
     /// tile. (Only where `BindLayouts::piles` is.)
     pub fn pile(&self, descriptors: &crate::Descriptors) -> &ShapePipeline {
         self.pile.get_or_init(|| {
-            let _timer = crate::perf_counters::timers::Scoped::new(
-                crate::perf_counters::timers::PIPELINE,
-            );
+            let _timer =
+                crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
             let layouts = &descriptors.bind_layouts;
             let (layout, pages) = layouts.piles.as_ref().expect("no piles on this device");
             let source = format!(
@@ -155,7 +153,11 @@ impl Pipelines {
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &vertex_attr_array![0 => Uint32x2],
                 })],
-                &[Some(&layouts.globals), Some(&layouts.transforms), Some(layout)],
+                &[
+                    Some(&layouts.globals),
+                    Some(&layouts.transforms),
+                    Some(layout),
+                ],
                 BlendState::REPLACE,
                 0,
                 PrimitiveTopology::TriangleList,

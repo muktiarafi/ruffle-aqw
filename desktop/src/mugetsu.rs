@@ -135,7 +135,12 @@ pub fn dx12_starting() -> bool {
 /// When the driver file was last changed (installed), as seconds since 1970.
 fn modified_secs(file: &Path) -> Option<u64> {
     let modified = std::fs::metadata(file).ok()?.modified().ok()?;
-    Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
 }
 
 /// Remembers that the Vulkan driver crashed in `module` (full path of the crashed file).
@@ -342,28 +347,54 @@ pub enum Setting {
 /// message boxes from background threads, which could open behind the game.
 pub enum Notice {
     /// `package`: what can be put in place with a click (see `update`).
-    UpdateAvailable { latest: String, current: String, package: Option<crate::update::Package> },
+    UpdateAvailable {
+        latest: String,
+        current: String,
+        package: Option<crate::update::Package>,
+    },
     /// That is done: the new version runs from the next start on.
-    Updated { version: String },
-    UpdateFailed { version: String },
+    Updated {
+        version: String,
+    },
+    UpdateFailed {
+        version: String,
+    },
     /// The version picked in the menu couldn't be put back in place.
-    GoBackFailed { version: String },
+    GoBackFailed {
+        version: String,
+    },
     /// Running on `chosen` (built-in graphics) although the PC has `dedicated`.
-    BuiltInGraphics { chosen: String, dedicated: String },
+    BuiltInGraphics {
+        chosen: String,
+        dedicated: String,
+    },
     /// Slow on the built-in graphics `chip` at AQW's Quality `quality` (High or Medium).
-    QualityLow { chip: String, quality: &'static str },
+    QualityLow {
+        chip: String,
+        quality: &'static str,
+    },
     /// Still slow on the built-in graphics `chip` at Quality Low: Performance mode at
     /// `level` is offered (see `performance_offer_tick`).
-    PerformanceMode { chip: String, level: Performance },
+    PerformanceMode {
+        chip: String,
+        level: Performance,
+    },
     /// This PC is fast enough for frame interpolation, which is off (see
     /// `offer_interpolation`). `restarts`: whether turning it on starts Mugetsu again.
     #[cfg_attr(not(windows), allow(dead_code))]
-    Interpolation { restarts: bool },
+    Interpolation {
+        restarts: bool,
+    },
     /// Mugetsu started again after the graphics driver was reset (see `graphics_reset`);
     /// `now_with`: the graphics API it changed to because of that.
-    GraphicsReset { now_with: Option<&'static str> },
+    GraphicsReset {
+        now_with: Option<&'static str>,
+    },
     /// Vulkan isn't available, so `name` is used; `slower` unless that's DirectX 12.
-    VulkanUnavailable { name: &'static str, slower: bool },
+    VulkanUnavailable {
+        name: &'static str,
+        slower: bool,
+    },
 }
 
 /// Opens Windows' per-program graphics settings (the built-in graphics notice's button).
@@ -544,9 +575,11 @@ static MEMORY_LIMIT_MB: AtomicU32 = AtomicU32::new(0);
 
 /// Reads the saved limit. (`RUFFLE_TEST_MEMORY_LIMIT_MB=<n>`, testing: instead of it.)
 pub fn load_memory_limit() {
-    let saved = std::env::var("RUFFLE_TEST_MEMORY_LIMIT_MB").ok().or_else(|| {
-        config_dir().and_then(|dir| std::fs::read_to_string(dir.join(MEMORY_LIMIT_FILE)).ok())
-    });
+    let saved = std::env::var("RUFFLE_TEST_MEMORY_LIMIT_MB")
+        .ok()
+        .or_else(|| {
+            config_dir().and_then(|dir| std::fs::read_to_string(dir.join(MEMORY_LIMIT_FILE)).ok())
+        });
     let mb = saved
         .and_then(|text| text.trim().parse::<u32>().ok())
         .unwrap_or(0);
@@ -717,7 +750,9 @@ pub fn load_performance() {
     let saved = std::env::var("RUFFLE_TEST_PERFORMANCE").ok().or_else(|| {
         config_dir().and_then(|dir| std::fs::read_to_string(dir.join(PERFORMANCE_FILE)).ok())
     });
-    let level = saved.as_deref().map_or(Performance::Off, Performance::from_saved);
+    let level = saved
+        .as_deref()
+        .map_or(Performance::Off, Performance::from_saved);
     PERFORMANCE.store(level as u8, Ordering::Relaxed);
 }
 
@@ -790,8 +825,10 @@ pub fn set_show_fps(on: bool) {
     let path = dir.join(SHOW_FPS_FILE);
     if on {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(path, "on
-");
+        let _ = std::fs::write(
+            path, "on
+",
+        );
     } else {
         let _ = std::fs::remove_file(path);
     }
@@ -850,7 +887,10 @@ impl FpsLimit {
 pub fn load_pacing() {
     let dir = config_dir();
     let test = std::env::var_os("RUFFLE_TEST_UNCAPPED").is_some();
-    let on = test || dir.as_ref().is_some_and(|dir| dir.join(UNCAPPED_FILE).exists());
+    let on = test
+        || dir
+            .as_ref()
+            .is_some_and(|dir| dir.join(UNCAPPED_FILE).exists());
     UNCAPPED.store(on, Ordering::Relaxed);
     let limit = std::env::var("RUFFLE_TEST_FPS_LIMIT")
         .ok()
@@ -1022,7 +1062,8 @@ fn preferred_adapter(low_power: bool) -> Option<(u32, String)> {
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
         for index in 0.. {
-            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(index, preference).ok()?;
+            let adapter: IDXGIAdapter1 =
+                factory.EnumAdapterByGpuPreference(index, preference).ok()?;
             let desc = adapter.GetDesc1().ok()?;
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 continue;
@@ -1101,7 +1142,11 @@ const DEFAULT_ON: [(&str, &str, &str); 12] = [
     // Not a speed-up: small snapshots the game takes of its own art (the darkened skill and
     // aura icons while they cool down) get a copy at the window's scale and are shown from
     // it (see core's `bitmap_data::Sharp`). About 4 small draws a second in a fight.
-    ("sharp-snapshots", "RUFFLE_SHARP_SNAPSHOTS", "no-sharp-snapshots"),
+    (
+        "sharp-snapshots",
+        "RUFFLE_SHARP_SNAPSHOTS",
+        "no-sharp-snapshots",
+    ),
     // Not a speed-up either: clips of the players' gear that the game puts on the stage
     // between two frames run their first frame scripts before the next picture, not in the
     // next frame (see core's `frame_lifecycle::early_scripts`). Without it colour-custom
@@ -1118,7 +1163,11 @@ const DEFAULT_ON: [(&str, &str, &str); 12] = [
     // for Flash's limits there, but not on a 1080p screen, is drawn smaller and stretched back
     // instead of losing its filters (see core's `cache_reduction`): /sevencircleswar keeps its
     // colours on a 4K screen. Up to 1080p nothing changes.
-    ("cache-reduction", "RUFFLE_CACHE_REDUCTION", "no-cache-reduction"),
+    (
+        "cache-reduction",
+        "RUFFLE_CACHE_REDUCTION",
+        "no-cache-reduction",
+    ),
     // Memory, not speed: a shape's parsed outline is dropped when nothing has asked for it for
     // about 15 seconds and read again from the file's data when a new size or a hit test
     // needs it (see core's `shared_shapes::LazyShape`): the outlines were a third of the heap
@@ -1476,9 +1525,7 @@ pub fn low_quality_tick(
         StageQuality::Medium => "Medium",
         _ => "High",
     };
-    tracing::info!(
-        "Suggesting Quality Low: {drawn_fps:.1} FPS drawn on {chip} at {quality_name}"
-    );
+    tracing::info!("Suggesting Quality Low: {drawn_fps:.1} FPS drawn on {chip} at {quality_name}");
     let _ = events.send_event(crate::custom_event::RuffleEvent::MugetsuNotice(
         Notice::QualityLow {
             chip,
@@ -1742,10 +1789,11 @@ pub fn check_gpu_choice(
                 backends,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
-            let Some(dedicated) = futures::executor::block_on(instance.enumerate_adapters(backends))
-                .into_iter()
-                .map(|adapter| adapter.get_info())
-                .find(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
+            let Some(dedicated) =
+                futures::executor::block_on(instance.enumerate_adapters(backends))
+                    .into_iter()
+                    .map(|adapter| adapter.get_info())
+                    .find(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
             else {
                 return;
             };
@@ -1792,7 +1840,10 @@ pub fn spawn_update_check(
     let _ = std::thread::Builder::new()
         .name("update check".to_string())
         .spawn(move || {
-            let crate::update::Release { version: latest, package } = match crate::update::latest_release() {
+            let crate::update::Release {
+                version: latest,
+                package,
+            } = match crate::update::latest_release() {
                 Ok(latest) => latest,
                 Err(error) => {
                     tracing::info!("Update check failed: {error}");
@@ -1818,7 +1869,11 @@ pub fn spawn_update_check(
             // Asked in the game window (see `gui::prompt`): a message box from this thread
             // could open behind it.
             let _ = events.send_event(crate::custom_event::RuffleEvent::MugetsuNotice(
-                Notice::UpdateAvailable { latest, current, package },
+                Notice::UpdateAvailable {
+                    latest,
+                    current,
+                    package,
+                },
             ));
         });
 }
@@ -1890,13 +1945,25 @@ mod tests {
         assert!(fast.enough_for_interpolation());
         for slow in [
             // Built-in graphics, whatever memory they list.
-            PcSpeed { dedicated: false, ..fast },
+            PcSpeed {
+                dedicated: false,
+                ..fast
+            },
             // A thin laptop's MX150.
-            PcSpeed { card_mb: 1_993, ..fast },
+            PcSpeed {
+                card_mb: 1_993,
+                ..fast
+            },
             PcSpeed { threads: 4, ..fast },
             // A TV at 30 Hz shows none of the pictures in between.
-            PcSpeed { refresh_hz: 30.0, ..fast },
-            PcSpeed { on_battery: true, ..fast },
+            PcSpeed {
+                refresh_hz: 30.0,
+                ..fast
+            },
+            PcSpeed {
+                on_battery: true,
+                ..fast
+            },
         ] {
             assert!(!slow.enough_for_interpolation(), "{slow:?}");
         }

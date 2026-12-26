@@ -267,7 +267,11 @@ impl Planner<'_> {
                         *state += 1;
                         let pass = state.div_ceil(2);
                         self.top = self.top.max(pass);
-                        self.spots.push(Spot { tile: tile as u32, pass, first: new });
+                        self.spots.push(Spot {
+                            tile: tile as u32,
+                            pass,
+                            first: new,
+                        });
                     } else {
                         self.plan.links[*link as usize].next = new;
                     }
@@ -285,7 +289,11 @@ impl Planner<'_> {
     }
 
     fn draw(&mut self, start: u32, end: u32, area: Area) {
-        let pass = if self.top == 0 { 0 } else { self.grid.draw(area) };
+        let pass = if self.top == 0 {
+            0
+        } else {
+            self.grid.draw(area)
+        };
         self.draws.push((pass, start, end));
     }
 
@@ -352,7 +360,10 @@ impl Planner<'_> {
         }
 
         let columns = self.grid.columns;
-        let cells = (columns.div_ceil(1 << CELL_SHIFT), self.grid.rows.div_ceil(1 << CELL_SHIFT));
+        let cells = (
+            columns.div_ceil(1 << CELL_SHIFT),
+            self.grid.rows.div_ceil(1 << CELL_SHIFT),
+        );
         let mut covered = vec![false; cells.0 * cells.1];
         for pass in 0..passes {
             let range = spots_before[pass] as usize..spots_before[pass + 1] as usize;
@@ -374,9 +385,11 @@ impl Planner<'_> {
                 });
             }
             let range = draws_before[pass] as usize..draws_before[pass + 1] as usize;
-            self.plan
-                .ops
-                .extend(draws[range].iter().map(|&(start, end)| Op::Draw { start, end }));
+            self.plan.ops.extend(
+                draws[range]
+                    .iter()
+                    .map(|&(start, end)| Op::Draw { start, end }),
+            );
         }
         self.draws.clear();
         self.spots.clear();
@@ -418,7 +431,12 @@ fn rectangles(covered: &[bool], columns: usize, copies: &mut Vec<Area>) {
             });
             match above {
                 Some(above) => {
-                    *above = Area { x0: above.x0.min(x0), y0: above.y0, x1: above.x1.max(x1), y1 };
+                    *above = Area {
+                        x0: above.x0.min(x0),
+                        y0: above.y0,
+                        x1: above.x1.max(x1),
+                        y1,
+                    };
                 }
                 None => copies.push(Area { x0, y0, x1, y1 }),
             }
@@ -432,7 +450,12 @@ pub(super) fn plan(parts: &[(u32, Part)], width: u32, height: u32) -> Option<Pla
     if parts.len() >= MOST_PARTS {
         return None;
     }
-    let Kept { mut grid, mut plan, mut draws, mut spots } = KEPT.take();
+    let Kept {
+        mut grid,
+        mut plan,
+        mut draws,
+        mut spots,
+    } = KEPT.take();
     grid.reset(width, height);
     plan.ops.clear();
     plan.groups.clear();
@@ -466,7 +489,13 @@ pub(super) fn plan(parts: &[(u32, Part)], width: u32, height: u32) -> Option<Pla
     let mut run_clip = None;
     for (number, &(index, part)) in parts.iter().enumerate() {
         match part {
-            Part::Draw { end, area, whole, group, clip } if group && planner.top != 0 => {
+            Part::Draw {
+                end,
+                area,
+                whole,
+                group,
+                clip,
+            } if group && planner.top != 0 => {
                 if area.is_empty() {
                     // (It draws nothing: it needn't be anywhere.)
                     if planner.run.is_empty() {
@@ -483,7 +512,8 @@ pub(super) fn plan(parts: &[(u32, Part)], width: u32, height: u32) -> Option<Pla
                     planner.end_run();
                 }
                 run_clip = clip;
-                let side = (whole.x1.saturating_sub(whole.x0)).max(whole.y1.saturating_sub(whole.y0));
+                let side =
+                    (whole.x1.saturating_sub(whole.x0)).max(whole.y1.saturating_sub(whole.y0));
                 if side > GROUP_SIDE {
                     planner.draw(index, end, area);
                     continue;
@@ -519,8 +549,19 @@ pub(super) fn plan(parts: &[(u32, Part)], width: u32, height: u32) -> Option<Pla
     }
     planner.end_run();
     planner.emit();
-    let Planner { grid, plan, draws, spots, .. } = planner;
-    KEPT.set(Kept { grid, plan: Plan::default(), draws, spots });
+    let Planner {
+        grid,
+        plan,
+        draws,
+        spots,
+        ..
+    } = planner;
+    KEPT.set(Kept {
+        grid,
+        plan: Plan::default(),
+        draws,
+        spots,
+    });
     Some(plan)
 }
 
@@ -545,7 +586,12 @@ impl LayerData {
         }
         let both = |x: i32, y: i32, shift: u32| x as u32 | (y as u32) << shift;
         let in_page = both(x0 + self.to_page[0], y0 + self.to_page[1], 12);
-        [both(x0, y0, 16), both(x1, y1, 16), in_page | self.page << 24, self.mode]
+        [
+            both(x0, y0, 16),
+            both(x1, y1, 16),
+            in_page | self.page << 24,
+            self.mode,
+        ]
     }
 }
 
@@ -573,12 +619,14 @@ impl Buffers {
                     2 => wgpu::BufferUsages::VERTEX,
                     _ => wgpu::BufferUsages::STORAGE,
                 };
-                self.0[which].insert(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Pile of blends"),
-                    size: size.next_power_of_two().max(16 * 1024),
-                    usage: usage | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })).clone()
+                self.0[which]
+                    .insert(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Pile of blends"),
+                        size: size.next_power_of_two().max(16 * 1024),
+                        usage: usage | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }))
+                    .clone()
             }
         };
         if let Some(size) = wgpu::BufferSize::new(size) {
@@ -613,7 +661,9 @@ pub(crate) fn page_count(limits: &wgpu::Limits) -> u32 {
 pub(super) fn pages_to_use(room: u32) -> u32 {
     static FEWER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let fewer = FEWER.get_or_init(|| {
-        std::env::var("RUFFLE_TEST_PILE_PAGES").ok().and_then(|pages| pages.parse().ok())
+        std::env::var("RUFFLE_TEST_PILE_PAGES")
+            .ok()
+            .and_then(|pages| pages.parse().ok())
     });
     fewer.map_or(room, |fewer| room.min(fewer.max(1)))
 }
@@ -707,7 +757,10 @@ pub(super) fn gather(layers: &mut [LayerData], pages: usize, room: usize) -> Gat
         let [x0, y0, ..] = layer.rect;
         gathered.moves.push(Move {
             page: layer.page as usize,
-            from: ((x0 + layer.to_page[0]) as u32, (y0 + layer.to_page[1]) as u32),
+            from: (
+                (x0 + layer.to_page[0]) as u32,
+                (y0 + layer.to_page[1]) as u32,
+            ),
             new_page,
             to,
             size: size(layer),
@@ -753,7 +806,10 @@ pub(crate) fn shader_source(pages: u32) -> String {
             "@group(2) @binding({}) var page_{page}: texture_2d<f32>;",
             page + 3
         );
-        let _ = writeln!(cases, "        case {page}u: {{ return textureLoad(page_{page}, at, 0); }}");
+        let _ = writeln!(
+            cases,
+            "        case {page}u: {{ return textureLoad(page_{page}, at, 0); }}"
+        );
     }
     source = source.replacen("// PAGES", &textures, 1);
     source.replacen("// CASES", &cases, 1)
@@ -786,7 +842,10 @@ mod tests {
             let before = layers.clone();
             let gathered = gather(&mut layers, pages, room);
             let stay: Vec<usize> = (0..pages).filter(|&page| gathered.kept[page]).collect();
-            assert!(stay.len() + gathered.new_pages <= room, "{pages} pages in {room}");
+            assert!(
+                stay.len() + gathered.new_pages <= room,
+                "{pages} pages in {room}"
+            );
             for (now, was) in layers.iter().zip(&before) {
                 assert_eq!((now.rect, now.mode), (was.rect, was.mode));
                 if was.packed()[..2] == [0, 0] {
@@ -820,7 +879,13 @@ mod tests {
     }
 
     fn draw(area: Area) -> Part {
-        Part::Draw { end: 0, area, whole: area, group: true, clip: None }
+        Part::Draw {
+            end: 0,
+            area,
+            whole: area,
+            group: true,
+            clip: None,
+        }
     }
 
     /// What every tile shows after a plan: the parts drawn there, in order.
@@ -833,7 +898,12 @@ mod tests {
         let mut shown = vec![Vec::new(); columns * rows];
         let area_of = |index: u32| match parts[index as usize].1 {
             Part::Draw { area, .. } | Part::Layer { area, .. } => area,
-            Part::Fixed { .. } => Area { x0: 0, y0: 0, x1: width, y1: height },
+            Part::Fixed { .. } => Area {
+                x0: 0,
+                y0: 0,
+                x1: width,
+                y1: height,
+            },
         };
         for op in &plan.ops {
             match op {
@@ -863,13 +933,16 @@ mod tests {
                         }
                         // (Only the last link has room left, at its end.)
                         let count = layers.iter().position(|&l| l == 0).unwrap_or(layers.len());
-                        assert!(layers[count..].iter().all(|&l| l == 0) && layers.len() - count < 4);
+                        assert!(
+                            layers[count..].iter().all(|&l| l == 0) && layers.len() - count < 4
+                        );
                         for &layer in &layers[..count] {
                             let command = plan.layers[layer as usize];
                             match plan.groups.iter().find(|g| g.start == command) {
                                 Some(group) => {
                                     for index in group.start..=group.end {
-                                        if grid.tiles(area_of(index)).any(|row| row.contains(&tile)) {
+                                        if grid.tiles(area_of(index)).any(|row| row.contains(&tile))
+                                        {
                                             shown[tile].push(index);
                                         }
                                     }
@@ -885,7 +958,10 @@ mod tests {
     }
 
     fn piles(plan: &Plan) -> usize {
-        plan.ops.iter().filter(|op| matches!(op, Op::Pile { .. })).count()
+        plan.ops
+            .iter()
+            .filter(|op| matches!(op, Op::Pile { .. }))
+            .count()
     }
 
     /// What every tile must show: everything that touches it, in the order of the list.
@@ -897,7 +973,12 @@ mod tests {
         for &(index, part) in parts {
             let area = match part {
                 Part::Draw { area, .. } | Part::Layer { area, .. } => area,
-                Part::Fixed { .. } => Area { x0: 0, y0: 0, x1: width, y1: height },
+                Part::Fixed { .. } => Area {
+                    x0: 0,
+                    y0: 0,
+                    x1: width,
+                    y1: height,
+                },
             };
             for row in grid.tiles(area) {
                 row.for_each(|tile| expected[tile].push(index));
@@ -913,13 +994,26 @@ mod tests {
             .enumerate()
             .map(|(index, part)| {
                 let index = index as u32;
-                (index, match part {
-                    Part::Draw { area, whole, group, clip, .. } => {
-                        Part::Draw { end: index, area, whole, group, clip }
-                    }
-                    Part::Fixed { .. } => Part::Fixed { end: index },
-                    layer => layer,
-                })
+                (
+                    index,
+                    match part {
+                        Part::Draw {
+                            area,
+                            whole,
+                            group,
+                            clip,
+                            ..
+                        } => Part::Draw {
+                            end: index,
+                            area,
+                            whole,
+                            group,
+                            clip,
+                        },
+                        Part::Fixed { .. } => Part::Fixed { end: index },
+                        layer => layer,
+                    },
+                )
             })
             .collect()
     }
@@ -927,7 +1021,10 @@ mod tests {
     #[test]
     fn a_pile_with_shapes_between_is_one_pass() {
         let here = area(40, 40, 100, 100);
-        let blend = Part::Layer { area: here, reads: true };
+        let blend = Part::Layer {
+            area: here,
+            reads: true,
+        };
         let parts = numbered([
             draw(here),
             blend,
@@ -935,7 +1032,10 @@ mod tests {
             draw(here),
             draw(area(50, 50, 70, 70)),
             blend,
-            Part::Layer { area: here, reads: false },
+            Part::Layer {
+                area: here,
+                reads: false,
+            },
             blend,
             draw(here),
         ]);
@@ -950,16 +1050,32 @@ mod tests {
     #[test]
     fn what_cannot_be_a_layer_splits_the_pile() {
         let here = area(40, 40, 100, 100);
-        let blend = Part::Layer { area: here, reads: true };
-        let solid = Part::Draw { end: 0, area: here, whole: here, group: false, clip: None };
-        let plan = check(&numbered([blend, solid, blend, Part::Fixed { end: 0 }, blend]), 200, 200);
+        let blend = Part::Layer {
+            area: here,
+            reads: true,
+        };
+        let solid = Part::Draw {
+            end: 0,
+            area: here,
+            whole: here,
+            group: false,
+            clip: None,
+        };
+        let plan = check(
+            &numbered([blend, solid, blend, Part::Fixed { end: 0 }, blend]),
+            200,
+            200,
+        );
         assert_eq!(piles(&plan), 3);
     }
 
     #[test]
     fn groups_have_one_clip() {
         let here = area(40, 40, 100, 100);
-        let blend = Part::Layer { area: here, reads: true };
+        let blend = Part::Layer {
+            area: here,
+            reads: true,
+        };
         let clipped = |x| Part::Draw {
             end: 0,
             area: here,
@@ -967,7 +1083,11 @@ mod tests {
             group: true,
             clip: Some(area(x, 0, 200, 200)),
         };
-        let plan = check(&numbered([blend, clipped(0), clipped(0), clipped(8), blend]), 200, 200);
+        let plan = check(
+            &numbered([blend, clipped(0), clipped(0), clipped(8), blend]),
+            200,
+            200,
+        );
         assert_eq!(plan.groups.len(), 2);
         assert_eq!(piles(&plan), 1);
     }
@@ -985,13 +1105,30 @@ mod tests {
             let count = 1 + next(120);
             let parts = numbered((0..count).map(|_| {
                 let (x, y) = (next(width), next(height));
-                let here = area(x, y, (x + next(150)).min(width), (y + next(150)).min(height));
+                let here = area(
+                    x,
+                    y,
+                    (x + next(150)).min(width),
+                    (y + next(150)).min(height),
+                );
                 match next(20) {
                     0..8 => draw(here),
-                    8 => Part::Draw { end: 0, area: here, whole: here, group: false, clip: None },
-                    9..12 => Part::Layer { area: here, reads: false },
+                    8 => Part::Draw {
+                        end: 0,
+                        area: here,
+                        whole: here,
+                        group: false,
+                        clip: None,
+                    },
+                    9..12 => Part::Layer {
+                        area: here,
+                        reads: false,
+                    },
                     12 if round % 4 == 0 => Part::Fixed { end: 0 },
-                    _ => Part::Layer { area: here, reads: true },
+                    _ => Part::Layer {
+                        area: here,
+                        reads: true,
+                    },
                 }
             }));
             check(&parts, width, height);
@@ -1002,9 +1139,18 @@ mod tests {
     #[test]
     fn more_passes_than_there_are_states() {
         let here = area(0, 0, 60, 60);
-        let solid = Part::Draw { end: 0, area: here, whole: here, group: false, clip: None };
+        let solid = Part::Draw {
+            end: 0,
+            area: here,
+            whole: here,
+            group: false,
+            clip: None,
+        };
         let parts = numbered((0..700).map(|i| match i % 2 {
-            0 => Part::Layer { area: here, reads: true },
+            0 => Part::Layer {
+                area: here,
+                reads: true,
+            },
             _ => solid,
         }));
         assert_eq!(piles(&check(&parts, 100, 100)), 350);

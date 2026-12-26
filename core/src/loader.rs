@@ -115,7 +115,10 @@ fn preload_timing_preserves_completion_and_invokes_once() {
             preload: None,
         };
         assert_eq!(InitialSwfLoad::measure_preload(None, &mut run), finished);
-        assert_eq!(InitialSwfLoad::measure_preload(Some(&mut trace), run), finished);
+        assert_eq!(
+            InitialSwfLoad::measure_preload(Some(&mut trace), run),
+            finished
+        );
         assert_eq!(trace.preload.unwrap().2, finished);
         assert_eq!(calls, 2);
     }
@@ -142,7 +145,10 @@ fn map_marker_ignores_queries_and_unrelated_files() {
     assert_eq!(map_swf_filename(url), Some("Town-UltraAlteon.SWF"));
     assert_eq!(map_swf_filename("/items/town-other.swf"), None);
     assert_eq!(map_swf_filename("/maps/x"), None);
-    assert_eq!(map_swf_filename("/maps/file.swf?name=/maps/town-other.swf"), None);
+    assert_eq!(
+        map_swf_filename("/maps/file.swf?name=/maps/town-other.swf"),
+        None
+    );
 }
 
 /// The depth of AVM1 movies that AVM2 loads.

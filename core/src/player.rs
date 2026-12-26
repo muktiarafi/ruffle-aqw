@@ -1125,7 +1125,10 @@ impl Player {
     pub fn aqw_memory_report(&mut self) -> String {
         let gc_objects = self.gc_arena.borrow().metrics().total_gc_count();
         let ((movies, urls, total, distinct), freed) = self.mutate_with_update_context(|context| {
-            (context.library.movie_data_stats(), context.library.freed_movie_count())
+            (
+                context.library.movie_data_stats(),
+                context.library.freed_movie_count(),
+            )
         });
         let (parsed, shared) = crate::display_object::graphic::shared_shapes::counts();
         let (parses_dropped, parses_read_again, parses_in_frame, parses_held, parses_picked) =
@@ -1762,7 +1765,8 @@ impl Player {
             }
 
             let new_position;
-            (new_position, drag_object.last_mouse_position) = drag_object.with_mouse(mouse_position);
+            (new_position, drag_object.last_mouse_position) =
+                drag_object.with_mouse(mouse_position);
             drag_object.placed = Some(new_position);
 
             // TODO: Introduce `DisplayObject::set_position()`?
@@ -2431,8 +2435,7 @@ impl Player {
 
             // AQW build: shapes this frame draws for the first time are tessellated together,
             // in parallel, once the frame's commands are built (see `deferred_shapes`).
-            let deferred_shapes =
-                crate::display_object::graphic::deferred_shapes::Scope::begin();
+            let deferred_shapes = crate::display_object::graphic::deferred_shapes::Scope::begin();
 
             if let Some(program) = program {
                 gc_root
@@ -2963,7 +2966,10 @@ impl Player {
             Self::finish_gc_cycle(&mut self.gc_arena.borrow_mut());
         }
         let freed = self.mutate_with_update_context(|context| context.library.freed_movie_count());
-        (freed - freed_before, started.elapsed().as_secs_f64() * 1000.0)
+        (
+            freed - freed_before,
+            started.elapsed().as_secs_f64() * 1000.0,
+        )
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -3823,7 +3829,10 @@ impl<'gc> DragObject<'gc> {
 
         if self.lock_center {
             let new_position = global_to_local_matrix * mouse_position;
-            (self.constraint.clamp(new_position), self.last_mouse_position)
+            (
+                self.constraint.clamp(new_position),
+                self.last_mouse_position,
+            )
         } else {
             let position = self.position();
             let mouse_delta = mouse_position - self.last_mouse_position;
@@ -3843,7 +3852,10 @@ impl<'gc> DragObject<'gc> {
     /// AQW build: what is dragged, and where the mouse at `mouse_position` takes it. (Nothing if
     /// a script moves it as well, to keep it on the stage for example: where it's going isn't
     /// known then.)
-    fn at_mouse(&self, mouse_position: Point<Twips>) -> Option<crate::avm2::hand_drags::Drawn<'gc>> {
+    fn at_mouse(
+        &self,
+        mouse_position: Point<Twips>,
+    ) -> Option<crate::avm2::hand_drags::Drawn<'gc>> {
         let ours = self.placed.is_none_or(|placed| placed == self.position());
         ours.then(|| {
             let (at, _) = self.with_mouse(mouse_position);
@@ -3856,10 +3868,14 @@ impl<'gc> DragObject<'gc> {
 /// mouse, that is where each says (see `interp::Follow`). Returns whether that has just begun.
 fn draw_at_mouse(dragged: &[crate::avm2::hand_drags::Drawn<'_>]) -> bool {
     use crate::display_object::{interp, replay};
-    let bases: smallvec::SmallVec<[_; interp::FOLLOWERS]> =
-        dragged.iter().map(|(object, at)| (object.base(), *at)).collect();
-    let trackers: smallvec::SmallVec<[_; interp::FOLLOWERS]> =
-        bases.iter().map(|(base, at)| (base.interp_tracker(), *at)).collect();
+    let bases: smallvec::SmallVec<[_; interp::FOLLOWERS]> = dragged
+        .iter()
+        .map(|(object, at)| (object.base(), *at))
+        .collect();
+    let trackers: smallvec::SmallVec<[_; interp::FOLLOWERS]> = bases
+        .iter()
+        .map(|(base, at)| (base.interp_tracker(), *at))
+        .collect();
     let began = interp::follow(&trackers);
     if began {
         // (The last recording has it as something that doesn't follow the mouse.)
@@ -4099,7 +4115,11 @@ pub fn gc_finalize_micros(reset: bool) -> (u64, u64, u64) {
     } else {
         FINALIZE_MICROS[0].load(Relaxed)
     };
-    (longest, FINALIZE_MICROS[1].load(Relaxed), FINALIZE_MICROS[2].load(Relaxed))
+    (
+        longest,
+        FINALIZE_MICROS[1].load(Relaxed),
+        FINALIZE_MICROS[2].load(Relaxed),
+    )
 }
 
 /// AQW build: target seconds per full GC cycle (`RUFFLE_GC_CYCLE_SECONDS`, default 10; 0 = stock
@@ -4180,11 +4200,23 @@ fn aqw_log_press<'gc>(context: &mut UpdateContext<'gc>) {
         let name = object.name().map(|n| n.to_string()).unwrap_or_default();
         let mouse = object
             .as_interactive()
-            .map(|i| if i.mouse_enabled() { "" } else { " [mouseEnabled=false]" })
+            .map(|i| {
+                if i.mouse_enabled() {
+                    ""
+                } else {
+                    " [mouseEnabled=false]"
+                }
+            })
             .unwrap_or("");
         let children = object
             .as_container()
-            .map(|c| if c.raw_container().mouse_children() { "" } else { " [mouseChildren=false]" })
+            .map(|c| {
+                if c.raw_container().mouse_children() {
+                    ""
+                } else {
+                    " [mouseChildren=false]"
+                }
+            })
             .unwrap_or("");
         format!("{class} '{name}'{mouse}{children}")
     }
@@ -4377,7 +4409,9 @@ fn garbage_waits_for_a_picture_but_not_for_long() {
     assert!(!garbage.due(after(101)) && !garbage.due(after(200)));
     assert!(garbage.due(after(201)));
 
-    let player = PlayerBuilder::new().with_movie(crate::aqw_bench::root_movie()).build();
+    let player = PlayerBuilder::new()
+        .with_movie(crate::aqw_bench::root_movie())
+        .build();
     let mut player = player.lock().unwrap();
     assert!(player.collect_postponed_garbage().is_none());
     player.postpone_garbage();

@@ -797,7 +797,10 @@ impl Allocator {
     /// AQW build: the memory of the blocks that went since the last call. Dropping it gives it
     /// back to the system, which takes several milliseconds a block.
     pub fn aqw_take_freed(&mut self) -> Vec<ID3D12Heap> {
-        let freed = self.memory_types.iter_mut().flat_map(|of_type| of_type.freed.drain(..));
+        let freed = self
+            .memory_types
+            .iter_mut()
+            .flat_map(|of_type| of_type.freed.drain(..));
         freed.collect()
     }
 

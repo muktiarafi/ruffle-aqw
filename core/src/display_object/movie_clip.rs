@@ -314,7 +314,10 @@ pub mod frame_script_retry {
             let len = p.len();
             let mut child = button;
             while let Some(parent) = child.parent() {
-                if child.as_movie_clip().is_some_and(|clip| !clip.initialized()) {
+                if child
+                    .as_movie_clip()
+                    .is_some_and(|clip| !clip.initialized())
+                {
                     p.push(parent.as_ptr());
                 }
                 child = parent;
@@ -1635,7 +1638,10 @@ impl<'gc> MovieClip<'gc> {
 
         self.unsettle();
         self.0.queued_script_frame.set(self.0.current_frame.get());
-        if self.last_queued_script_frame().is_some_and(|id| id != self.0.current_frame.get()) {
+        if self
+            .last_queued_script_frame()
+            .is_some_and(|id| id != self.0.current_frame.get())
+        {
             // We explicitly clear this variable since AS3 may later GOTO back
             // to the already-ran frame. Since the frame number *has* changed
             // in the meantime, it should absolutely run again.
@@ -2923,7 +2929,6 @@ impl<'gc> MovieClip<'gc> {
         }
     }
 
-
     /// `construct_frame` for this clip (known not to be settled) and everything below it.
     fn construct_frame_all(self, context: &mut UpdateContext<'gc>) {
         // AVM1 code expects to execute in line with timeline instructions, so
@@ -3047,12 +3052,20 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             settle::Walk::Verify => {}
         }
         if self.settle_block(&mut false).is_some() {
-            settle::violation("construct_frame", "it is not settled any more", self.describe());
+            settle::violation(
+                "construct_frame",
+                "it is not settled any more",
+                self.describe(),
+            );
         }
         let before = settle::work_count();
         self.construct_frame_all(context);
         if settle::work_count() != before {
-            settle::violation("construct_frame", "the walk did work in it", self.describe());
+            settle::violation(
+                "construct_frame",
+                "the walk did work in it",
+                self.describe(),
+            );
         }
     }
 
@@ -3063,7 +3076,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             settle::Walk::Run => None,
             settle::Walk::Verify => {
                 if self.settle_block(&mut false).is_some() {
-                    settle::violation("run_frame_scripts", "it is not settled any more", self.describe());
+                    settle::violation(
+                        "run_frame_scripts",
+                        "it is not settled any more",
+                        self.describe(),
+                    );
                 }
                 Some(settle::work_count())
             }
@@ -3077,7 +3094,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         if let Some(before) = checked
             && settle::work_count() != before
         {
-            settle::violation("run_frame_scripts", "the walk did work in it", self.describe());
+            settle::violation(
+                "run_frame_scripts",
+                "the walk did work in it",
+                self.describe(),
+            );
         }
         self.mark_if_settled();
     }
@@ -5345,7 +5366,9 @@ fn rewind_lookups_match_the_eager_depth_map() {
         .into_iter()
         .enumerate()
         .map(|(index, depth)| {
-            let mut place = SwfStream::new(&[1, 0, 1, 0, 0], 10).read_place_object().unwrap();
+            let mut place = SwfStream::new(&[1, 0, 1, 0, 0], 10)
+                .read_place_object()
+                .unwrap();
             place.depth = depth;
             GotoPlaceObject::new(1, place, false, index, 0, 1)
         })
@@ -5356,7 +5379,10 @@ fn rewind_lookups_match_the_eager_depth_map() {
         let actual = RewindPlacements::new(slice);
         assert!(actual.by_depth.get().is_none());
         for depth in 0..=12 {
-            assert_eq!(actual.get(depth).map(|cmd| cmd.index), expected.get(&depth).copied());
+            assert_eq!(
+                actual.get(depth).map(|cmd| cmd.index),
+                expected.get(&depth).copied()
+            );
         }
         assert_eq!(actual.by_depth.get().is_some(), n > 4);
     }
@@ -5570,8 +5596,14 @@ fn canceled_placements_leave_no_work_and_replacements_keep_order() {
     gc_arena::arena::rootless_mutate(|mc| {
         let movie = SwfMovie::new(mc, crate::tag_utils::SwfMovieData::empty(10, None));
         let clip = MovieClip::new(movie, mc);
-        let place = |tag_start| QueuedTag { tag_type: QueuedTagAction::Place(2), tag_start };
-        let remove = QueuedTag { tag_type: QueuedTagAction::Remove(2), tag_start: 4 };
+        let place = |tag_start| QueuedTag {
+            tag_type: QueuedTagAction::Place(2),
+            tag_start,
+        };
+        let remove = QueuedTag {
+            tag_type: QueuedTagAction::Remove(2),
+            tag_start: 4,
+        };
         let mut queue = clip.0.queued_tags.borrow_mut();
         let canceled = queue.entry(1).or_default();
         canceled.queue_add(place(1));
@@ -5593,7 +5625,10 @@ fn canceled_placements_leave_no_work_and_replacements_keep_order() {
         // phases, independently of the depth map's iteration order.
         for depth in 1..=9 {
             let offset = (10 - depth) as u64;
-            let removed = QueuedTag { tag_start: offset * 2, ..remove };
+            let removed = QueuedTag {
+                tag_start: offset * 2,
+                ..remove
+            };
             clip.0.queued_tags.borrow_mut().insert(
                 depth,
                 QueuedTagList::RemoveThenAdd(removed, place(offset * 2 + 1)),
@@ -5606,7 +5641,13 @@ fn canceled_placements_leave_no_work_and_replacements_keep_order() {
         assert_eq!(placements.len(), 9);
         for i in 0..9 {
             let offset = (i as u64 + 1) * 2;
-            assert_eq!(removals[i], QueuedTag { tag_start: offset, ..remove });
+            assert_eq!(
+                removals[i],
+                QueuedTag {
+                    tag_start: offset,
+                    ..remove
+                }
+            );
             assert_eq!(placements[i], place(offset + 1));
         }
         assert!(clip.0.queued_tags.borrow().is_empty());

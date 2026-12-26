@@ -6,9 +6,11 @@ use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::TexturePool;
 use crate::dynamic_transforms::DynamicTransforms;
 use crate::mesh::{DrawType, Mesh, as_mesh};
-use crate::surface::{ChunkSink, Surface};
 use crate::surface::target::CommandTarget;
-use crate::{Descriptors, MaskState, Pipelines, PosColorVertex, PosUvVertex, Transforms, as_texture};
+use crate::surface::{ChunkSink, Surface};
+use crate::{
+    Descriptors, MaskState, Pipelines, PosColorVertex, PosUvVertex, Transforms, as_texture,
+};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
@@ -318,7 +320,10 @@ impl<'encoder> CommandRenderer<'encoder> {
 
     pub fn prep_color(&self, render_pass: &mut wgpu::RenderPass<'encoder>) {
         if self.needs_stencil {
-            self.set_pipeline(render_pass, self.pipelines.color.pipeline_for(self.mask_state));
+            self.set_pipeline(
+                render_pass,
+                self.pipelines.color.pipeline_for(self.mask_state),
+            );
         } else {
             self.set_pipeline(render_pass, self.pipelines.color.stencilless_pipeline());
         }
@@ -326,7 +331,10 @@ impl<'encoder> CommandRenderer<'encoder> {
 
     pub fn prep_lines(&self, render_pass: &mut wgpu::RenderPass<'encoder>) {
         if self.needs_stencil {
-            self.set_pipeline(render_pass, self.pipelines.lines.pipeline_for(self.mask_state));
+            self.set_pipeline(
+                render_pass,
+                self.pipelines.lines.pipeline_for(self.mask_state),
+            );
         } else {
             self.set_pipeline(render_pass, self.pipelines.lines.stencilless_pipeline());
         }
@@ -338,7 +346,10 @@ impl<'encoder> CommandRenderer<'encoder> {
         bind_group: &'encoder wgpu::BindGroup,
     ) {
         if self.needs_stencil {
-            self.set_pipeline(render_pass, self.pipelines.gradients.pipeline_for(self.mask_state));
+            self.set_pipeline(
+                render_pass,
+                self.pipelines.gradients.pipeline_for(self.mask_state),
+            );
         } else {
             self.set_pipeline(render_pass, self.pipelines.gradients.stencilless_pipeline());
         }
@@ -358,13 +369,19 @@ impl<'encoder> CommandRenderer<'encoder> {
                 self.set_pipeline(render_pass, &self.pipelines.bitmap_opaque_dummy_stencil);
             }
             (true, false) => {
-                self.set_pipeline(render_pass, self.pipelines.bitmap[blend_mode].pipeline_for(self.mask_state));
+                self.set_pipeline(
+                    render_pass,
+                    self.pipelines.bitmap[blend_mode].pipeline_for(self.mask_state),
+                );
             }
             (false, true) => {
                 self.set_pipeline(render_pass, &self.pipelines.bitmap_opaque);
             }
             (false, false) => {
-                self.set_pipeline(render_pass, self.pipelines.bitmap[blend_mode].stencilless_pipeline());
+                self.set_pipeline(
+                    render_pass,
+                    self.pipelines.bitmap[blend_mode].stencilless_pipeline(),
+                );
             }
         }
 
@@ -377,9 +394,15 @@ impl<'encoder> CommandRenderer<'encoder> {
         bind_group: &'encoder wgpu::BindGroup,
     ) {
         if self.needs_stencil {
-            self.set_pipeline(render_pass, self.pipelines.alpha_mask.pipeline_for(self.mask_state));
+            self.set_pipeline(
+                render_pass,
+                self.pipelines.alpha_mask.pipeline_for(self.mask_state),
+            );
         } else {
-            self.set_pipeline(render_pass, self.pipelines.alpha_mask.stencilless_pipeline());
+            self.set_pipeline(
+                render_pass,
+                self.pipelines.alpha_mask.stencilless_pipeline(),
+            );
         }
 
         self.set_group2(render_pass, bind_group);
@@ -573,7 +596,10 @@ impl<'encoder> CommandRenderer<'encoder> {
                 self.draw_at(
                     render_pass,
                     vertices.buffer().slice(draw.vertices.clone()),
-                    (indices.buffer().slice(draw.indices.clone()), draw.index_format),
+                    (
+                        indices.buffer().slice(draw.indices.clone()),
+                        draw.index_format,
+                    ),
                     0,
                     0,
                     num_indices,
@@ -1042,18 +1068,15 @@ fn layer_rect_and_exact_size(
         height: target_height,
     };
     let (rect, exact) = layer_rects_within(commands, target)?;
-    let most = (rect.width as u64 * rect.height as u64) * 2
-        > target_width as u64 * target_height as u64;
+    let most =
+        (rect.width as u64 * rect.height as u64) * 2 > target_width as u64 * target_height as u64;
     // (A layer that draws nothing is never full-size.)
     (!most || exact.width == 0).then_some((rect, exact))
 }
 
 /// `layer_rect_and_exact_size` for the part `target` of a page that stands for a target of its
 /// own (see `draw_into_slots`), however much of it the layer covers.
-fn layer_rects_within(
-    commands: &CommandList,
-    target: LayerRect,
-) -> Option<(LayerRect, LayerRect)> {
+fn layer_rects_within(commands: &CommandList, target: LayerRect) -> Option<(LayerRect, LayerRect)> {
     if !bounded_layers_enabled() {
         return None;
     }
@@ -1075,7 +1098,14 @@ fn layer_rects_within(
     };
     if bounds.x0 > bounds.x1 || bounds.y0 > bounds.y1 {
         // Draws nothing.
-        return Some((smallest, LayerRect { width: 0, height: 0, ..smallest }));
+        return Some((
+            smallest,
+            LayerRect {
+                width: 0,
+                height: 0,
+                ..smallest
+            },
+        ));
     }
     // Far-off coordinates (or NaN) stay full-size, so shifting the commands can't overflow.
     if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1]
@@ -1090,7 +1120,14 @@ fn layer_rects_within(
     let y1 = (bounds.y1 + LAYER_PADDING).ceil().min(target.height as f64);
     if x1 <= x0 || y1 <= y0 {
         // Entirely outside the target.
-        return Some((smallest, LayerRect { width: 0, height: 0, ..smallest }));
+        return Some((
+            smallest,
+            LayerRect {
+                width: 0,
+                height: 0,
+                ..smallest
+            },
+        ));
     }
     let exact = LayerRect {
         x: target.x + x0 as u32,
@@ -1169,7 +1206,11 @@ fn schedule_enabled() -> bool {
 
 /// `drawn_area` of a shape: the same box, without going through its corners.
 #[inline]
-fn shape_area(shape: &ShapeHandle, transform: &Transform, target: super::schedule::Area) -> super::schedule::Area {
+fn shape_area(
+    shape: &ShapeHandle,
+    transform: &Transform,
+    target: super::schedule::Area,
+) -> super::schedule::Area {
     if transform.perspective_projection.is_some() {
         return target;
     }
@@ -1178,8 +1219,14 @@ fn shape_area(shape: &ShapeHandle, transform: &Transform, target: super::schedul
         return super::schedule::Area::EMPTY;
     }
     const TWIP: f32 = 1.0 / 20.0;
-    let (x0, x1) = (bounds.x_min.get() as f32 * TWIP, bounds.x_max.get() as f32 * TWIP);
-    let (y0, y1) = (bounds.y_min.get() as f32 * TWIP, bounds.y_max.get() as f32 * TWIP);
+    let (x0, x1) = (
+        bounds.x_min.get() as f32 * TWIP,
+        bounds.x_max.get() as f32 * TWIP,
+    );
+    let (y0, y1) = (
+        bounds.y_min.get() as f32 * TWIP,
+        bounds.y_max.get() as f32 * TWIP,
+    );
     let m = &transform.matrix;
     let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
     let (hx, hy) = ((x1 - x0) * 0.5, (y1 - y0) * 0.5);
@@ -1198,7 +1245,11 @@ fn shape_area(shape: &ShapeHandle, transform: &Transform, target: super::schedul
         x1: ((x + ex).max(0.0) as u32 + 1).min(target.x1),
         y1: ((y + ey).max(0.0) as u32 + 1).min(target.y1),
     };
-    if x + ex <= 0.0 || y + ey <= 0.0 { super::schedule::Area::EMPTY } else { area }
+    if x + ex <= 0.0 || y + ey <= 0.0 {
+        super::schedule::Area::EMPTY
+    } else {
+        area
+    }
 }
 
 /// Whether `schedule` can move a command that isn't a layer in the atlas or part of a mask.
@@ -1404,18 +1455,32 @@ fn mix_command(command: &Command, mixer: &mut super::still::Mixer) -> Option<()>
         mixer.add(t.tz.to_bits());
         let c = &t.color_transform;
         let pack = |a: i16, b: i16, c: i16, d: i16| {
-            u64::from(a as u16) << 48 | u64::from(b as u16) << 32 | u64::from(c as u16) << 16 | u64::from(d as u16)
+            u64::from(a as u16) << 48
+                | u64::from(b as u16) << 32
+                | u64::from(c as u16) << 16
+                | u64::from(d as u16)
         };
-        mixer.add(pack(c.r_multiply.get(), c.g_multiply.get(), c.b_multiply.get(), c.a_multiply.get()));
+        mixer.add(pack(
+            c.r_multiply.get(),
+            c.g_multiply.get(),
+            c.b_multiply.get(),
+            c.a_multiply.get(),
+        ));
         mixer.add(pack(c.r_add, c.g_add, c.b_add, c.a_add));
         Some(())
     }
     fn list(commands: &CommandList, mixer: &mut Mixer) -> Option<()> {
         mixer.add(commands.commands.len() as u64);
-        commands.commands.iter().try_for_each(|c| mix_command(c, mixer))
+        commands
+            .commands
+            .iter()
+            .try_for_each(|c| mix_command(c, mixer))
     }
     match command {
-        Command::RenderShape { shape, transform: t } => {
+        Command::RenderShape {
+            shape,
+            transform: t,
+        } => {
             let mesh = as_mesh(shape);
             mixer.add(mesh.id << 4 | 1);
             for bitmap in &mesh.bitmaps {
@@ -1448,7 +1513,9 @@ fn mix_command(command: &Command, mixer: &mut super::still::Mixer) -> Option<()>
                 Command::DrawLine { .. } => 4,
                 _ => 5,
             };
-            mixer.add(u64::from(u32::from_le_bytes([color.r, color.g, color.b, color.a])) << 4 | kind);
+            mixer.add(
+                u64::from(u32::from_le_bytes([color.r, color.g, color.b, color.a])) << 4 | kind,
+            );
             matrix(m, mixer);
         }
         Command::PushMask => mixer.add(6),
@@ -1467,7 +1534,9 @@ fn mix_command(command: &Command, mixer: &mut super::still::Mixer) -> Option<()>
             list(maskee_commands, mixer)?;
             list(mask_commands, mixer)?;
         }
-        Command::RenderStage3D { .. } | Command::Blend(_, RenderBlendMode::Shader(_)) => return None,
+        Command::RenderStage3D { .. } | Command::Blend(_, RenderBlendMode::Shader(_)) => {
+            return None;
+        }
     }
     Some(())
 }
@@ -1483,7 +1552,10 @@ fn drawn_area(commands: &[Command], target: super::schedule::Area) -> super::sch
         // (Draws nothing.)
         return super::schedule::Area::EMPTY;
     }
-    if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) {
+    if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+        .iter()
+        .all(|v| v.is_finite())
+    {
         return target;
     }
     let clip = |v: f64, max: u32| v.clamp(0.0, f64::from(max)) as u32;
@@ -1502,7 +1574,8 @@ fn acts_on_parent(list: &CommandList) -> bool {
         Command::Blend(list, mode) => {
             matches!(
                 BlendType::from(mode.clone()),
-                BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase) | BlendType::Shader(_)
+                BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
+                    | BlendType::Shader(_)
             ) || acts_on_parent(list)
         }
         Command::RenderAlphaMask {
@@ -1549,7 +1622,9 @@ fn overlay_batch_fits<Id: Eq>(
         && !scissor
         && (1..MAX_OVERLAY_BATCH).contains(&previous.len())
         && previous.all(|draw| match draw {
-            AtlasDraw::Overlay(other, area) => (interleaved || other == page) && separated(area, rect),
+            AtlasDraw::Overlay(other, area) => {
+                (interleaved || other == page) && separated(area, rect)
+            }
             AtlasDraw::Trivial(area) => interleaved && separated(area, rect),
             AtlasDraw::Barrier => false,
         })
@@ -1557,10 +1632,7 @@ fn overlay_batch_fits<Id: Eq>(
 
 // All rectangles are clipped to the target in layer_rect_and_exact_size.
 fn separated(a: LayerRect, b: LayerRect) -> bool {
-    a.x + a.width < b.x
-        || b.x + b.width < a.x
-        || a.y + a.height < b.y
-        || b.y + b.height < a.y
+    a.x + a.width < b.x || b.x + b.width < a.x || a.y + a.height < b.y || b.y + b.height < a.y
 }
 
 /// Consider only consecutive, standalone overlays. The next one must also force a
@@ -1962,7 +2034,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         };
         if order.is_some() || placed.is_some() {
             let order = order.unwrap_or_else(|| {
-                (0..commands.len() as u32).map(|i| (i, super::schedule::Step::Fixed)).collect()
+                (0..commands.len() as u32)
+                    .map(|i| (i, super::schedule::Step::Fixed))
+                    .collect()
             });
             self.draw_scheduled(commands, checks, order, placed);
             self.finish();
@@ -1997,11 +2071,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     /// AQW build: the order that lets blends which don't touch each other share a pass (see
     /// `super::schedule`), or `None` to keep the list's.
-    fn schedule(
-        &self,
-        commands: &[Option<Command>],
-        placed: Option<&Placed>,
-    ) -> Option<Order> {
+    fn schedule(&self, commands: &[Option<Command>], placed: Option<&Placed>) -> Option<Order> {
         use super::schedule::{Area, Item, let_be, plan, worth_planning};
         if !schedule_enabled() || !page_blends_enabled() || self.layer_scissor.is_some() {
             return None;
@@ -2096,7 +2166,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             let readers = self.atlas.candidates.iter().flatten();
             let readers = readers.filter(|c| matches!(c.blend_type, BlendType::Complex(_)));
             let count = readers.count();
-            self.texture_pool.readers.fetch_max(count, std::sync::atomic::Ordering::Relaxed);
+            self.texture_pool
+                .readers
+                .fetch_max(count, std::sync::atomic::Ordering::Relaxed);
         }
         if can_pile && self.texture_pool.in_piles {
             use super::piles::Part;
@@ -2107,18 +2179,26 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 let mut end = index;
                 let part = if let Some(candidate) = &self.atlas.candidates[index] {
                     let reads = matches!(candidate.blend_type, BlendType::Complex(_));
-                    let rect = if reads { candidate.exact } else { candidate.rect };
-                    Part::Layer { area: clipped(index, of_layer(rect)), reads }
+                    let rect = if reads {
+                        candidate.exact
+                    } else {
+                        candidate.rect
+                    };
+                    Part::Layer {
+                        area: clipped(index, of_layer(rect)),
+                        reads,
+                    }
                 } else {
                     let (whole, group);
                     if matches!(commands[index], Some(Command::PushMask)) {
-                        (end, whole) = mask_extent(commands.len(), index, |at| match &commands[at] {
-                            Some(Command::PushMask) => MaskPart::Push,
-                            Some(Command::ActivateMask) => MaskPart::Activate,
-                            Some(Command::DeactivateMask) => MaskPart::Deactivate,
-                            Some(Command::PopMask) => MaskPart::Pop,
-                            _ => MaskPart::Draw(alone(at)),
-                        });
+                        (end, whole) =
+                            mask_extent(commands.len(), index, |at| match &commands[at] {
+                                Some(Command::PushMask) => MaskPart::Push,
+                                Some(Command::ActivateMask) => MaskPart::Activate,
+                                Some(Command::DeactivateMask) => MaskPart::Deactivate,
+                                Some(Command::PopMask) => MaskPart::Pop,
+                                _ => MaskPart::Draw(alone(at)),
+                            });
                         group = commands[index..=end].iter().all(|command| {
                             !matches!(
                                 command,
@@ -2149,7 +2229,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     match whole {
                         Some(whole) => {
                             let area = clipped(index, whole);
-                            Part::Draw { end, area, whole, group, clip: of_clip(index) }
+                            Part::Draw {
+                                end,
+                                area,
+                                whole,
+                                group,
+                                clip: of_clip(index),
+                            }
                         }
                         None => Part::Fixed { end },
                     }
@@ -2158,50 +2244,74 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 index = end + 1;
             }
             let layers = self.atlas.candidates.iter().flatten();
-            let pixels = layers.map(|c| u64::from(c.rect.width) * u64::from(c.rect.height)).sum();
+            let pixels = layers
+                .map(|c| u64::from(c.rect.width) * u64::from(c.rect.height))
+                .sum();
             if let Some(plan) = super::piles::plan(&parts, self.width, self.height) {
-                if plan.fits(pixels, self.descriptors.bind_layouts.piles.as_ref().map_or(0, |p| p.1)) {
+                if plan.fits(
+                    pixels,
+                    self.descriptors
+                        .bind_layouts
+                        .piles
+                        .as_ref()
+                        .map_or(0, |p| p.1),
+                ) {
                     return Some(Order::Piles(plan));
                 }
                 plan.done();
             }
         }
-        let order = plan(commands.len(), self.width, self.height, integrated, |index, needed| {
-            if let Some(candidate) = &self.atlas.candidates[index]
-                && matches!(candidate.blend_type, BlendType::Complex(_))
-            {
-                return Item::Backdrop {
-                    area: clipped(index, of_layer(candidate.exact)),
-                };
-            }
-            if !matches!(commands[index], Some(Command::PushMask)) {
-                // (Known already, if it can move at all.)
-                if !needed && movable(commands[index].as_ref()) {
-                    return Item::Draw { end: index, area: Area::EMPTY };
+        let order = plan(
+            commands.len(),
+            self.width,
+            self.height,
+            integrated,
+            |index, needed| {
+                if let Some(candidate) = &self.atlas.candidates[index]
+                    && matches!(candidate.blend_type, BlendType::Complex(_))
+                {
+                    return Item::Backdrop {
+                        area: clipped(index, of_layer(candidate.exact)),
+                    };
                 }
-                let area = if movable(commands[index].as_ref()) {
-                    Some(areas[index])
-                } else {
-                    alone(index)
-                };
-                return match area {
-                    Some(area) => Item::Draw { end: index, area: clipped(index, area) },
-                    None => Item::Fixed { end: index },
-                };
-            }
-            let mask = mask_extent(commands.len(), index, |at| match &commands[at] {
-                Some(Command::PushMask) => MaskPart::Push,
-                Some(Command::ActivateMask) => MaskPart::Activate,
-                Some(Command::DeactivateMask) => MaskPart::Deactivate,
-                Some(Command::PopMask) => MaskPart::Pop,
-                // (`None`: a blend that reads its backdrop, inside the mask.)
-                _ => MaskPart::Draw(alone(at)),
-            });
-            match mask {
-                (end, Some(area)) => Item::Draw { end, area: clipped(index, area) },
-                (end, None) => Item::Fixed { end },
-            }
-        });
+                if !matches!(commands[index], Some(Command::PushMask)) {
+                    // (Known already, if it can move at all.)
+                    if !needed && movable(commands[index].as_ref()) {
+                        return Item::Draw {
+                            end: index,
+                            area: Area::EMPTY,
+                        };
+                    }
+                    let area = if movable(commands[index].as_ref()) {
+                        Some(areas[index])
+                    } else {
+                        alone(index)
+                    };
+                    return match area {
+                        Some(area) => Item::Draw {
+                            end: index,
+                            area: clipped(index, area),
+                        },
+                        None => Item::Fixed { end: index },
+                    };
+                }
+                let mask = mask_extent(commands.len(), index, |at| match &commands[at] {
+                    Some(Command::PushMask) => MaskPart::Push,
+                    Some(Command::ActivateMask) => MaskPart::Activate,
+                    Some(Command::DeactivateMask) => MaskPart::Deactivate,
+                    Some(Command::PopMask) => MaskPart::Pop,
+                    // (`None`: a blend that reads its backdrop, inside the mask.)
+                    _ => MaskPart::Draw(alone(at)),
+                });
+                match mask {
+                    (end, Some(area)) => Item::Draw {
+                        end,
+                        area: clipped(index, area),
+                    },
+                    (end, None) => Item::Fixed { end },
+                }
+            },
+        );
         if stage && order.is_none() {
             let_be(commands.len());
         }
@@ -2228,7 +2338,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         use super::piles::{Drawn, LayerData, Op, mode_of};
         use crate::perf_counters as pc;
         // The groups become layers like the others (and stay in the cache like them).
-        let whole = LayerRect { x: 0, y: 0, width: self.width, height: self.height };
+        let whole = LayerRect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
         for group in &plan.groups {
             let start = group.start as usize;
             let mut list = CommandList::new();
@@ -2262,7 +2377,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 let mut cache = self.texture_pool.layer_cache();
                 if let Some(cached) = cache.lookup(key, rect.width, rect.height) {
                     pc::inc(pc::ATLAS_HIT);
-                    let placement = AtlasPlacement { page: cached.page, x: cached.x, y: cached.y };
+                    let placement = AtlasPlacement {
+                        page: cached.page,
+                        x: cached.x,
+                        y: cached.y,
+                    };
                     if !cache.should_check(key) {
                         self.atlas.placements[start] = Some(placement);
                         continue;
@@ -2273,8 +2392,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     self.atlas.kept[start] = cache.admit(key);
                 }
             }
-            commands[start] =
-                Some(Command::Blend(list, RenderBlendMode::Builtin(BlendMode::Normal)));
+            commands[start] = Some(Command::Blend(
+                list,
+                RenderBlendMode::Builtin(BlendMode::Normal),
+            ));
         }
         checks.sort_by_key(|&(index, ..)| index);
         self.render_pages(&mut commands, checks);
@@ -2297,7 +2418,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 let Some(placement) = &self.atlas.placements[index] else {
                     return LayerData::default();
                 };
-                if pages.get(last).is_none_or(|page| !Arc::ptr_eq(page, &placement.page)) {
+                if pages
+                    .get(last)
+                    .is_none_or(|page| !Arc::ptr_eq(page, &placement.page))
+                {
                     last = pages
                         .iter()
                         .position(|page| Arc::ptr_eq(page, &placement.page))
@@ -2307,7 +2431,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                         });
                 }
                 let (rect, exact) = (candidate.rect, candidate.exact);
-                let clip = placed.as_ref().and_then(|p| p.clips[index]).unwrap_or(whole);
+                let clip = placed
+                    .as_ref()
+                    .and_then(|p| p.clips[index])
+                    .unwrap_or(whole);
                 LayerData {
                     rect: [
                         exact.x.max(clip.x) as i32,
@@ -2328,9 +2455,16 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         pc::add(pc::PILE_TILES, plan.tiles.len() as u32);
         pc::add(pc::PILE_ENTRIES, plan.links.len() as u32 * 4);
         let descriptors = self.descriptors;
-        let (layout, room) = descriptors.bind_layouts.piles.as_ref().expect("asked in can_pile");
-        let gathered =
-            self.gather_pages(&mut pages, &mut layers, super::piles::pages_to_use(*room) as usize);
+        let (layout, room) = descriptors
+            .bind_layouts
+            .piles
+            .as_ref()
+            .expect("asked in can_pile");
+        let gathered = self.gather_pages(
+            &mut pages,
+            &mut layers,
+            super::piles::pages_to_use(*room) as usize,
+        );
         let data = (!plan.tiles.is_empty()).then(|| {
             let mut write = |which, bytes: &[u8]| {
                 self.texture_pool.piles.write(
@@ -2345,36 +2479,40 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             let layers: Vec<[u32; 4]> = layers.iter().map(LayerData::packed).collect();
             let layers = write(1, bytemuck::cast_slice(&layers));
             let tiles = write(2, bytemuck::cast_slice(&plan.tiles));
-            let backdrop = self.sink.target.blend_buffer(descriptors, self.texture_pool);
+            let backdrop = self
+                .sink
+                .target
+                .blend_buffer(descriptors, self.texture_pool);
             let views = pages.iter().map(|page| &page.texture).chain(&gathered);
             let views = views.map(PoolOrArcTexture::view);
             // (No binding may be empty.)
             let spare = std::iter::repeat(backdrop.view());
-            let binds: Vec<wgpu::BindGroupEntry<'_>> =
-                [
-                    wgpu::BindingResource::TextureView(backdrop.view()),
-                    links.as_entire_binding(),
-                    layers.as_entire_binding(),
-                ]
-                    .into_iter()
-                    .chain(
-                        views
-                            .chain(spare)
-                            .take(*room as usize)
-                            .map(wgpu::BindingResource::TextureView),
-                    )
-                    .enumerate()
-                    .map(|(binding, resource)| wgpu::BindGroupEntry {
-                        binding: binding as u32,
-                        resource,
-                    })
-                    .collect();
+            let binds: Vec<wgpu::BindGroupEntry<'_>> = [
+                wgpu::BindingResource::TextureView(backdrop.view()),
+                links.as_entire_binding(),
+                layers.as_entire_binding(),
+            ]
+            .into_iter()
+            .chain(
+                views
+                    .chain(spare)
+                    .take(*room as usize)
+                    .map(wgpu::BindingResource::TextureView),
+            )
+            .enumerate()
+            .map(|(binding, resource)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource,
+            })
+            .collect();
             Arc::new(Drawn {
-                binds: descriptors.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: create_debug_label!("Pile of blends").as_deref(),
-                    layout,
-                    entries: &binds,
-                }),
+                binds: descriptors
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: create_debug_label!("Pile of blends").as_deref(),
+                        layout,
+                        entries: &binds,
+                    }),
                 tiles,
                 gathered,
                 copies: plan
@@ -2415,7 +2553,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     self.needs_stencil = self.num_masks > 0;
                     pc::inc(pc::PILES);
                     let data = data.clone().expect("a pile has tiles");
-                    self.current.push(DrawCommand::Pile { data, tiles, copies });
+                    self.current.push(DrawCommand::Pile {
+                        data,
+                        tiles,
+                        copies,
+                    });
                 }
             }
         }
@@ -2621,7 +2763,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             let mut cache = self.texture_pool.layer_cache();
             for (index, candidate) in candidates.iter().enumerate() {
                 let Some(candidate) = candidate else { continue };
-                let Some(Command::Blend(list, _)) = &commands[index] else { continue };
+                let Some(Command::Blend(list, _)) = &commands[index] else {
+                    continue;
+                };
                 if candidate.rect.width == 0 || candidate.rect.height == 0 {
                     continue;
                 }
@@ -2643,8 +2787,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     continue;
                 };
                 keys[index] = Some(key);
-                if let Some(cached) =
-                    cache.lookup(key, candidate.rect.width, candidate.rect.height)
+                if let Some(cached) = cache.lookup(key, candidate.rect.width, candidate.rect.height)
                 {
                     crate::perf_counters::inc(crate::perf_counters::ATLAS_HIT);
                     let placement = AtlasPlacement {
@@ -2693,12 +2836,15 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         };
         let (width, height) = (candidate.rect.width, candidate.rect.height);
         let padded_row = (width * 4).div_ceil(256) * 256;
-        let buffer = self.descriptors.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("layer cache check"),
-            size: padded_row as u64 * height as u64 * 2,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let buffer = self
+            .descriptors
+            .device
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("layer cache check"),
+                size: padded_row as u64 * height as u64 * 2,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
         for (half, placement) in [(0u64, &cached), (1u64, &fresh)] {
             self.draw_encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
@@ -2754,7 +2900,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let is_layer = matches!(blend_mode, RenderBlendMode::Builtin(BlendMode::Layer));
         // The same choices as `blend`.
         let (blend_type, counter) = match BlendType::from(blend_mode.clone()) {
-            BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase) | BlendType::Shader(_) => {
+            BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
+            | BlendType::Shader(_) => {
                 return None;
             }
             BlendType::Complex(ComplexBlend::Multiply)
@@ -2768,7 +2915,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             blend_type => {
                 let counter = match &blend_type {
                     _ if is_layer => pc::BLEND_LAYER,
-                    BlendType::Complex(mode) => pc::COMPLEX_BASE + enum_map::Enum::into_usize(*mode),
+                    BlendType::Complex(mode) => {
+                        pc::COMPLEX_BASE + enum_map::Enum::into_usize(*mode)
+                    }
                     _ => pc::BLEND_TRIVIAL,
                 };
                 (blend_type, counter)
@@ -2852,7 +3001,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         };
         crate::perf_counters::count_page(
             (width, height),
-            upcoming[..count].iter().map(|(_, rect)| (rect.width, rect.height)),
+            upcoming[..count]
+                .iter()
+                .map(|(_, rect)| (rect.width, rect.height)),
         );
         let layers: Vec<(usize, LayerRect, u32, u32)> = upcoming[..count]
             .iter()
@@ -3074,7 +3225,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                         if right <= x || bottom <= y {
                             return;
                         }
-                        LayerRect { x, y, width: right - x, height: bottom - y }
+                        LayerRect {
+                            x,
+                            y,
+                            width: right - x,
+                            height: bottom - y,
+                        }
                     }
                     None => rect,
                 };
@@ -3085,20 +3241,22 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     append && !self.current.is_empty()
                 } else {
                     matches!(blend_mode, ComplexBlend::Overlay)
-                    && overlay_batch_fits(
-                        self.current.iter().map(overlay_slot),
-                        Arc::as_ptr(&placement.page),
-                        rect,
-                        self.needs_stencil || self.num_masks != 0,
-                        self.layer_scissor.is_some(),
-                        !self.current.is_empty()
-                            && matches!(self.nearest_layer, LayerRef::None)
-                            && self.sink.pending_blend.is_none()
-                            && !(matches!(self.current.first(), Some(DrawCommand::RenderAtlas { .. }))
-                                && self.sink.target.needs_clear_pass())
-                            && interleaved_overlays_enabled(),
-                    )
-                    && overlay_batch_enabled()
+                        && overlay_batch_fits(
+                            self.current.iter().map(overlay_slot),
+                            Arc::as_ptr(&placement.page),
+                            rect,
+                            self.needs_stencil || self.num_masks != 0,
+                            self.layer_scissor.is_some(),
+                            !self.current.is_empty()
+                                && matches!(self.nearest_layer, LayerRef::None)
+                                && self.sink.pending_blend.is_none()
+                                && !(matches!(
+                                    self.current.first(),
+                                    Some(DrawCommand::RenderAtlas { .. })
+                                ) && self.sink.target.needs_clear_pass())
+                                && interleaved_overlays_enabled(),
+                        )
+                        && overlay_batch_enabled()
                 };
                 let separate_pass = !append
                     && self.scheduled_blend.is_none()
@@ -3227,7 +3385,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     /// AQW build: before a draw: the pass being put together clips as it has to.
     #[inline]
     fn set_scissor(&mut self) {
-        if !self.scissor_set && let Some(rect) = self.layer_scissor {
+        if !self.scissor_set
+            && let Some(rect) = self.layer_scissor
+        {
             self.scissor_set = true;
             self.current.push(DrawCommand::Scissor(rect));
         }
@@ -3413,8 +3573,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     )
                 });
                 let transform = Transform {
-                    matrix: offset
-                        * Matrix::scale(target.width() as f32, target.height() as f32),
+                    matrix: offset * Matrix::scale(target.width() as f32, target.height() as f32),
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
@@ -3563,12 +3722,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         } else {
             ColorTransform::multiply_from(color)
         };
-        self.add_to_current(
-            matrix,
-            0.0,
-            color,
-            |instance_index| DrawCommand::DrawRect { instance_index },
-        );
+        self.add_to_current(matrix, 0.0, color, |instance_index| DrawCommand::DrawRect {
+            instance_index,
+        });
     }
 
     fn draw_line(&mut self, color: Color, mut matrix: Matrix) {
@@ -3708,8 +3864,16 @@ fn fast_multiply_enabled() -> bool {
 
 #[test]
 fn overlay_batch_requires_disjoint_padded_quads_across_the_whole_run() {
-    let tile = |x, y| LayerRect { x, y, width: 64, height: 64 };
-    let previous = [AtlasDraw::Overlay(1, tile(80, 80)), AtlasDraw::Overlay(1, tile(240, 240))];
+    let tile = |x, y| LayerRect {
+        x,
+        y,
+        width: 64,
+        height: 64,
+    };
+    let previous = [
+        AtlasDraw::Overlay(1, tile(80, 80)),
+        AtlasDraw::Overlay(1, tile(240, 240)),
+    ];
     let fits = |x, y| overlay_batch_fits(previous.into_iter(), 1, tile(x, y), false, false, true);
     assert!(!fits(80, 80)); // same quad as the first, disjoint from the last
     assert!(!fits(143, 143)); // one pixel of padded corner overlap
@@ -3725,7 +3889,12 @@ fn overlay_batch_requires_disjoint_padded_quads_across_the_whole_run() {
 
 #[test]
 fn overlay_batch_opt_out_requires_a_single_unmasked_uninterrupted_page() {
-    let area = LayerRect { x: 0, y: 0, width: 64, height: 64 };
+    let area = LayerRect {
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 64,
+    };
     let next = LayerRect { x: 160, ..area };
     let slot = AtlasDraw::Overlay(1, area);
     let fits = |prior: &[AtlasDraw<u32>], stencil, scissor| {
@@ -3753,7 +3922,12 @@ fn overlay_batch_opt_out_requires_a_single_unmasked_uninterrupted_page() {
 #[test]
 fn interleaved_overlay_requires_all_earlier_quads_to_be_disjoint_from_the_new_one() {
     use AtlasDraw::{Barrier, Overlay, Trivial};
-    let tile = |x| LayerRect { x, y: 0, width: 8, height: 8 };
+    let tile = |x| LayerRect {
+        x,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
     let fits = |prior: &[AtlasDraw<u32>], x, stencil, scissor| {
         overlay_batch_fits(prior.iter().copied(), 2, tile(x), stencil, scissor, true)
     };
@@ -3783,7 +3957,12 @@ fn overlay_batch_preserves_backdrop_reads_between_resolves() {
         let mut run = Vec::new();
         let mut resolves = 0;
         for x in [0, 2, 0] {
-            let rect = LayerRect { x, y: 0, width: 1, height: 1 };
+            let rect = LayerRect {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
             if !batch || !overlay_batch_fits(run.iter().copied(), 1, rect, false, false, true) {
                 snapshot = target.map(|[a, b]| (a + b) / 2);
                 resolves += 1;
@@ -3803,7 +3982,12 @@ fn overlay_batch_preserves_backdrop_reads_between_resolves() {
 
 #[test]
 fn overlay_uploads_stop_before_disjoint_runs_or_barriers() {
-    let tile = |x| LayerRect { x, y: 0, width: 64, height: 64 };
+    let tile = |x| LayerRect {
+        x,
+        y: 0,
+        width: 64,
+        height: 64,
+    };
     let fits = |len, prior_shared, previous, next: Option<u32>| {
         overlay_upload_fits(len, tile(previous), prior_shared, tile(75), next.map(tile))
     };
@@ -3819,7 +4003,12 @@ fn overlay_uploads_stop_before_disjoint_runs_or_barriers() {
 
 #[test]
 fn overlay_uploads_leave_the_last_pass_independent() {
-    let rect = LayerRect { x: 1, y: 1, width: 64, height: 64 };
+    let rect = LayerRect {
+        x: 1,
+        y: 1,
+        width: 64,
+        height: 64,
+    };
     for n in 1..=4 * MAX_OVERLAY_BATCH {
         let mut run = 1;
         let mut uploads = 1;
@@ -3845,7 +4034,12 @@ fn page_blend_static_quad_preserves_positions_and_texel_endpoints() {
         (801, 256, 64, 128, 223, 319),
         (73, 89, ATLAS_PAGE_WIDTH, ATLAS_PAGE_MAX_HEIGHT, 0, 0),
     ] {
-        let rect = LayerRect { x, y, width, height };
+        let rect = LayerRect {
+            x,
+            y,
+            width,
+            height,
+        };
         let transform = page_blend_transform(rect, slot_x, slot_y);
         let old = Matrix::translate(Twips::from_pixels(x as f64), Twips::from_pixels(y as f64))
             * Matrix::scale(width as f32, height as f32);
@@ -3853,7 +4047,12 @@ fn page_blend_static_quad_preserves_positions_and_texel_endpoints() {
             [old.a, old.b, 0.0, 0.0],
             [old.c, old.d, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
-            [old.tx.to_pixels() as f32, old.ty.to_pixels() as f32, 0.0, 1.0],
+            [
+                old.tx.to_pixels() as f32,
+                old.ty.to_pixels() as f32,
+                0.0,
+                1.0,
+            ],
         ];
         assert_eq!(transform.world_matrix, reference);
         let [u0, v0, u1, v1] = transform.mult_color;

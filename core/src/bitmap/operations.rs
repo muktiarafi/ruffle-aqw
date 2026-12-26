@@ -1644,18 +1644,36 @@ pub fn draw<'gc>(
     let sharp = sharp.and_then(|(commands, scale)| {
         let was = write.take_sharp();
         let (copy, new) = write.sharp_for_draw(context.renderer, was, scale)?;
-        let Sharp::Copy { handle, width, height } = &copy else {
+        let Sharp::Copy {
+            handle,
+            width,
+            height,
+        } = &copy
+        else {
             return None;
         };
         let bounds = PixelRegion::for_whole_size(*width, *height);
-        let picture = Picture { handle: handle.clone(), commands, bounds };
+        let picture = Picture {
+            handle: handle.clone(),
+            commands,
+            bounds,
+        };
         sharp_copy = Some((copy, new));
         Some(picture)
     });
     // AQW build: handed over now, or, if it has many new shapes, once they are made (see
     // `DrawScope`).
-    let picture = Picture { handle, commands, bounds: dirty_region };
-    let draw = BitmapDraw { filtered, picture, sharp, quality };
+    let picture = Picture {
+        handle,
+        commands,
+        bounds: dirty_region,
+    };
+    let draw = BitmapDraw {
+        filtered,
+        picture,
+        sharp,
+        quality,
+    };
     match shapes.draw(context.library, context.renderer, draw) {
         Some(sync_handle) => {
             write.set_gpu_dirty(context.gc(), sync_handle, dirty_region);

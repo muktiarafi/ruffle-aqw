@@ -250,7 +250,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     for (name, val) in request.headers().iter() {
                         request_builder = request_builder.header(name, val);
                     }
-                    request_builder.header("Content-Type", &mime).body(body_data)
+                    request_builder
+                        .header("Content-Type", &mime)
+                        .body(body_data)
                 };
 
                 // AQW build: a request that fails before any answer arrives is tried again, twice

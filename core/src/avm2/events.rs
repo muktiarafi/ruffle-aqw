@@ -606,14 +606,18 @@ mod tests {
             .build();
         let mut player = player.lock().unwrap();
         player.mutate_with_update_context(|ctx| {
-            let clips: Vec<_> = (0..9).map(|_| MovieClip::new(*ctx.root_swf, ctx.gc())).collect();
+            let clips: Vec<_> = (0..9)
+                .map(|_| MovieClip::new(*ctx.root_swf, ctx.gc()))
+                .collect();
             for (i, &clip) in clips.iter().enumerate() {
                 if i < 7 {
                     clip.set_parent(ctx, Some(clips[i + 1].into()));
                 }
                 if i != 3 {
                     let object = StageObject::for_display_object(
-                        ctx.gc(), clip.into(), ctx.avm2.classes().sprite,
+                        ctx.gc(),
+                        clip.into(),
+                        ctx.avm2.classes().sprite,
                     );
                     clip.set_object2(ctx, object);
                 }
@@ -653,9 +657,7 @@ mod tests {
 
     // Each method has its own receiver. Keeping the dispatch list rooted lets
     // the real collector drop just the methods with no strong registration.
-    fn bound_handler<'gc>(
-        context: &mut crate::context::UpdateContext<'gc>,
-    ) -> FunctionObject<'gc> {
+    fn bound_handler<'gc>(context: &mut crate::context::UpdateContext<'gc>) -> FunctionObject<'gc> {
         use crate::avm2::Value;
         use crate::avm2::bytearray::ByteArrayStorage;
         use crate::avm2::object::ByteArrayObject;

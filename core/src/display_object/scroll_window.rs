@@ -118,10 +118,19 @@ pub(super) struct Strip {
 impl Strip {
     /// It counts as `by` further along.
     fn shift(&mut self, by: Twips, vertical: bool) {
-        for at in [&mut self.known.0, &mut self.known.1, &mut self.range.0, &mut self.range.1] {
+        for at in [
+            &mut self.known.0,
+            &mut self.known.1,
+            &mut self.range.0,
+            &mut self.range.1,
+        ] {
             *at += by;
         }
-        let (x, y) = if vertical { (Twips::ZERO, -by) } else { (-by, Twips::ZERO) };
+        let (x, y) = if vertical {
+            (Twips::ZERO, -by)
+        } else {
+            (-by, Twips::ZERO)
+        };
         self.content.matrix *= Matrix::translate(x, y);
     }
 }
@@ -165,7 +174,11 @@ impl Motion {
     /// may never have been drawn.)
     fn onwards(self, by: Twips) -> Self {
         let away = self.away - f64::from(by.get());
-        let speed = if away * self.speed < 0.0 { self.speed } else { 0.0 };
+        let speed = if away * self.speed < 0.0 {
+            self.speed
+        } else {
+            0.0
+        };
         Self { away, speed }
     }
 
@@ -279,7 +292,11 @@ impl View {
         self.scrolled = began;
         self.kept = 0;
         if let Some(skip) = self.glide(at, old, new, rows, lately) {
-            let skip = if self.vertical { (Twips::ZERO, skip) } else { (skip, Twips::ZERO) };
+            let skip = if self.vertical {
+                (Twips::ZERO, skip)
+            } else {
+                (skip, Twips::ZERO)
+            };
             self.motion.0 = motion.0.onwards(new.0 - old.0 - skip.0);
             self.motion.1 = motion.1.onwards(new.1 - old.1 - skip.1);
         } else {
@@ -327,7 +344,11 @@ impl View {
             (old, old + long)
         };
         let content = self.content.clone()?;
-        self.strips.push(Strip { range: known, known, content });
+        self.strips.push(Strip {
+            range: known,
+            known,
+            content,
+        });
         let skip = skip(new - old, long, row);
         if skip != Twips::ZERO {
             if !lately {
@@ -341,16 +362,28 @@ impl View {
         if (new - at).to_pixels().abs() > SCROLL_PX.max(3.0 * long.to_pixels()) {
             return None;
         }
-        self.cover(if at < new { (at, new) } else { (new + long, at + long) }).then_some(skip)
+        self.cover(if at < new {
+            (at, new)
+        } else {
+            (new + long, at + long)
+        })
+        .then_some(skip)
     }
 
     /// How far its rows are apart (if they aren't rows: the least there is).
     fn row(&self, long: Twips) -> Twips {
         let least = Twips::new(1);
-        let mut places: Vec<Twips> = self.rows.iter().map(|&(_, x, y)| self.along((x, y))).collect();
+        let mut places: Vec<Twips> = self
+            .rows
+            .iter()
+            .map(|&(_, x, y)| self.along((x, y)))
+            .collect();
         places.sort_unstable();
         let gaps = places.windows(2).map(|pair| pair[1] - pair[0]);
-        gaps.filter(|&gap| gap > Twips::ZERO).min().filter(|&gap| gap < long).unwrap_or(least)
+        gaps.filter(|&gap| gap > Twips::ZERO)
+            .min()
+            .filter(|&gap| gap < long)
+            .unwrap_or(least)
     }
 
     /// Whether none of the rows that can be seen both before and after (they're in `both`) is
@@ -380,7 +413,10 @@ impl View {
                 return false;
             };
             let end = strip.known.1.min(need.1);
-            chosen.push(Strip { range: (reached, end), ..strip.clone() });
+            chosen.push(Strip {
+                range: (reached, end),
+                ..strip.clone()
+            });
             reached = end;
         }
         self.strips = chosen;
@@ -397,7 +433,11 @@ fn skip(by: Twips, long: Twips, row: Twips) -> Twips {
         return Twips::ZERO;
     }
     let near = long - Twips::new((long - far).get().rem_euclid(row.get()));
-    if by > Twips::ZERO { far - near } else { near - far }
+    if by > Twips::ZERO {
+        far - near
+    } else {
+        near - far
+    }
 }
 
 impl Window {
@@ -422,7 +462,10 @@ impl Window {
             return corner(rect);
         };
         let view = self.0.take();
-        let at = view.as_ref().filter(|view| view.rect == *rect).map(|view| view.at(clock));
+        let at = view
+            .as_ref()
+            .filter(|view| view.rect == *rect)
+            .map(|view| view.at(clock));
         self.0.set(view);
         at.unwrap_or(corner(rect))
     }
@@ -492,7 +535,10 @@ impl Window {
             view.rows = rows();
             view.content = commands
                 .filter(|commands| commands.len() <= MOST_COMMANDS)
-                .map(|commands| Content { matrix, commands: commands.into() });
+                .map(|commands| Content {
+                    matrix,
+                    commands: commands.into(),
+                });
         }
         self.0.set(Some(view));
     }
@@ -516,9 +562,19 @@ impl Glide {
     /// all.
     fn part(&self, matrix: &Matrix, size: (f64, f64), range: (Twips, Twips)) -> Option<Matrix> {
         let (scale, origin, drawn, long) = if self.vertical {
-            (f64::from(matrix.d), matrix.ty.to_pixels(), self.corner.1, size.1)
+            (
+                f64::from(matrix.d),
+                matrix.ty.to_pixels(),
+                self.corner.1,
+                size.1,
+            )
         } else {
-            (f64::from(matrix.a), matrix.tx.to_pixels(), self.corner.0, size.0)
+            (
+                f64::from(matrix.a),
+                matrix.tx.to_pixels(),
+                self.corner.0,
+                size.0,
+            )
         };
         let edge = |at: Twips| {
             let place = origin + (at - drawn).to_pixels() * scale;
@@ -544,7 +600,11 @@ impl Glide {
     /// Where what is still there is drawn (see `part`).
     pub(super) fn rest(&self, matrix: &Matrix, size: (f64, f64)) -> Option<Matrix> {
         let long = if self.vertical { size.1 } else { size.0 };
-        self.part(matrix, size, (self.start, self.start + Twips::from_pixels(long)))
+        self.part(
+            matrix,
+            size,
+            (self.start, self.start + Twips::from_pixels(long)),
+        )
     }
 
     /// Draws what isn't there any more, each in its part of the window.
@@ -564,7 +624,8 @@ impl Glide {
             into.draw_rect(swf::Color::WHITE, part);
             into.activate_mask();
             let by = (content.tx - was.tx, content.ty - was.ty);
-            into.commands.extend(strip.content.commands.iter().filter_map(|c| moved(c, by)));
+            into.commands
+                .extend(strip.content.commands.iter().filter_map(|c| moved(c, by)));
             into.deactivate_mask();
             into.draw_rect(swf::Color::WHITE, part);
             into.pop_mask();
@@ -599,15 +660,15 @@ fn moved(command: &Command, by: (Twips, Twips)) -> Option<Command> {
             matrix.tx += by.0;
             matrix.ty += by.1;
         }
-        Command::RenderAlphaMask { maskee_commands, mask_commands } => {
+        Command::RenderAlphaMask {
+            maskee_commands,
+            mask_commands,
+        } => {
             *maskee_commands = list(maskee_commands);
             *mask_commands = list(mask_commands);
         }
         Command::Blend(commands, _) => *commands = list(commands),
-        Command::PushMask
-        | Command::ActivateMask
-        | Command::DeactivateMask
-        | Command::PopMask => {}
+        Command::PushMask | Command::ActivateMask | Command::DeactivateMask | Command::PopMask => {}
     }
     Some(command)
 }
@@ -623,14 +684,27 @@ mod tests {
 
     /// A list window of 200 x 100, scrolled to `y`.
     fn at(y: f64) -> Rectangle<Twips> {
-        Rectangle { x_min: px(0.0), x_max: px(200.0), y_min: px(y), y_max: px(y + 100.0) }
+        Rectangle {
+            x_min: px(0.0),
+            x_max: px(200.0),
+            y_min: px(y),
+            y_max: px(y + 100.0),
+        }
     }
 
     /// The rows of 20 px that can be seen in it (which use the same objects again).
     fn rows(y: f64) -> Vec<Row> {
         let first = (y / 20.0).floor() as i32;
         let last = ((y + 100.0) / 20.0).ceil() as i32;
-        (first..last).map(|row| (row.rem_euclid(6) as usize, px(0.0), px(f64::from(row) * 20.0))).collect()
+        (first..last)
+            .map(|row| {
+                (
+                    row.rem_euclid(6) as usize,
+                    px(0.0),
+                    px(f64::from(row) * 20.0),
+                )
+            })
+            .collect()
     }
 
     /// Its content as it's drawn: a rectangle for each row, its number as the colour.
@@ -647,14 +721,20 @@ mod tests {
     fn draw(window: &Window, y: f64, before: bool) -> Vec<(u32, f64, f64)> {
         let object = Matrix::translate(px(10.0), px(30.0));
         let size = (200.0, 100.0);
-        let glide = window.draw(&at(y), before, || rows(y)).expect("interpolation is on");
+        let glide = window
+            .draw(&at(y), before, || rows(y))
+            .expect("interpolation is on");
         let matrix = object * Matrix::translate(-glide.corner.0, -glide.corner.1);
         let commands = content(y, matrix);
         window.keep(matrix, Some(&commands), || rows(y));
         let mut list = CommandList::new();
         glide.draw_strips(&object, size, &mut list);
         let whole = object * Matrix::scale(200.0, 100.0);
-        let rest = if glide.has_strips() { glide.rest(&object, size) } else { Some(whole) };
+        let rest = if glide.has_strips() {
+            glide.rest(&object, size)
+        } else {
+            Some(whole)
+        };
         let mut parts = vec![(rest, commands)];
         let mut mask = None;
         for command in list.commands {
@@ -672,7 +752,9 @@ mod tests {
             let Some(mask) = mask else { continue };
             let (top, end) = (mask.ty.to_pixels(), mask.ty.to_pixels() + f64::from(mask.d));
             for command in commands {
-                let Command::DrawRect { color, matrix } = command else { unreachable!() };
+                let Command::DrawRect { color, matrix } = command else {
+                    unreachable!()
+                };
                 let from = matrix.ty.to_pixels();
                 let (from, to) = (from.max(top), (from + f64::from(matrix.d)).min(end));
                 if from < to && !same(from, to) {
@@ -716,17 +798,26 @@ mod tests {
     /// where `seams` parts of it meet: a row there may be half of one and half of another).
     fn whole(seen: &[(u32, f64, f64)], seams: usize) {
         let edge = |a: f64, b: f64| (a - b).abs() < 0.06;
-        assert!(edge(seen.first().unwrap().1, 30.0) && edge(seen.last().unwrap().2, 130.0), "{seen:?}");
+        assert!(
+            edge(seen.first().unwrap().1, 30.0) && edge(seen.last().unwrap().2, 130.0),
+            "{seen:?}"
+        );
         for pair in seen.windows(2) {
             assert!(edge(pair[0].2, pair[1].1), "{seen:?}");
         }
         // (A row cut in two may be told in two parts.)
-        let starts: Vec<f64> = seen.windows(2).filter(|p| p[0].0 != p[1].0).map(|p| p[1].1).collect();
+        let starts: Vec<f64> = seen
+            .windows(2)
+            .filter(|p| p[0].0 != p[1].0)
+            .map(|p| p[1].1)
+            .collect();
         let off = |start: f64, grid: f64| {
             let off = (start - grid).rem_euclid(20.0);
             off.min(20.0 - off) > 0.06
         };
-        let least = starts.iter().map(|&grid| starts.iter().filter(|&&start| off(start, grid)).count());
+        let least = starts
+            .iter()
+            .map(|&grid| starts.iter().filter(|&&start| off(start, grid)).count());
         assert!(least.min().unwrap() <= seams, "{seen:?}");
     }
 
@@ -746,7 +837,10 @@ mod tests {
                 next += 1;
             }
             let seen = draw(&window, y, true);
-            let strips = window.0.take().map(|view| (view.strips.len(), window.0.set(Some(view))).0);
+            let strips = window
+                .0
+                .take()
+                .map(|view| (view.strips.len(), window.0.set(Some(view))).0);
             assert!(strips.unwrap() <= 4);
             whole(&seen, if far { strips.unwrap() } else { 0 });
             let place = drawn(&window, y);
@@ -769,12 +863,21 @@ mod tests {
         // At the start of a frame, or in the middle of it.
         for when in [0.0, 0.5] {
             let places = play(100.0, &[(when, 160.0)], 9, false);
-            assert!(places.windows(2).all(|pair| pair[0] <= pair[1] && pair[1] - pair[0] < 4.0));
+            assert!(
+                places
+                    .windows(2)
+                    .all(|pair| pair[0] <= pair[1] && pair[1] - pair[0] < 4.0)
+            );
             let after = |frames: f64| places[((when + frames) * 12.0) as usize];
             assert!((125.0..135.0).contains(&after(1.4)), "{}", after(1.4));
             assert!(after(5.0) > 158.0 && after(8.0) == 160.0);
             let back = play(160.0, &[(when, 100.0)], 9, false);
-            assert!(places.iter().zip(&back).all(|(a, b)| (a - 100.0 - (160.0 - b)).abs() < 0.11));
+            assert!(
+                places
+                    .iter()
+                    .zip(&back)
+                    .all(|(a, b)| (a - 100.0 - (160.0 - b)).abs() < 0.11)
+            );
         }
     }
 
@@ -792,7 +895,10 @@ mod tests {
                 let speed = bar * 25.0 / 12.0;
                 for pair in places[8 * 12..29 * 12].windows(2) {
                     let moved = (pair[1] - pair[0]).abs();
-                    assert!(moved > 0.4 * speed && moved < 1.6 * speed, "{bar}: {moved} of {speed}");
+                    assert!(
+                        moved > 0.4 * speed && moved < 1.6 * speed,
+                        "{bar}: {moved} of {speed}"
+                    );
                 }
             }
         }
@@ -817,7 +923,11 @@ mod tests {
             }
             let places = play(1000.0, &scrolls, when as usize + 14, false);
             // It never jumps (300 px behind, it does 11 px a picture).
-            assert!(places.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 12.0));
+            assert!(
+                places
+                    .windows(2)
+                    .all(|pair| (pair[1] - pair[0]).abs() < 12.0)
+            );
         }
     }
 
@@ -829,7 +939,10 @@ mod tests {
             drags.extend((1..12).map(|n| (f64::from(n), 9020.0 + f64::from(n) * by)));
             let places = play(9000.0, &drags, 24, true);
             // Where it's drawn is told from the end of the way: what's left out is no movement.
-            let still = places[24..12 * 12].windows(2).filter(|pair| pair[0] == pair[1]).count();
+            let still = places[24..12 * 12]
+                .windows(2)
+                .filter(|pair| pair[0] == pair[1])
+                .count();
             assert_eq!(still, 0, "{by}");
         }
         // Not being scrolled, it jumps.
@@ -848,7 +961,12 @@ mod tests {
         draw(&window, 60.0, true);
         // Another tab: other rows, from the start.
         moment(71, 0.5);
-        let others = || rows(0.0).iter().map(|row| (row.0 + 100, row.1, row.2)).collect();
+        let others = || {
+            rows(0.0)
+                .iter()
+                .map(|row| (row.0 + 100, row.1, row.2))
+                .collect()
+        };
         let glide = window.draw(&at(0.0), true, others).unwrap();
         assert!(glide.corner == (px(0.0), px(0.0)) && !glide.has_strips());
         // It wasn't on the stage in the frame before.
@@ -862,7 +980,11 @@ mod tests {
             let window = Window::default();
             moment(80, 1.0);
             window.draw(&at(0.0), true, || rows(0.0));
-            window.keep(Matrix::IDENTITY, Some(&vec![Command::PushMask; count]), || rows(0.0));
+            window.keep(
+                Matrix::IDENTITY,
+                Some(&vec![Command::PushMask; count]),
+                || rows(0.0),
+            );
             moment(81, 0.5);
             let glide = window.draw(&at(40.0), true, || rows(40.0)).unwrap();
             assert_eq!(glide.corner.1 == px(40.0), count > MOST_COMMANDS);

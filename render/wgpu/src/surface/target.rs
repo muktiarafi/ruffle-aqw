@@ -239,7 +239,10 @@ impl CommandTarget {
         let (frame_buffer, resolve_buffer) =
             if let RenderTargetMode::ExistingAsIs(texture) = &render_target_mode {
                 debug_assert_eq!(sample_count, 1);
-                (FrameBuffer::new_manual(texture.clone(), texture.size()), None)
+                (
+                    FrameBuffer::new_manual(texture.clone(), texture.size()),
+                    None,
+                )
             } else if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
                 if sample_count > 1 {
                     (

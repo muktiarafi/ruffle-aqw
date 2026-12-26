@@ -211,8 +211,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .unwrap_or_else(|| "n/a".to_string());
         let (pool_sizes, pool_textures, pool_bytes) = self.texture_pool.stats();
         let (mesh_chunks, mesh_reserved, mesh_used) = self.mesh_arena.stats();
-        let (uniform_chunks, uniform_reserved, uniform_used) =
-            self.uniform_arena.stats();
+        let (uniform_chunks, uniform_reserved, uniform_used) = self.uniform_arena.stats();
         let (cab_sizes, cab_textures, cab_bytes) = self.offscreen_texture_pool.stats();
         let mut gradient_ramps = self.gradient_cache.live().to_string();
         // AQW build: with shapes uploaded apart, the gradients are kept there (see
@@ -461,8 +460,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             meshes: Vec::new(),
             shape_tessellator: ShapeTessellator::new(),
             viewport_scale_factor: 1.0,
-            texture_pool: TexturePool::new_counted(crate::perf_counters::LAYER_POOL_TAKE, crate::perf_counters::LAYER_POOL_NEW),
-            offscreen_texture_pool: TexturePool::new_counted(crate::perf_counters::CACHE_POOL_TAKE, crate::perf_counters::CACHE_POOL_NEW),
+            texture_pool: TexturePool::new_counted(
+                crate::perf_counters::LAYER_POOL_TAKE,
+                crate::perf_counters::LAYER_POOL_NEW,
+            ),
+            offscreen_texture_pool: TexturePool::new_counted(
+                crate::perf_counters::CACHE_POOL_TAKE,
+                crate::perf_counters::CACHE_POOL_NEW,
+            ),
             mesh_arena: crate::arena::BufferArena::new(
                 "Shape geometry",
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
@@ -509,10 +514,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 )
                 .shared(),
             );
-            self.background_shapes.upload_on_workers(
-                self.active_frame.uploads.clone(),
-                &self.descriptors,
-            );
+            self.background_shapes
+                .upload_on_workers(self.active_frame.uploads.clone(), &self.descriptors);
         }
     }
 
@@ -845,9 +848,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                             &blur_slots,
                             channels,
                         );
-                        let blurred_view = blurred
-                            .as_ref()
-                            .map_or((source, Channels::All), |target| {
+                        let blurred_view =
+                            blurred.as_ref().map_or((source, Channels::All), |target| {
                                 (target.color_view(), channels)
                             });
                         let glowed = batched.glow(
@@ -1016,7 +1018,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .map(|d| d.finish(vertex_base, index_base, &gradients))
             .collect();
 
-        let bytes = vertices.as_ref().map_or(0, |s| s.size()) + indices.as_ref().map_or(0, |s| s.size());
+        let bytes =
+            vertices.as_ref().map_or(0, |s| s.size()) + indices.as_ref().map_or(0, |s| s.size());
         Mesh {
             draws,
             bounds,
@@ -1179,7 +1182,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
 
         self.viewport_scale_factor = dimensions.scale_factor;
-        self.texture_pool = TexturePool::new_counted(crate::perf_counters::LAYER_POOL_TAKE, crate::perf_counters::LAYER_POOL_NEW);
+        self.texture_pool = TexturePool::new_counted(
+            crate::perf_counters::LAYER_POOL_TAKE,
+            crate::perf_counters::LAYER_POOL_NEW,
+        );
     }
 
     fn create_context3d(
@@ -1310,8 +1316,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     ) -> Vec<ShapeHandle> {
         use rayon::prelude::*;
         static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let serial = *SERIAL
-            .get_or_init(|| std::env::var_os("RUFFLE_SERIAL_TESSELLATION").is_some());
+        let serial =
+            *SERIAL.get_or_init(|| std::env::var_os("RUFFLE_SERIAL_TESSELLATION").is_some());
         if serial || shapes.len() < 2 {
             return shapes
                 .iter()
@@ -1333,7 +1339,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let handles = meshes
             .into_iter()
             .map(|(id, bounds, lyon_mesh)| {
-                ShapeHandle(Arc::new(self.upload_shape(id, bounds, lyon_mesh, bitmap_source)))
+                ShapeHandle(Arc::new(self.upload_shape(
+                    id,
+                    bounds,
+                    lyon_mesh,
+                    bitmap_source,
+                )))
             })
             .collect();
         crate::perf_counters::add(crate::perf_counters::SHAPES_BATCHED, shapes.len() as u32);
@@ -1375,13 +1386,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let meshes: Vec<_> = work
             .par_iter()
             .zip(sizes.par_iter())
-            .map_init(ShapeTessellator::new, |tessellator, ((shape, scale, stretch), sizes)| {
-                let shape: DistilledShape = (*shape).into();
-                let id = shape.id;
-                let bounds = shape.shape_bounds.clone();
-                let mesh = tessellator.tessellate_shape_stretched(shape, sizes, *scale, *stretch);
-                (id, bounds, mesh)
-            })
+            .map_init(
+                ShapeTessellator::new,
+                |tessellator, ((shape, scale, stretch), sizes)| {
+                    let shape: DistilledShape = (*shape).into();
+                    let id = shape.id;
+                    let bounds = shape.shape_bounds.clone();
+                    let mesh =
+                        tessellator.tessellate_shape_stretched(shape, sizes, *scale, *stretch);
+                    (id, bounds, mesh)
+                },
+            )
             .collect();
         drop(tessellating);
         let _uploading =
@@ -1406,7 +1421,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     /// `register_shapes_with_scales` (same meshes).
     fn start_shapes(
         &mut self,
-        jobs: Vec<(u64, ruffle_render::backend::ShapeJob, f32, Stretch, &dyn BitmapSource)>,
+        jobs: Vec<(
+            u64,
+            ruffle_render::backend::ShapeJob,
+            f32,
+            Stretch,
+            &dyn BitmapSource,
+        )>,
     ) -> Vec<(u64, ruffle_render::backend::TessellatedShape)> {
         self.background_shapes.start(jobs)
     }
@@ -1419,7 +1440,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         stretch: Stretch,
         source: &dyn BitmapSource,
     ) -> Option<ruffle_render::backend::TessellatedShape> {
-        self.background_shapes.start_needed(ticket, shape, scale, stretch, source);
+        self.background_shapes
+            .start_needed(ticket, shape, scale, stretch, source);
         None
     }
 
@@ -1439,7 +1461,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     ) -> Option<ShapeHandle> {
         let shape = shape.data.downcast::<Tessellated>().ok()?;
         let start = std::time::Instant::now();
-        let Tessellated { id, bounds, mesh, .. } = *shape;
+        let Tessellated {
+            id, bounds, mesh, ..
+        } = *shape;
         let mesh = match mesh {
             Tessellation::Uploaded(mesh, _) => mesh.0,
             Tessellation::Mesh(mesh) => self.upload_shape(id, bounds, mesh, bitmap_source),
@@ -1450,7 +1474,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let micros = start.elapsed().as_micros() as u64;
         crate::perf_counters::add(crate::perf_counters::SHAPE_REGISTER_US, micros as u32);
         crate::perf_counters::timers::add_micros(crate::perf_counters::timers::SHAPES, micros);
-        crate::perf_counters::timers::add_micros(crate::perf_counters::timers::SHAPE_UPLOAD, micros);
+        crate::perf_counters::timers::add_micros(
+            crate::perf_counters::timers::SHAPE_UPLOAD,
+            micros,
+        );
         Some(handle)
     }
 
@@ -1526,10 +1553,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             // then had to finish (~70% of 100 ms frames). Cut it into parallel segments too.
             cab_entries += 1;
             if cab_entries % CAB_ENTRIES_PER_SEGMENT == 0 {
-                crate::segments::cut_now(
-                    &self.descriptors,
-                    &mut self.active_frame.command_encoder,
-                );
+                crate::segments::cut_now(&self.descriptors, &mut self.active_frame.command_encoder);
             }
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped
@@ -1583,7 +1607,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         if *FRESH_CACHE_POOL.get_or_init(|| std::env::var_os("RUFFLE_FRESH_CACHE_POOL").is_some()) {
             // Stock behavior, for A/B comparisons (only the pool: its layers still go into the
             // one layer cache, as they do otherwise).
-            self.offscreen_texture_pool = TexturePool::new_counted(crate::perf_counters::CACHE_POOL_TAKE, crate::perf_counters::CACHE_POOL_NEW);
+            self.offscreen_texture_pool = TexturePool::new_counted(
+                crate::perf_counters::CACHE_POOL_TAKE,
+                crate::perf_counters::CACHE_POOL_NEW,
+            );
             self.offscreen_texture_pool
                 .share_layer_cache(&self.texture_pool);
         } else {
@@ -1633,7 +1660,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             })
             .ok_or(BitmapError::TooLarge)?;
 
-        let _upload_timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::UPLOAD);
+        let _upload_timer =
+            crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::UPLOAD);
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1698,7 +1726,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         self.active_frame.submit_direct(&self.descriptors);
-        let _upload_timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::UPLOAD);
+        let _upload_timer =
+            crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::UPLOAD);
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -2473,10 +2502,20 @@ impl ActiveFrame {
         let index = timers::time(timers::SUBMIT, || {
             // AQW build: (with the render thread: see `render_thread::submitting`.)
             let _gate = crate::render_thread::submitting();
-            target.submit(&descriptors.device, &descriptors.queue, command_buffers, frame)
+            target.submit(
+                &descriptors.device,
+                &descriptors.queue,
+                command_buffers,
+                frame,
+            )
         });
         self.staging_belt.recall();
-        Self::limit_in_flight(descriptors, &self.in_flight, index.clone(), timers::GPU_WAIT);
+        Self::limit_in_flight(
+            descriptors,
+            &self.in_flight,
+            index.clone(),
+            timers::GPU_WAIT,
+        );
         Some(index)
     }
 
@@ -2629,7 +2668,11 @@ impl WorkerUploads {
         use ruffle_render::tessellator::DrawType;
         // (Held until it's uploaded: see `set`.)
         let uploads = self.0.read().unwrap_or_else(|e| e.into_inner());
-        let bitmaps = || mesh.draws.iter().any(|d| matches!(d.draw_type, DrawType::Bitmap(_)));
+        let bitmaps = || {
+            mesh.draws
+                .iter()
+                .any(|d| matches!(d.draw_type, DrawType::Bitmap(_)))
+        };
         let Some((uploader, descriptors)) = uploads.as_ref().filter(|_| !bitmaps()) else {
             return Tessellation::Mesh(mesh);
         };
@@ -2686,7 +2729,10 @@ struct ShapeWait<'a> {
 
 impl<'a> ShapeWait<'a> {
     fn new(tickets: &'a [u64], running: &Tickets) -> Self {
-        let mut wait = Self { remaining: tickets.iter(), current: None };
+        let mut wait = Self {
+            remaining: tickets.iter(),
+            current: None,
+        };
         wait.advance(running);
         wait
     }
@@ -2754,7 +2800,15 @@ impl NeededShape {
         let mesh = tessellate();
         let micros = start.elapsed().as_micros() as u64;
         let mesh = self.uploads.upload(&bounds, mesh, tessellate);
-        (self.ticket, Tessellated { id, bounds, mesh, micros })
+        (
+            self.ticket,
+            Tessellated {
+                id,
+                bounds,
+                mesh,
+                micros,
+            },
+        )
     }
 }
 
@@ -2772,7 +2826,12 @@ impl WorkerTimings {
     fn for_batch(len: usize, first: u64) -> Option<Arc<std::sync::Mutex<Self>>> {
         static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         (len >= 200 && *TRACE.get_or_init(|| std::env::var_os("RUFFLE_TRACE_SHAPES").is_some()))
-            .then(|| Arc::new(std::sync::Mutex::new(Self { first, ..Self::default() })))
+            .then(|| {
+                Arc::new(std::sync::Mutex::new(Self {
+                    first,
+                    ..Self::default()
+                }))
+            })
     }
 
     fn record(&mut self, stages: [std::time::Duration; 4]) {
@@ -2820,7 +2879,8 @@ impl BackgroundShapes {
         descriptors: &Arc<Descriptors>,
     ) {
         let uploads = uploads.filter(|_| worker_uploads());
-        self.uploads.set(uploads.map(|uploads| (uploads, descriptors.clone())));
+        self.uploads
+            .set(uploads.map(|uploads| (uploads, descriptors.clone())));
     }
 
     /// `RenderBackend::start_needed_shape`.
@@ -2856,11 +2916,19 @@ impl BackgroundShapes {
     /// `RenderBackend::start_shapes`.
     pub(crate) fn start(
         &mut self,
-        jobs: Vec<(u64, ruffle_render::backend::ShapeJob, f32, Stretch, &dyn BitmapSource)>,
+        jobs: Vec<(
+            u64,
+            ruffle_render::backend::ShapeJob,
+            f32,
+            Stretch,
+            &dyn BitmapSource,
+        )>,
     ) -> Vec<(u64, ruffle_render::backend::TessellatedShape)> {
         use std::time::Instant;
 
-        let timing = jobs.first().and_then(|job| WorkerTimings::for_batch(jobs.len(), job.0));
+        let timing = jobs
+            .first()
+            .and_then(|job| WorkerTimings::for_batch(jobs.len(), job.0));
         self.running.reserve(jobs.len());
         for (ticket, shape, scale, stretch, source) in jobs {
             // (A lazy shape knows its bitmaps without its parse, which the worker gets.)
@@ -2881,11 +2949,23 @@ impl BackgroundShapes {
                 let elapsed = start.elapsed();
                 let micros = elapsed.as_micros() as u64;
                 let mesh = uploads.upload(&bounds, mesh, || {
-                    ShapeTessellator::new()
-                        .tessellate_shape_stretched((&*shape).into(), &sizes, scale, stretch)
+                    ShapeTessellator::new().tessellate_shape_stretched(
+                        (&*shape).into(),
+                        &sizes,
+                        scale,
+                        stretch,
+                    )
                 });
                 // (The receiver is gone only when the backend is.)
-                let _ = done.send((ticket, Tessellated { id, bounds, mesh, micros }));
+                let _ = done.send((
+                    ticket,
+                    Tessellated {
+                        id,
+                        bounds,
+                        mesh,
+                        micros,
+                    },
+                ));
                 // Send first. Tracing must never hold up delivery of this result.
                 if let (Some((timing, queued)), Some(begin), Some(read)) = (trace, begin, read)
                     && let Ok(mut stats) = timing.lock()
@@ -2921,7 +3001,12 @@ impl BackgroundShapes {
             running.remove(&ticket);
             let (micros, (vertices, indices)) = (shape.micros, shape.size());
             let data = Box::new(shape);
-            let shape = ruffle_render::backend::TessellatedShape { data, micros, vertices, indices };
+            let shape = ruffle_render::backend::TessellatedShape {
+                data,
+                micros,
+                vertices,
+                indices,
+            };
             done.push((ticket, shape));
         };
         while let Ok(received) = shapes.receiver.try_recv() {
@@ -3047,7 +3132,13 @@ mod background_shapes_tests {
 
     #[test]
     fn inline_sizes_respect_missing_and_unrelated_ids() {
-        let source = BitmapSizes::One(7, Some(BitmapSize { width: 8, height: 13 }));
+        let source = BitmapSizes::One(
+            7,
+            Some(BitmapSize {
+                width: 8,
+                height: 13,
+            }),
+        );
         assert!(BitmapSizes::of_ids(&[], &source).bitmap_size(7).is_none());
         assert!(BitmapSizes::of_ids(&[3], &source).bitmap_size(3).is_none());
         for ids in [&[7][..], &[3, 7]] {
@@ -3065,7 +3156,15 @@ mod background_shapes_tests {
             gradients: Vec::new(),
         };
         let mesh = super::Tessellation::Mesh(mesh);
-        (ticket, Tessellated { id: 0, bounds: Default::default(), mesh, micros: 0 })
+        (
+            ticket,
+            Tessellated {
+                id: 0,
+                bounds: Default::default(),
+                mesh,
+                micros: 0,
+            },
+        )
     }
 
     fn running(tickets: std::ops::Range<u64>) -> BackgroundShapes {
@@ -3113,8 +3212,14 @@ mod background_shapes_tests {
             let mut awaited = ShapeWait::new(&ordinary, &running);
             let mut needed = ShapeWait::new(&masks, &running);
             for &id in order.iter() {
-                assert_eq!(awaited.current, ordinary.iter().copied().find(|t| running.contains(t)));
-                assert_eq!(needed.current, masks.iter().copied().find(|t| running.contains(t)));
+                assert_eq!(
+                    awaited.current,
+                    ordinary.iter().copied().find(|t| running.contains(t))
+                );
+                assert_eq!(
+                    needed.current,
+                    masks.iter().copied().find(|t| running.contains(t))
+                );
                 running.remove(&id);
                 awaited.received(id, &running);
                 needed.received(id, &running);
@@ -3195,6 +3300,10 @@ mod background_shapes_tests {
         let done = shapes.collect(None, &all, &[]);
         assert_eq!(done.len() as u64, COUNT);
         assert!(shapes.running.is_empty());
-        assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

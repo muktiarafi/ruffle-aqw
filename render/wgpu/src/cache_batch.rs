@@ -293,9 +293,10 @@ mod tests {
             if n + 1 == reads.len() {
                 let mut layer = CommandList::new();
                 layer.commands.push(command);
-                commands
-                    .commands
-                    .push(Command::Blend(layer, RenderBlendMode::Builtin(swf::BlendMode::Add)));
+                commands.commands.push(Command::Blend(
+                    layer,
+                    RenderBlendMode::Builtin(swf::BlendMode::Add),
+                ));
             } else {
                 commands.commands.push(command);
             }
@@ -327,13 +328,24 @@ mod tests {
         let order: Vec<Vec<usize>> = batch
             .take()
             .iter()
-            .map(|group| group.entries.iter().map(|(entry, _)| key(&entry.handle)).collect())
+            .map(|group| {
+                group
+                    .entries
+                    .iter()
+                    .map(|(entry, _)| key(&entry.handle))
+                    .collect()
+            })
             .collect();
         // The hand drew the ring as it was before: the ring changes after it. The player draws
         // the new one.
         assert_eq!(
             order,
-            [vec![key(&sword)], vec![key(&hand)], vec![key(&ring)], vec![key(&player)]]
+            [
+                vec![key(&sword)],
+                vec![key(&hand)],
+                vec![key(&ring)],
+                vec![key(&player)]
+            ]
         );
         assert!(batch.is_empty() && !batch.holds_up(&entry(&player, &[&hand])));
     }

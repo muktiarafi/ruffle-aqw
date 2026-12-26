@@ -284,7 +284,10 @@ mod census {
                 .map(|addr| name_of(*addr))
                 .filter(|name| !passes_on(name))
                 .collect();
-            let site = named.first().cloned().unwrap_or_else(|| "(unknown)".to_owned());
+            let site = named
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "(unknown)".to_owned());
             let area = site.split("::").take(3).collect::<Vec<_>>().join("::");
             *by_site.entry(site).or_default() += *bytes;
             *by_area.entry(area).or_default() += *bytes;
@@ -328,7 +331,12 @@ mod census {
                 "    {:7.1} MB {:5.1}%  {}",
                 mb(*bytes),
                 *bytes as f64 * 100.0 / total.max(1) as f64,
-                named.iter().take(7).cloned().collect::<Vec<_>>().join(" < ")
+                named
+                    .iter()
+                    .take(7)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" < ")
             );
         }
         BUSY.with(|busy| busy.set(false));
@@ -388,7 +396,8 @@ mod cpu {
             return;
         }
         // SAFETY: plain calls; the handle stays open for the life of the process.
-        let thread = unsafe { OpenThread(0x0002 | 0x0008 | 0x0040, 0, GetCurrentThreadId()) } as usize;
+        let thread =
+            unsafe { OpenThread(0x0002 | 0x0008 | 0x0040, 0, GetCurrentThreadId()) } as usize;
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_micros(500));
@@ -415,7 +424,8 @@ mod cpu {
                             stack[depth] = pc as usize;
                             depth += 1;
                             let mut base = 0;
-                            let function = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
+                            let function =
+                                RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
                             if function.is_null() {
                                 let rsp = context.read(RSP);
                                 context.write(RIP, *(rsp as *const u64));
@@ -437,7 +447,10 @@ mod cpu {
                     }
                     ResumeThread(thread);
                 }
-                SAMPLES.lock().expect("samples").push(stack[..depth].to_vec());
+                SAMPLES
+                    .lock()
+                    .expect("samples")
+                    .push(stack[..depth].to_vec());
             }
         });
     }
@@ -453,7 +466,10 @@ mod cpu {
             return;
         }
         let mut name_of = super::census::namer();
-        let (mut own, mut whole) = (HashMap::<String, usize>::new(), HashMap::<String, usize>::new());
+        let (mut own, mut whole) = (
+            HashMap::<String, usize>::new(),
+            HashMap::<String, usize>::new(),
+        );
         for stack in &samples {
             let names: Vec<String> = stack
                 .iter()
@@ -473,7 +489,10 @@ mod cpu {
             counts.sort_by(|a, b| b.1.cmp(&a.1));
             println!("  cpu by {title} time ({} samples):", samples.len());
             for (name, count) in counts.iter().take(130) {
-                println!("    cpu {title} {:5.1}%  {name}", *count as f64 * 100.0 / samples.len() as f64);
+                println!(
+                    "    cpu {title} {:5.1}%  {name}",
+                    *count as f64 * 100.0 / samples.len() as f64
+                );
             }
         }
     }
@@ -509,7 +528,10 @@ fn swf_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             swf_files(&path, files);
-        } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("swf")) {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("swf"))
+        {
             files.push(path);
         }
     }
@@ -601,11 +623,17 @@ fn aqw_load_bench() {
                         // `new LoaderContext(false, <one domain for every load>)`
                         let domain = activation.context.avm2.stage_domain();
                         let domain: Value<'_> =
-                            crate::avm2::object::DomainObject::from_domain(activation, domain).into();
+                            crate::avm2::object::DomainObject::from_domain(activation, domain)
+                                .into();
                         let get = AvmString::new_utf8(activation.gc(), "getDefinition");
-                        let name = AvmString::new_utf8(activation.gc(), "flash.system.LoaderContext");
+                        let name =
+                            AvmString::new_utf8(activation.gc(), "flash.system.LoaderContext");
                         let context = domain
-                            .call_public_property(get, FunctionArgs::from_slice(&[name.into()]), activation)
+                            .call_public_property(
+                                get,
+                                FunctionArgs::from_slice(&[name.into()]),
+                                activation,
+                            )
                             .and_then(|class| {
                                 let args = [false.into(), domain];
                                 class.construct(activation, FunctionArgs::from_slice(&args))
@@ -614,16 +642,20 @@ fn aqw_load_bench() {
                         args.push(context);
                     }
                     loader
-                        .call_public_property(load_bytes, FunctionArgs::from_slice(&args), activation)
+                        .call_public_property(
+                            load_bytes,
+                            FunctionArgs::from_slice(&args),
+                            activation,
+                        )
                         .map_err(|e| format!("{e:?}"))?;
-                    let stage = activation
-                        .context
-                        .stage
-                        .object2()
-                        .ok_or("no AS3 stage")?;
+                    let stage = activation.context.stage.object2().ok_or("no AS3 stage")?;
                     let add_child = AvmString::new_utf8(activation.gc(), "addChild");
                     Value::from(stage)
-                        .call_public_property(add_child, FunctionArgs::from_slice(&[loader]), activation)
+                        .call_public_property(
+                            add_child,
+                            FunctionArgs::from_slice(&[loader]),
+                            activation,
+                        )
                         .map_err(|e| format!("{e:?}"))?;
                     Ok(())
                 };
@@ -658,9 +690,20 @@ fn aqw_load_bench() {
     let (parsed, shared) = crate::display_object::graphic::shared_shapes::counts();
     let movies = player.mutate_with_update_context(|context| context.library.loaded_movie_count());
 
-    println!("AQW load benchmark: {} files ({:.1} MB), {repeat} rounds", data.len(), file_bytes as f64 / MB);
-    println!("  loads: {loaded} ok, {failed} failed, {:.1} s ({:.2} ms per load)", elapsed.as_secs_f64(), elapsed.as_secs_f64() * 1000.0 / loaded.max(1) as f64);
-    println!("  player alone: {:.1} MB", (base_heap - start_heap) as f64 / MB);
+    println!(
+        "AQW load benchmark: {} files ({:.1} MB), {repeat} rounds",
+        data.len(),
+        file_bytes as f64 / MB
+    );
+    println!(
+        "  loads: {loaded} ok, {failed} failed, {:.1} s ({:.2} ms per load)",
+        elapsed.as_secs_f64(),
+        elapsed.as_secs_f64() * 1000.0 / loaded.max(1) as f64
+    );
+    println!(
+        "  player alone: {:.1} MB",
+        (base_heap - start_heap) as f64 / MB
+    );
     println!(
         "  heap from the loads: {:.1} MB ({:.2} MB per load), {movies} movies alive",
         (end_heap - base_heap) as f64 / MB,
@@ -677,7 +720,10 @@ fn aqw_load_bench() {
     // taking the normal load measurements so they remain directly comparable.
     if let Ok(value) = std::env::var("AQW_NESTED_FRAMES") {
         let repeats = value.parse::<usize>().expect("AQW_NESTED_FRAMES: a number");
-        assert!(repeats > 0 && loaded > 0 && failed == 0, "need a nonempty, successful load");
+        assert!(
+            repeats > 0 && loaded > 0 && failed == 0,
+            "need a nonempty, successful load"
+        );
         player.mutate_with_update_context(|context| {
             crate::display_object::settle::bench_nested(context, repeats);
         });
@@ -685,7 +731,10 @@ fn aqw_load_bench() {
 
     // `AQW_STAY_FRAMES=<n>`: everything stays on the stage for n more frames: what testing
     // libraries that are all in use costs (their revival at the end of each GC cycle).
-    if let Some(frames) = std::env::var("AQW_STAY_FRAMES").ok().and_then(|n| n.parse::<usize>().ok()) {
+    if let Some(frames) = std::env::var("AQW_STAY_FRAMES")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
         let (tested0, revived0) = crate::library::library_gc_counts();
         let (_, sum0, count0) = crate::player::gc_finalize_micros(true);
         let stay_started = std::time::Instant::now();
@@ -698,7 +747,10 @@ fn aqw_load_bench() {
         let (tested, revived) = crate::library::library_gc_counts();
         let (longest, sum, count) = crate::player::gc_finalize_micros(true);
         let (alive, freed) = player.mutate_with_update_context(|context| {
-            (context.library.loaded_movie_count(), context.library.freed_movie_count())
+            (
+                context.library.loaded_movie_count(),
+                context.library.freed_movie_count(),
+            )
         });
         println!(
             "  all on stage, {frames} frames ({:.1} s): {} GC cycles, {} libraries tested, {} revived, {freed} freed, {alive} alive; steps at a cycle's end: longest {:.2} ms, {:.2} ms a cycle; longest frame {:.1} ms",
@@ -763,7 +815,10 @@ fn aqw_load_bench() {
             }
         }
         let (alive, freed) = player.mutate_with_update_context(|context| {
-            (context.library.loaded_movie_count(), context.library.freed_movie_count())
+            (
+                context.library.loaded_movie_count(),
+                context.library.freed_movie_count(),
+            )
         });
         if census_after {
             census::report(loaded);
@@ -771,8 +826,8 @@ fn aqw_load_bench() {
         // `AQW_DROP_LIBS=1`: what the libraries nobody shows still hold, at the most.
         if std::env::var_os("AQW_DROP_LIBS").is_some() {
             let before = heap();
-            let dropped =
-                player.mutate_with_update_context(|context| context.library.bench_drop_characters());
+            let dropped = player
+                .mutate_with_update_context(|context| context.library.bench_drop_characters());
             for _ in 0..600 {
                 player.tick(frame);
             }
@@ -805,7 +860,10 @@ fn aqw_shop_rows() {
     let bytes = std::fs::read(std::env::var("AQW_GAME").expect("AQW_GAME: the client's .swf"))
         .expect("the file");
     let number = |name: &str, default: usize| {
-        std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(default)
+        std::env::var(name)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(default)
     };
     let (rows, clicks) = (number("AQW_ROWS", 14), number("AQW_CLICKS", 40));
     let player = PlayerBuilder::new().with_movie(root_movie()).build();
@@ -931,8 +989,18 @@ fn aqw_shop_rows() {
                 let row = call(activation, holder, "getChildAt", &[(i as i32).into()])?;
                 let item = get(activation, list, &i.to_string())?;
                 let cost = name(activation, "1,500");
-                set(activation, row, "priceText", if i % 2 == 0 { cost.into() } else { Value::Null })?;
-                call(activation, row, "bind", &[item, root, (i == click % rows).into(), false.into()])?;
+                set(
+                    activation,
+                    row,
+                    "priceText",
+                    if i % 2 == 0 { cost.into() } else { Value::Null },
+                )?;
+                call(
+                    activation,
+                    row,
+                    "bind",
+                    &[item, root, (i == click % rows).into(), false.into()],
+                )?;
             }
             Ok(0)
         });
@@ -940,7 +1008,8 @@ fn aqw_shop_rows() {
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         player.tick(frame);
         player.render();
-        checksum = checksum.rotate_left(7) ^ player.mutate_with_update_context(|context| shown(context.stage.into()));
+        checksum = checksum.rotate_left(7)
+            ^ player.mutate_with_update_context(|context| shown(context.stage.into()));
     }
     let first = times[0];
     times.sort_by(f64::total_cmp);
@@ -950,7 +1019,6 @@ fn aqw_shop_rows() {
         times[times.len() - 1]
     );
 }
-
 
 /// As `aqw_shop_rows`, with the client's whole shop window (`LPFLayoutInvShopEnh`: the list,
 /// the preview with the item's description, the buttons) and clicks on its rows, one after
@@ -963,10 +1031,16 @@ fn aqw_shop_clicks() {
     let bytes = std::fs::read(std::env::var("AQW_GAME").expect("AQW_GAME: the client's .swf"))
         .expect("the file");
     let number = |name: &str, default: usize| {
-        std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(default)
+        std::env::var(name)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(default)
     };
-    let (items, clicks, owned) =
-        (number("AQW_ITEMS", 60), number("AQW_CLICKS", 40), number("AQW_OWNED", 0));
+    let (items, clicks, owned) = (
+        number("AQW_ITEMS", 60),
+        number("AQW_CLICKS", 40),
+        number("AQW_OWNED", 0),
+    );
     let player = PlayerBuilder::new().with_movie(root_movie()).build();
     let mut player = player.lock().expect("player");
     for (font, name) in [
@@ -993,7 +1067,10 @@ fn aqw_shop_clicks() {
 
     // `AQW_WHEEL=<pixels>`: the list is moved up that far at once by a script (as its scroll bar
     // does), a few times over: what moves, and whether interpolation takes it for a list.
-    if let Some(pixels) = std::env::var("AQW_WHEEL").ok().and_then(|n| n.parse::<f64>().ok()) {
+    if let Some(pixels) = std::env::var("AQW_WHEEL")
+        .ok()
+        .and_then(|n| n.parse::<f64>().ok())
+    {
         shop_wheel(&mut player, pixels);
         return;
     }
@@ -1020,14 +1097,20 @@ fn aqw_shop_clicks() {
             let domain = context.avm2.stage_domain();
             let mut activation = Activation::from_domain(context, domain);
             let activation = &mut activation;
-            let own: Value<'_> = crate::avm2::object::DomainObject::from_domain(activation, domain).into();
+            let own: Value<'_> =
+                crate::avm2::object::DomainObject::from_domain(activation, domain).into();
             let class_name = name(activation, "flash.events.MouseEvent");
             let class = call(activation, own, "getDefinition", &[class_name.into()])?;
             let kind = name(activation, "click");
             let event = class
                 .construct(activation, FunctionArgs::from_slice(&[kind.into()]))
                 .map_err(|e| format!("{e:?}"))?;
-            call(activation, found[click % found.len()], "dispatchEvent", &[event])?;
+            call(
+                activation,
+                found[click % found.len()],
+                "dispatchEvent",
+                &[event],
+            )?;
             Ok(found.len())
         });
         cpu::on(false);
@@ -1036,7 +1119,8 @@ fn aqw_shop_clicks() {
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         player.tick(frame);
         player.render();
-        checksum = checksum.rotate_left(7) ^ player.mutate_with_update_context(|context| shown(context.stage.into()));
+        checksum = checksum.rotate_left(7)
+            ^ player.mutate_with_update_context(|context| shown(context.stage.into()));
     }
     as3_time::report(clicks as f64);
     cpu::report();
@@ -1054,7 +1138,11 @@ fn shop_wheel(player: &mut crate::player::Player, pixels: f64) {
     use crate::display_object::{DisplayObject, TDisplayObjectContainer, interp, is_scrolled_list};
     fn places<'gc>(of: DisplayObject<'gc>, out: &mut Vec<(DisplayObject<'gc>, f64)>) {
         out.push((of, of.y().to_pixels()));
-        for child in of.as_container().into_iter().flat_map(|c| c.iter_render_list()) {
+        for child in of
+            .as_container()
+            .into_iter()
+            .flat_map(|c| c.iter_render_list())
+        {
             places(child, out);
         }
     }
@@ -1071,13 +1159,24 @@ fn shop_wheel(player: &mut crate::player::Player, pixels: f64) {
                 let mut activation = Activation::from_nothing(context);
                 let activation = &mut activation;
                 let list = get(activation, *rows.first().ok_or("no rows")?, "parent")?;
-                let object = list.as_object().and_then(|list| list.as_display_object()).ok_or("no list")?;
+                let object = list
+                    .as_object()
+                    .and_then(|list| list.as_display_object())
+                    .ok_or("no list")?;
                 if frame == 0 {
                     println!("  {} rows; next to the list:", rows.len());
-                    for sibling in object.parent().and_then(|p| p.as_container()).into_iter().flat_map(|p| p.iter_render_list()) {
+                    for sibling in object
+                        .parent()
+                        .and_then(|p| p.as_container())
+                        .into_iter()
+                        .flat_map(|p| p.iter_render_list())
+                    {
                         println!(
                             "  {:?} at {:.0}, {:.0} high, depth {}, clip depth {}, masked {}",
-                            sibling.name().map(|name| name.to_string()).unwrap_or_default(),
+                            sibling
+                                .name()
+                                .map(|name| name.to_string())
+                                .unwrap_or_default(),
                             sibling.y().to_pixels(),
                             sibling.height(),
                             sibling.depth(),
@@ -1100,7 +1199,10 @@ fn shop_wheel(player: &mut crate::player::Player, pixels: f64) {
                 if (y - before).abs() > 0.5 {
                     println!(
                         "  {:?} moved {:.1} px (its height {:.0}); a list: {}",
-                        object.name().map(|name| name.to_string()).unwrap_or_default(),
+                        object
+                            .name()
+                            .map(|name| name.to_string())
+                            .unwrap_or_default(),
                         y - before,
                         object.height(),
                         is_scrolled_list(object, None),
@@ -1128,7 +1230,11 @@ fn shop_story(player: &mut crate::player::Player, steps: usize, seed: u64) {
     let mut open = 0;
     let mut waited = 0;
     for step in 0..steps {
-        let (action, which) = if step + 1 == steps { (6, 0) } else { (random(14), random(1000)) };
+        let (action, which) = if step + 1 == steps {
+            (6, 0)
+        } else {
+            (random(14), random(1000))
+        };
         let started = Instant::now();
         let done = player.update(|context| -> Result<String, String> {
             let (mut rows, mut layouts, mut entries) = (Vec::new(), Vec::new(), Vec::new());
@@ -1139,14 +1245,17 @@ fn shop_story(player: &mut crate::player::Player, steps: usize, seed: u64) {
             let domain = context.avm2.stage_domain();
             let mut activation = Activation::from_domain(context, domain);
             let activation = &mut activation;
-            let own: Value<'_> = crate::avm2::object::DomainObject::from_domain(activation, domain).into();
+            let own: Value<'_> =
+                crate::avm2::object::DomainObject::from_domain(activation, domain).into();
             let object = name(activation, "Object");
             let object = call(activation, own, "getDefinition", &[object.into()])?;
             let panel = get(activation, layout, "splitPanel")?;
             let panel_shown = matches!(get(activation, panel, "visible")?, Value::Bool(true));
             let target = match action {
                 0..=4 if !rows.is_empty() => Some(rows[which % rows.len()]),
-                9..=11 if panel_shown && !entries.is_empty() => Some(entries[which % entries.len()]),
+                9..=11 if panel_shown && !entries.is_empty() => {
+                    Some(entries[which % entries.len()])
+                }
                 _ => None,
             };
             if let Some(target) = target {
@@ -1166,7 +1275,8 @@ fn shop_story(player: &mut crate::player::Player, steps: usize, seed: u64) {
                     let first = call(activation, items, "shift", &[])?;
                     // (`AQW_HOLES=1`: an empty inventory gets an entry without an item, which
                     // the list can't draw: what an error of its own does.)
-                    if !matches!(first, Value::Undefined) || std::env::var_os("AQW_HOLES").is_some() {
+                    if !matches!(first, Value::Undefined) || std::env::var_os("AQW_HOLES").is_some()
+                    {
                         call(activation, items, "push", &[first])?;
                     }
                     "refreshItems"
@@ -1193,11 +1303,16 @@ fn shop_story(player: &mut crate::player::Player, steps: usize, seed: u64) {
             let mut panels = Vec::new();
             all_of_class(context.stage.into(), "LPFPanelListShopInvB", &mut panels);
             let split = panels.iter().any(|panel| {
-                panel.as_object().and_then(|panel| panel.as_display_object()).is_some_and(|panel| {
-                    crate::display_object::TDisplayObject::visible(panel)
-                })
+                panel
+                    .as_object()
+                    .and_then(|panel| panel.as_display_object())
+                    .is_some_and(|panel| crate::display_object::TDisplayObject::visible(panel))
             });
-            (seen(context.stage.into()), split, context.avm2.hidden_lists_waiting())
+            (
+                seen(context.stage.into()),
+                split,
+                context.avm2.hidden_lists_waiting(),
+            )
         });
         open += split as usize;
         waited += (waits > 0) as usize;
@@ -1208,7 +1323,9 @@ fn shop_story(player: &mut crate::player::Player, steps: usize, seed: u64) {
             if split { "panel " } else { "" },
         );
     }
-    println!("a click story: {total:016x}, the panel shown after {open} of {steps} steps|{waited} waited");
+    println!(
+        "a click story: {total:016x}, the panel shown after {open} of {steps} steps|{waited} waited"
+    );
 }
 
 /// `shown`, only of what is visible.
@@ -1239,7 +1356,15 @@ fn shown(object: crate::display_object::DisplayObject<'_>) -> u64 {
     if let DisplayObject::EditText(text) = object {
         hash.write(text.text().to_string().as_bytes());
         let matrix = object.local_to_global_matrix();
-        hash.write(format!("{:?} {:?} {:?}", matrix, object.world_bounds(crate::display_object::BoundsMode::Engine), object.visible()).as_bytes());
+        hash.write(
+            format!(
+                "{:?} {:?} {:?}",
+                matrix,
+                object.world_bounds(crate::display_object::BoundsMode::Engine),
+                object.visible()
+            )
+            .as_bytes(),
+        );
         for at in 0..text.text_length() {
             hash.write(format!("{:?}", text.text_format(at, at + 1)).as_bytes());
         }
@@ -1298,7 +1423,11 @@ fn aqw_early_scripts() {
         let stage = activation.context.stage.object2().ok_or("no AS3 stage")?;
         let add_child = AvmString::new_utf8(activation.gc(), "addChild");
         Value::from(stage)
-            .call_public_property(add_child, FunctionArgs::from_slice(&[loader]), &mut activation)
+            .call_public_property(
+                add_child,
+                FunctionArgs::from_slice(&[loader]),
+                &mut activation,
+            )
             .map_err(|e| format!("{e:?}"))?;
         Ok(())
     });
@@ -1319,7 +1448,11 @@ fn aqw_early_scripts() {
         }
         let get_child_at = name(&mut activation, "getChildAt");
         let loader = stage
-            .call_public_property(get_child_at, FunctionArgs::from_slice(&[1.into()]), &mut activation)
+            .call_public_property(
+                get_child_at,
+                FunctionArgs::from_slice(&[1.into()]),
+                &mut activation,
+            )
             .map_err(|e| format!("{e:?}"))?;
         let mut value = loader;
         for property in ["contentLoaderInfo", "applicationDomain"] {
@@ -1342,7 +1475,11 @@ fn aqw_early_scripts() {
             .map_err(|e| format!("{e:?}"))?;
         let add_child = name(&mut activation, "addChild");
         stage
-            .call_public_property(add_child, FunctionArgs::from_slice(&[part]), &mut activation)
+            .call_public_property(
+                add_child,
+                FunctionArgs::from_slice(&[part]),
+                &mut activation,
+            )
             .map_err(|e| format!("{e:?}"))?;
         Ok(())
     });
@@ -1364,7 +1501,11 @@ fn aqw_early_scripts() {
 
     println!(
         "early scripts {}: frame scripts run when the part was on the stage: {} ({} of them early); clips in the first picture with their script still waiting: {}; scripts run by the next frame: {}; waiting in the picture after it: {}; scripts run in five more frames: {}",
-        if early_scripts::enabled() { "ON" } else { "OFF" },
+        if early_scripts::enabled() {
+            "ON"
+        } else {
+            "OFF"
+        },
         scripts_made - scripts_before,
         early_made - early_before,
         drawn_picture - drawn_before,
@@ -1450,8 +1591,13 @@ pub(crate) mod as3_time {
         SUMS.with_borrow(|sums| {
             for by_whole in [false, true] {
                 let mut sums: Vec<_> = sums.values().collect();
-                sums.sort_by_key(|sum| std::cmp::Reverse(if by_whole { sum.whole } else { sum.own }));
-                println!("  as3 by {} time, a click:", if by_whole { "whole" } else { "own" });
+                sums.sort_by_key(|sum| {
+                    std::cmp::Reverse(if by_whole { sum.whole } else { sum.own })
+                });
+                println!(
+                    "  as3 by {} time, a click:",
+                    if by_whole { "whole" } else { "own" }
+                );
                 for sum in sums.iter().take(45) {
                     println!(
                         "    as3 own {:8.3} ms, whole {:8.3} ms, {:7.1} calls  {}",

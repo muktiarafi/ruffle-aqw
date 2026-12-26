@@ -107,14 +107,20 @@ impl Rule {
             }
         }
         let Phase::Trial(number) = self.phase else {
-            return Picture { piles: self.piles, timed: None };
+            return Picture {
+                piles: self.piles,
+                timed: None,
+            };
         };
         self.phase = match number + 1 {
             n if n == 2 * TIMED + SETTLE => Phase::Reading,
             n => Phase::Trial(n),
         };
         if number < TIMED {
-            Picture { piles: self.piles, timed: Some(number) }
+            Picture {
+                piles: self.piles,
+                timed: Some(number),
+            }
         } else {
             Picture {
                 piles: !self.piles,
@@ -130,8 +136,17 @@ impl Rule {
         let quicker = other.quicker_than(&this);
         let change = quicker && self.doubt;
         self.doubt = quicker && !change;
-        self.pause = if quicker { FIRST_PAUSE } else { (self.pause * 2).min(LONGEST_PAUSE) };
-        self.next = now + if self.doubt { CONFIRM_PAUSE } else { self.pause };
+        self.pause = if quicker {
+            FIRST_PAUSE
+        } else {
+            (self.pause * 2).min(LONGEST_PAUSE)
+        };
+        self.next = now
+            + if self.doubt {
+                CONFIRM_PAUSE
+            } else {
+                self.pause
+            };
         if let Some((at, _)) = &mut self.last {
             *at = now;
         }
@@ -193,9 +208,14 @@ impl Clock {
     fn ask(&self) {
         self.state.store(MAPPING, Ordering::Release);
         let state = self.state.clone();
-        self.read.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            state.store(if result.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
-        });
+        self.read
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                state.store(
+                    if result.is_ok() { MAPPED } else { FAILED },
+                    Ordering::Release,
+                );
+            });
     }
 
     /// What each timed picture took, in milliseconds.
@@ -345,8 +365,14 @@ impl Choice {
                 let was = self.rule.piles;
                 let change = self.rule.result(this, other, Instant::now());
                 let ms = |cost: Cost| {
-                    let Cost { period, card, recorded } = cost;
-                    format!("a picture every {period:.2} ms, card {card:.2}, recording {recorded:.2}")
+                    let Cost {
+                        period,
+                        card,
+                        recorded,
+                    } = cost;
+                    format!(
+                        "a picture every {period:.2} ms, card {card:.2}, recording {recorded:.2}"
+                    )
                 };
                 tracing::info!(
                     target: "ruffle_aqw_perf",
@@ -371,12 +397,20 @@ mod tests {
 
     /// Where the card sets the pace.
     fn cost(card: f64) -> Cost {
-        Cost { period: card, card, recorded: 1.0 }
+        Cost {
+            period: card,
+            card,
+            recorded: 1.0,
+        }
     }
 
     #[test]
     fn the_period_counts_and_then_the_busier_part() {
-        let of = |period, card, recorded| Cost { period, card, recorded };
+        let of = |period, card, recorded| Cost {
+            period,
+            card,
+            recorded,
+        };
         // 60 players: the processor is the limit.
         assert!(!of(3.35, 1.29, 2.69).quicker_than(&of(3.15, 2.41, 1.84)));
         assert!(of(3.15, 2.41, 1.84).quicker_than(&of(3.35, 1.29, 2.69)));
@@ -392,13 +426,24 @@ mod tests {
 
     /// Draws pictures of `readers` blends for `seconds`, 100 a second, at a cost of `one` or
     /// `piled` milliseconds. Returns how many were drawn in piles.
-    fn play(rule: &mut Rule, now: &mut Instant, seconds: f64, readers: usize, one: f64, piled: f64) -> usize {
+    fn play(
+        rule: &mut Rule,
+        now: &mut Instant,
+        seconds: f64,
+        readers: usize,
+        one: f64,
+        piled: f64,
+    ) -> usize {
         let mut times = [0.0; 2 * TIMED];
         let mut count = 0;
         for _ in 0..(seconds * 100.0) as usize {
             *now += Duration::from_millis(10);
             if rule.phase == Phase::Reading {
-                rule.result(cost(middle(&times[..TIMED])), cost(middle(&times[TIMED..])), *now);
+                rule.result(
+                    cost(middle(&times[..TIMED])),
+                    cost(middle(&times[TIMED..])),
+                    *now,
+                );
             }
             let picture = rule.picture(readers, *now);
             count += usize::from(picture.piles);
@@ -441,11 +486,20 @@ mod tests {
     fn one_odd_trial_changes_nothing() {
         let mut now = Instant::now();
         let mut rule = Rule::new(true, now);
-        assert!(!rule.result(cost(5.0), cost(3.0), now), "once may be chance");
+        assert!(
+            !rule.result(cost(5.0), cost(3.0), now),
+            "once may be chance"
+        );
         now += CONFIRM_PAUSE;
-        assert!(rule.picture(40, now).timed.is_some(), "so it is tried again soon");
+        assert!(
+            rule.picture(40, now).timed.is_some(),
+            "so it is tried again soon"
+        );
         assert!(!rule.result(cost(3.0), cost(5.0), now));
-        assert!(!rule.result(cost(5.0), cost(3.0), now), "twice, but not in a row");
+        assert!(
+            !rule.result(cost(5.0), cost(3.0), now),
+            "twice, but not in a row"
+        );
         assert!(rule.result(cost(5.0), cost(3.0), now));
         assert!(!rule.piles);
     }
@@ -462,13 +516,17 @@ mod tests {
     fn a_trial_times_both_ways_alike() {
         let mut rule = Rule::new(true, Instant::now());
         let now = Instant::now() + LONGEST_PAUSE;
-        let drawn: Vec<Picture> = std::iter::from_fn(|| {
-            (rule.phase != Phase::Reading).then(|| rule.picture(40, now))
-        })
-        .collect();
-        let timed: Vec<(usize, bool)> =
-            drawn.iter().filter_map(|p| Some((p.timed?, p.piles))).collect();
-        assert_eq!(timed, (0..2 * TIMED).map(|n| (n, n < TIMED)).collect::<Vec<_>>());
+        let drawn: Vec<Picture> =
+            std::iter::from_fn(|| (rule.phase != Phase::Reading).then(|| rule.picture(40, now)))
+                .collect();
+        let timed: Vec<(usize, bool)> = drawn
+            .iter()
+            .filter_map(|p| Some((p.timed?, p.piles)))
+            .collect();
+        assert_eq!(
+            timed,
+            (0..2 * TIMED).map(|n| (n, n < TIMED)).collect::<Vec<_>>()
+        );
         assert_eq!(drawn.len(), 2 * TIMED + SETTLE);
         assert!(rule.picture(40, now).piles, "and then on as before");
     }

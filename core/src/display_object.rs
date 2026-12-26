@@ -35,12 +35,12 @@ mod edit_text;
 pub(crate) mod graphic;
 mod interactive;
 pub mod interp;
-pub mod replay;
 mod loader_display;
 mod morph_shape;
 mod movie_clip;
-mod scroll_window;
 pub mod pick_notes;
+pub mod replay;
+mod scroll_window;
 pub mod self_check;
 mod stage;
 mod text;
@@ -218,7 +218,10 @@ impl BitmapCache {
     fn install(&mut self, bitmap: BitmapInfo) -> bool {
         // Compare while the old handle is still alive, without cloning it
         // on every frame of a pulsing filter.
-        let fresh = self.bitmap.as_ref().is_none_or(|old| old.handle != bitmap.handle);
+        let fresh = self
+            .bitmap
+            .as_ref()
+            .is_none_or(|old| old.handle != bitmap.handle);
         self.bitmap = Some(bitmap);
         fresh
     }
@@ -404,7 +407,9 @@ pub fn aqw_test_rasterize<'gc>(context: &mut UpdateContext<'gc>) -> usize {
         if (!child.visible() && earlier.is_none())
             || child.width() < 960.0
             || clip.header_frames() >= 15
-            || ["bmp", "cs", "bounds"].iter().any(|part| name.contains(part))
+            || ["bmp", "cs", "bounds"]
+                .iter()
+                .any(|part| name.contains(part))
             || has_button
         {
             continue;
@@ -419,7 +424,8 @@ pub fn aqw_test_rasterize<'gc>(context: &mut UpdateContext<'gc>) -> usize {
             c: 0.0,
             d: own.d,
             tx: Twips::from_pixels(
-                -origin.x.to_pixels() * f64::from(own.a) + if earlier.is_some() { 3.0 } else { 0.0 },
+                -origin.x.to_pixels() * f64::from(own.a)
+                    + if earlier.is_some() { 3.0 } else { 0.0 },
             ),
             ty: Twips::from_pixels(-origin.y.to_pixels() * f64::from(own.d)),
         };
@@ -487,7 +493,14 @@ pub fn aqw_test_snapshot<'gc>(context: &mut UpdateContext<'gc>) -> bool {
     let transform = Transform::default();
     let blend = swf::BlendMode::Normal;
     let drawn = crate::bitmap::operations::draw(
-        context, bitmap_data, source, transform, false, blend, None, quality,
+        context,
+        bitmap_data,
+        source,
+        transform,
+        false,
+        blend,
+        None,
+        quality,
     );
     if drawn.is_err() {
         return false;
@@ -514,7 +527,10 @@ pub fn aqw_test_scroll<'gc>(context: &mut UpdateContext<'gc>, y: f64) -> usize {
         container
             .iter_render_list()
             .map(biggest)
-            .fold((rows, Some(of)), |best, it| if it.0 > best.0 { it } else { best })
+            .fold(
+                (rows, Some(of)),
+                |best, it| if it.0 > best.0 { it } else { best },
+            )
     }
     let (rows, Some(list)) = biggest(context.stage.into()) else {
         return 0;
@@ -555,7 +571,11 @@ pub fn aqw_test_load<'gc>(context: &mut UpdateContext<'gc>, bytes: Vec<u8>) -> b
         return false;
     };
     loader
-        .call_public_property(load, FunctionArgs::from_slice(&[bytes.into()]), &mut activation)
+        .call_public_property(
+            load,
+            FunctionArgs::from_slice(&[bytes.into()]),
+            &mut activation,
+        )
         .and_then(|_| {
             let args = [loader];
             let args = FunctionArgs::from_slice(&args);
@@ -607,7 +627,11 @@ fn snapshot_cache_info<'gc>(
     let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
     let texture_width = NonZero::new(filter_rect.width() as u32)?;
     let texture_height = NonZero::new(filter_rect.height() as u32)?;
-    if !cache_size_acceptable(texture_width.get(), texture_height.get(), this.swf_version()) {
+    if !cache_size_acceptable(
+        texture_width.get(),
+        texture_height.get(),
+        this.swf_version(),
+    ) {
         return None;
     }
     let handle = context
@@ -621,10 +645,8 @@ fn snapshot_cache_info<'gc>(
     };
 
     // (As `render_base` draws a cached object's picture.)
-    let offset_x =
-        bounds.x_min - base_transform.matrix.tx + Twips::from_pixels_i32(draw_offset.x);
-    let offset_y =
-        bounds.y_min - base_transform.matrix.ty + Twips::from_pixels_i32(draw_offset.y);
+    let offset_x = bounds.x_min - base_transform.matrix.tx + Twips::from_pixels_i32(draw_offset.x);
+    let offset_y = bounds.y_min - base_transform.matrix.ty + Twips::from_pixels_i32(draw_offset.y);
     let mut transform_stack = TransformStack::new();
     transform_stack.push(&Transform {
         color_transform: Default::default(),
@@ -1057,7 +1079,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn perspective_projection(&self) -> Option<PerspectiveProjection> {
-        self.extra.get().and_then(|e| e.perspective_projection.get())
+        self.extra
+            .get()
+            .and_then(|e| e.perspective_projection.get())
     }
 
     pub fn set_perspective_projection(
@@ -1069,7 +1093,9 @@ impl<'gc> DisplayObjectBase<'gc> {
         if perspective_projection.is_none() && self.extra.get().is_none() {
             return false;
         }
-        self.ensure_extras().perspective_projection.replace(perspective_projection)
+        self.ensure_extras()
+            .perspective_projection
+            .replace(perspective_projection)
             != perspective_projection
     }
 
@@ -1301,9 +1327,14 @@ impl<'gc> DisplayObjectBase<'gc> {
         // Preserve the exact value seen by getters even when equal (e.g.
         // signed zero). Shader and displacement inputs may be mutable.
         write.filters = filters;
-        if !changed && !write.filters.iter().any(|filter| {
-            matches!(filter, Filter::ShaderFilter(_) | Filter::DisplacementMapFilter(_))
-        }) {
+        if !changed
+            && !write.filters.iter().any(|filter| {
+                matches!(
+                    filter,
+                    Filter::ShaderFilter(_) | Filter::DisplacementMapFilter(_)
+                )
+            })
+        {
             return false;
         }
         drop(write);
@@ -1406,7 +1437,10 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn sound_transform(&self) -> SoundTransform {
-        self.extra.get().map(|e| e.sound_transform.get()).unwrap_or_default()
+        self.extra
+            .get()
+            .map(|e| e.sound_transform.get())
+            .unwrap_or_default()
     }
 
     pub fn set_sound_transform(&self, sound_transform: SoundTransform) {
@@ -1761,7 +1795,11 @@ pub fn render_base<'gc>(
                 && this.transformed_by_script()
                 && scrolled()
             {
-                let outer = || this.parent().map(|p| p.local_to_global_matrix()).unwrap_or_default();
+                let outer = || {
+                    this.parent()
+                        .map(|p| p.local_to_global_matrix())
+                        .unwrap_or_default()
+                };
                 shifted = interp::widen(outer, (Twips::ZERO, place.ty - before.ty));
             }
         }
@@ -1904,9 +1942,9 @@ pub fn render_base<'gc>(
                     || shapes_pending
                     || cache.is_dirty(&base_transform.matrix, width, height);
                 let part_missing = !redraw
-                    && cache.aqw_part.is_some_and(|part| {
-                        view.is_none_or(|view| !part.covers(view, &filters))
-                    });
+                    && cache
+                        .aqw_part
+                        .is_some_and(|part| view.is_none_or(|view| !part.covers(view, &filters)));
                 let redraw = redraw || part_missing;
                 if dry {
                     if redraw {
@@ -2347,7 +2385,9 @@ pub(crate) fn is_scrolled_list<'gc>(
                 }
                 match row.base().interp.previous_matrix() {
                     // (The mail: the rows go the other way, each with another mail then.)
-                    Some(was) if (was.tx, was.ty) != (row.base().matrix().tx, row.base().matrix().ty) => {
+                    Some(was)
+                        if (was.tx, was.ty) != (row.base().matrix().tx, row.base().matrix().ty) =>
+                    {
                         return false;
                     }
                     Some(_) => stayed = true,
@@ -2440,7 +2480,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
             object_matrix = context.transform_stack.transform().matrix;
             glide = window.and_then(|window| window.draw(&rect, base.interp.was_drawn(), rows));
         }
-        let (x, y) = glide.as_ref().map_or((rect.x_min, rect.y_min), |glide| glide.corner);
+        let (x, y) = glide
+            .as_ref()
+            .map_or((rect.x_min, rect.y_min), |glide| glide.corner);
         if let Some(glide) = &glide {
             let outer = || this.local_to_global_matrix_without_own_scroll_rect();
             _shifted = interp::widen(outer, glide.far);
@@ -3410,7 +3452,11 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn next_scroll_rect(self) -> Rectangle<Twips> {
-        self.base().extra.get().map(|e| e.next_scroll_rect.get()).unwrap_or_default()
+        self.base()
+            .extra
+            .get()
+            .map(|e| e.next_scroll_rect.get())
+            .unwrap_or_default()
     }
 
     #[no_dynamic]
@@ -3425,7 +3471,11 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scaling_grid(self) -> Rectangle<Twips> {
-        self.base().extra.get().map(|e| e.scaling_grid.get()).unwrap_or_default()
+        self.base()
+            .extra
+            .get()
+            .map(|e| e.scaling_grid.get())
+            .unwrap_or_default()
     }
 
     #[no_dynamic]
@@ -5105,7 +5155,8 @@ pub mod settle {
                     per(nanos) / 1000.0,
                 );
             }
-            let blocked = BLOCKED.with(|counts| std::array::from_fn::<u64, 15, _>(|i| counts[i].take()));
+            let blocked =
+                BLOCKED.with(|counts| std::array::from_fn::<u64, 15, _>(|i| counts[i].take()));
             let samples = BLOCKED_SAMPLES.take();
             if nested > 0 {
                 let reasons = BLOCKS
@@ -5127,7 +5178,11 @@ pub mod settle {
                 );
             }
             STATS.with(|s| {
-                s.set(Stats { violations: stats.violations, work: stats.work, ..Stats::default() })
+                s.set(Stats {
+                    violations: stats.violations,
+                    work: stats.work,
+                    ..Stats::default()
+                })
             });
         }
     }
@@ -5226,7 +5281,13 @@ pub mod settle {
                 let nested = NESTED.get();
                 let before = STATS.get();
                 let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
-                clip.goto_frame(context, GotoInfo { frame, stop_or_play });
+                clip.goto_frame(
+                    context,
+                    GotoInfo {
+                        frame,
+                        stop_or_play,
+                    },
+                );
                 assert_eq!(NESTED.get(), nested + 1);
                 assert_eq!(clip.current_frame(), frame);
                 let after = STATS.get();
@@ -5350,7 +5411,10 @@ pub mod settle {
                 for child in walk_children(root.iter_render_list(), phase) {
                     seen.push(child.depth());
                     if child.depth() == 2 {
-                        assert_eq!(STATS.get().skipped[phase] - before, if count { 1 } else { 0 });
+                        assert_eq!(
+                            STATS.get().skipped[phase] - before,
+                            if count { 1 } else { 0 }
+                        );
                         // Simulate a script invalidating a later sibling while
                         // also replacing it in the live display list.
                         later.unsettle();
@@ -5366,7 +5430,10 @@ pub mod settle {
                 } else {
                     assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
                 }
-                assert_eq!(STATS.get().skipped[phase] - before, if count { 4 } else { 0 });
+                assert_eq!(
+                    STATS.get().skipped[phase] - before,
+                    if count { 4 } else { 0 }
+                );
             }
         });
     }
@@ -5562,7 +5629,9 @@ fn aqw_log_oversize_parts<'gc>(
     }
     let own = *matrix * object.self_bounds(BoundsMode::Engine);
     let total = object.render_bounds_with_transform(matrix, true, view_matrix);
-    let huge = |r: &Rectangle<Twips>| r.is_valid() && (r.width().to_pixels() > 20000.0 || r.height().to_pixels() > 20000.0);
+    let huge = |r: &Rectangle<Twips>| {
+        r.is_valid() && (r.width().to_pixels() > 20000.0 || r.height().to_pixels() > 20000.0)
+    };
     if !huge(&total) {
         return;
     }
@@ -5575,10 +5644,19 @@ fn aqw_log_oversize_parts<'gc>(
         "  {}{:?} [{class}] {:?}: own {:?} total {:?}; matrix a {} b {} c {} d {} tx {} ty {}; filters {:?}; scroll_rect {:?}",
         "  ".repeat(depth),
         object.name(),
-        format!("{object:?}").split('(').next().unwrap_or_default().to_string(),
+        format!("{object:?}")
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
         own,
         total,
-        m.a, m.b, m.c, m.d, m.tx.to_pixels(), m.ty.to_pixels(),
+        m.a,
+        m.b,
+        m.c,
+        m.d,
+        m.tx.to_pixels(),
+        m.ty.to_pixels(),
         object.filters(),
         object.scroll_rect(),
     );
@@ -5733,35 +5811,33 @@ fn cache_reduction<'gc>(
     };
     // The texture `render_base` would ask for (`margin`: one pixel more each way for
     // `stabilize_cache_bounds`), or `None` past the u16 limit it has.
-    let texture_size = |view: &Matrix,
-                        bounds: &Rectangle<Twips>,
-                        margin: f64|
-     -> Option<(u32, u32)> {
-        let width = bounds.width().to_pixels().ceil().max(0.0) + margin;
-        let height = bounds.height().to_pixels().ceil().max(0.0) + margin;
-        if width > u16::MAX as f64 || height > u16::MAX as f64 {
-            return None;
-        }
-        let mut rect = Rectangle {
-            x_min: Twips::ZERO,
-            x_max: Twips::from_pixels(width),
-            y_min: Twips::ZERO,
-            y_max: Twips::from_pixels(height),
+    let texture_size =
+        |view: &Matrix, bounds: &Rectangle<Twips>, margin: f64| -> Option<(u32, u32)> {
+            let width = bounds.width().to_pixels().ceil().max(0.0) + margin;
+            let height = bounds.height().to_pixels().ceil().max(0.0) + margin;
+            if width > u16::MAX as f64 || height > u16::MAX as f64 {
+                return None;
+            }
+            let mut rect = Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(width),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(height),
+            };
+            for filter in filters {
+                let mut filter = filter.clone();
+                filter.scale(view.a, view.d);
+                rect = filter.calculate_dest_rect(rect);
+            }
+            let width = rect.x_max.to_pixels().ceil() - rect.x_min.to_pixels().floor();
+            let height = rect.y_max.to_pixels().ceil() - rect.y_min.to_pixels().floor();
+            Some(cache_texture_size(
+                width.max(0.0) as u32,
+                height.max(0.0) as u32,
+                filters,
+                opaque_background,
+            ))
         };
-        for filter in filters {
-            let mut filter = filter.clone();
-            filter.scale(view.a, view.d);
-            rect = filter.calculate_dest_rect(rect);
-        }
-        let width = rect.x_max.to_pixels().ceil() - rect.x_min.to_pixels().floor();
-        let height = rect.y_max.to_pixels().ceil() - rect.y_min.to_pixels().floor();
-        Some(cache_texture_size(
-            width.max(0.0) as u32,
-            height.max(0.0) as u32,
-            filters,
-            opaque_background,
-        ))
-    };
     let fits = |size: Option<(u32, u32)>| {
         size.is_some_and(|(width, height)| cache_size_acceptable(width, height, swf_version))
     };
@@ -5837,8 +5913,9 @@ fn stabilize_cache_bounds(
     }
     let rel_x = (bounds.x_min - matrix.tx).get();
     let rel_y = (bounds.y_min - matrix.ty).get();
-    let (phase_x, phase_y) =
-        *cache.aqw_phase.get_or_insert((rel_x.rem_euclid(20), rel_y.rem_euclid(20)));
+    let (phase_x, phase_y) = *cache
+        .aqw_phase
+        .get_or_insert((rel_x.rem_euclid(20), rel_y.rem_euclid(20)));
     // Largest value <= rel that is congruent to the phase (mod one pixel).
     let snap = |rel: i32, phase: i32| rel - (rel - phase).rem_euclid(20);
     Rectangle {

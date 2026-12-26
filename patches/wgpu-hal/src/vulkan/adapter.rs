@@ -2997,7 +2997,8 @@ impl super::Adapter {
         // gets a 32 MiB block size. Keep explicit memory hints and test overrides.
         let fixed_layer_blocks = cfg!(windows)
             && self.phd_capabilities.properties.vendor_id == crate::auxil::db::amd::VENDOR
-            && self.phd_capabilities.properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+            && self.phd_capabilities.properties.device_type
+                == vk::PhysicalDeviceType::INTEGRATED_GPU
             && matches!(memory_hints, wgt::MemoryHints::MemoryUsage)
             && std::env::var_os("RUFFLE_POOLED_BLOCK_MB").is_none();
         let kind_allocator = |kind: u8| {

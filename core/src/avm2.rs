@@ -228,7 +228,8 @@ mod broadcast_name_tests {
         player.mutate_with_update_context(|ctx| {
             for (slot, &name) in BROADCAST_WHITELIST.iter().enumerate() {
                 let first = Avm2::new_broadcast_event(ctx, slot);
-                let cached = ctx.avm2.broadcast_names[slot].expect("first dispatch caches the name");
+                let cached =
+                    ctx.avm2.broadcast_names[slot].expect("first dispatch caches the name");
                 first.event_mut(ctx.gc()).set_cancelable(true);
                 first.event_mut(ctx.gc()).cancel();
                 let second = Avm2::new_broadcast_event(ctx, slot);
@@ -265,13 +266,12 @@ mod loader_anchor_tests {
                 let movie = *ctx.root_swf;
                 let domain = ctx.avm2.stage_domain();
                 let mut activation = Activation::from_domain(ctx, domain);
-                let keep = LoaderInfoObject::not_yet_loaded(
-                    &mut activation, movie, None, None, true,
-                ).unwrap();
+                let keep =
+                    LoaderInfoObject::not_yet_loaded(&mut activation, movie, None, None, true)
+                        .unwrap();
                 for _ in 0..32 {
-                    LoaderInfoObject::not_yet_loaded(
-                        &mut activation, movie, None, None, true,
-                    ).unwrap();
+                    LoaderInfoObject::not_yet_loaded(&mut activation, movie, None, None, true)
+                        .unwrap();
                 }
                 let ctx = &mut *activation.context;
                 assert_eq!(ctx.avm2.loader_infos.len(), baseline + 33);
@@ -283,7 +283,9 @@ mod loader_anchor_tests {
             assert_eq!(ctx.avm2.loader_infos.len(), baseline + 1);
             let keep = *ctx.dynamic_root.fetch(&root);
             assert!(ctx.avm2.loader_infos.iter().any(|info| {
-                info.0.upgrade(ctx.gc()).is_some_and(|obj| Gc::ptr_eq(obj, keep.0))
+                info.0
+                    .upgrade(ctx.gc())
+                    .is_some_and(|obj| Gc::ptr_eq(obj, keep.0))
             }));
         });
         drop(root);
@@ -515,7 +517,9 @@ impl<'gc> Avm2<'gc> {
                 && let Some(loader_info) = weak.0.upgrade(fc)
             {
                 let loader_info = object::LoaderInfoObject(loader_info);
-                anchored.insert(crate::library::Library::movie_addr(loader_info.loader_stream().movie()));
+                anchored.insert(crate::library::Library::movie_addr(
+                    loader_info.loader_stream().movie(),
+                ));
             }
         }
         for anchor in &self.code_anchors {
@@ -599,7 +603,10 @@ impl<'gc> Avm2<'gc> {
     /// Broadcast a built-in event to DisplayObjects. Nested timeline jumps
     /// can do this dozens of times per frame, often with no listeners.
     pub fn broadcast_display_event(context: &mut UpdateContext<'gc>, name: &'static str) {
-        let Some(slot) = BROADCAST_WHITELIST.iter().position(|x| *x == name.as_bytes()) else {
+        let Some(slot) = BROADCAST_WHITELIST
+            .iter()
+            .position(|x| *x == name.as_bytes())
+        else {
             return;
         };
         let len = context.avm2.broadcast_list[slot].len();
@@ -721,7 +728,10 @@ impl<'gc> Avm2<'gc> {
             .context
             .avm2
             .code_anchors
-            .push(crate::library::MovieAnchor::new(tunit.downgrade_erased(), tunit.movie()));
+            .push(crate::library::MovieAnchor::new(
+                tunit.downgrade_erased(),
+                tunit.movie(),
+            ));
         tunit.load_classes(&mut activation)?;
         for i in 0..num_scripts {
             tunit.load_script(i as u32, &mut activation)?;

@@ -262,7 +262,8 @@ impl ShapeUploader {
             .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
         let bytes = (vertices.len() + indices.len()) as u64;
         self.written += bytes;
-        if self.join_geometry && bytes <= JOIN_LIMIT && !vertices.is_empty() && !indices.is_empty() {
+        if self.join_geometry && bytes <= JOIN_LIMIT && !vertices.is_empty() && !indices.is_empty()
+        {
             let (v, i, joined) = self.mesh_arena.alloc_geometry(
                 device,
                 &mut self.belt,
@@ -304,8 +305,7 @@ impl ShapeUploader {
         if std::mem::take(&mut self.written) > BELT_KEEP {
             // Its buffers are freed when the GPU is done with the copies.
             self.belt.finish();
-            self.belt =
-                wgpu::util::StagingBelt::new(self.descriptors.device.clone(), BELT_CHUNK);
+            self.belt = wgpu::util::StagingBelt::new(self.descriptors.device.clone(), BELT_CHUNK);
             self.belts_dropped += 1;
         } else {
             self.belt.finish_and_recall_on_submit(&encoder);
@@ -332,10 +332,7 @@ pub fn take(uploader: &Option<SharedUploader>) -> Option<wgpu::CommandEncoder> {
 }
 
 /// `encoders` with the uploads' encoder ahead of them, if there is one.
-pub fn ahead_of(
-    uploads: Option<wgpu::CommandEncoder>,
-    mut encoders: Vec<Segment>,
-) -> Vec<Segment> {
+pub fn ahead_of(uploads: Option<wgpu::CommandEncoder>, mut encoders: Vec<Segment>) -> Vec<Segment> {
     if let Some(uploads) = uploads {
         encoders.insert(0, uploads.into());
     }

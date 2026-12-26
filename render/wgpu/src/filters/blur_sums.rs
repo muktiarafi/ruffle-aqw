@@ -52,14 +52,18 @@ struct Plan {
 
 /// Whether a blur does anything in either direction (a width of 1 or less does nothing).
 fn blurs(filter: &BlurFilterArgs) -> bool {
-    filter.num_passes() > 0 && (filter.blur_x > swf::Fixed16::ONE || filter.blur_y > swf::Fixed16::ONE)
+    filter.num_passes() > 0
+        && (filter.blur_x > swf::Fixed16::ONE || filter.blur_y > swf::Fixed16::ONE)
 }
 
 impl Plan {
     fn new(slots: &[(Slot, Option<BlurFilterArgs>)]) -> Self {
         // (A slot that isn't blurred is copied, in the first round.)
         let rounds_of = |filter: &Option<BlurFilterArgs>| {
-            filter.as_ref().filter(|filter| blurs(filter)).map_or(1, |filter| filter.num_passes())
+            filter
+                .as_ref()
+                .filter(|filter| blurs(filter))
+                .map_or(1, |filter| filter.num_passes())
         };
         let mut order: Vec<_> = slots.iter().collect();
         order.sort_by_key(|(_, filter)| std::cmp::Reverse(rounds_of(filter)));
@@ -76,18 +80,33 @@ impl Plan {
                 let full_size = filter
                     .as_ref()
                     .filter(|filter| blurs(filter))
-                    .map_or(1.0, |f| if vertical { f.blur_y } else { f.blur_x }.to_f32().min(255.0));
+                    .map_or(1.0, |f| {
+                        if vertical { f.blur_y } else { f.blur_x }
+                            .to_f32()
+                            .min(255.0)
+                    });
                 // As in `BlurFilter::apply`; a width of 1 or less leaves a texel as it is.
                 let params = if full_size > 1.0 {
                     let radius = (full_size - 1.0) / 2.0;
                     let m = radius.ceil() - 1.0;
-                    [full_size, m, ((radius - m) * 255.0).floor() / 255.0, f32::from(vertical)]
+                    [
+                        full_size,
+                        m,
+                        ((radius - m) * 255.0).floor() / 255.0,
+                        f32::from(vertical),
+                    ]
                 } else {
                     [1.0, 0.0, 0.0, f32::from(vertical)]
                 };
-                plan.jobs.push(Job { rect: [slot.x, slot.y, slot.width, slot.height], params });
-                let (along, across) =
-                    if vertical { (slot.height, slot.width) } else { (slot.width, slot.height) };
+                plan.jobs.push(Job {
+                    rect: [slot.x, slot.y, slot.width, slot.height],
+                    params,
+                });
+                let (along, across) = if vertical {
+                    (slot.height, slot.width)
+                } else {
+                    (slot.width, slot.height)
+                };
                 for line in 0..across.div_ceil(SPAN) {
                     for stretch in 0..along.div_ceil(SPAN) {
                         plan.tiles[d].push(job | stretch << 12 | line << 22);
@@ -141,8 +160,10 @@ fn shader(channels: Channels, from_color: bool) -> String {
             "vec4<f32>(value, 0.0, 0.0, 1.0)",
         ),
     };
-    let rest = include_str!("../../shaders/filter/blur_sums.wgsl")
-        .replace("texture_storage_2d<FORMAT", &format!("texture_storage_2d<{format}"));
+    let rest = include_str!("../../shaders/filter/blur_sums.wgsl").replace(
+        "texture_storage_2d<FORMAT",
+        &format!("texture_storage_2d<{format}"),
+    );
     format!(
         "alias Texel = {texel};\n\
          fn pick(texel: vec4<f32>) -> Texel {{ return {pick}; }}\n\
@@ -156,18 +177,22 @@ impl Variant {
         self.pipelines[usize::from(from_color)].get_or_init(|| {
             let _timer =
                 crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
-            let module = descriptors.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: create_debug_label!("Shader filter/blur_sums.wgsl").as_deref(),
-                source: wgpu::ShaderSource::Wgsl(shader(self.channels, from_color).into()),
-            });
-            descriptors.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: create_debug_label!("Blur sums").as_deref(),
-                layout: Some(&self.pipeline_layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            let module = descriptors
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: create_debug_label!("Shader filter/blur_sums.wgsl").as_deref(),
+                    source: wgpu::ShaderSource::Wgsl(shader(self.channels, from_color).into()),
+                });
+            descriptors
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: create_debug_label!("Blur sums").as_deref(),
+                    layout: Some(&self.pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
         })
     }
 }
@@ -194,16 +219,22 @@ impl BlurSums {
         };
         let variant = |channels: Channels| {
             let entries = [
-                entry(0, wgpu::BindingType::Texture {
-                    multisampled: false,
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                }),
-                entry(1, wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: channels.format(),
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                }),
+                entry(
+                    0,
+                    wgpu::BindingType::Texture {
+                        multisampled: false,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+                entry(
+                    1,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: channels.format(),
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
                 entry(2, list),
                 entry(3, list),
             ];
@@ -217,7 +248,12 @@ impl BlurSums {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            Variant { channels, layout, pipeline_layout, pipelines: Default::default() }
+            Variant {
+                channels,
+                layout,
+                pipeline_layout,
+                pipelines: Default::default(),
+            }
         };
         let writes_alpha = supported
             && device
@@ -319,7 +355,11 @@ impl BlurSums {
                 .copy_from_slice(part);
         }
 
-        let size = wgpu::Extent3d { width: page.0, height: page.1, depth_or_array_layers: 1 };
+        let size = wgpu::Extent3d {
+            width: page.0,
+            height: page.1,
+            depth_or_array_layers: 1,
+        };
         let across = CommandTarget::new_written(descriptors, texture_pool, size, channels.format());
         let result = CommandTarget::new_written(descriptors, texture_pool, size, channels.format());
         let bind = |from: &wgpu::TextureView, to: &wgpu::TextureView, vertical: usize| {
@@ -342,14 +382,21 @@ impl BlurSums {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(to),
                     },
-                    wgpu::BindGroupEntry { binding: 2, resource: part(0) },
-                    wgpu::BindGroupEntry { binding: 3, resource: part(1 + vertical) },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: part(0),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: part(1 + vertical),
+                    },
                 ],
             })
         };
         let first = bind(source, across.color_view(), 0);
         let down = bind(across.color_view(), result.color_view(), 1);
-        let again = (plan.rounds.len() > 1).then(|| bind(result.color_view(), across.color_view(), 0));
+        let again =
+            (plan.rounds.len() > 1).then(|| bind(result.color_view(), across.color_view(), 0));
 
         crate::perf_counters::inc(crate::perf_counters::RENDER_PASS);
         let mut pass = draw_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -359,7 +406,15 @@ impl BlurSums {
         let from_color = channels == Channels::Alpha;
         pass.set_pipeline(variant.pipeline(descriptors, from_color));
         for (n, [horizontal, vertical]) in plan.rounds.iter().enumerate() {
-            pass.set_bind_group(0, if n == 0 { &first } else { again.as_ref().expect("more rounds") }, &[]);
+            pass.set_bind_group(
+                0,
+                if n == 0 {
+                    &first
+                } else {
+                    again.as_ref().expect("more rounds")
+                },
+                &[],
+            );
             pass.dispatch_workgroups(*horizontal, 1, 1);
             if n == 0 && from_color {
                 pass.set_pipeline(variant.pipeline(descriptors, false));
@@ -407,7 +462,12 @@ mod tests {
     /// doesn't have leave it alone.
     #[test]
     fn every_texel_is_blurred_once_a_round() {
-        let slot = |x, width, height| Slot { x, y: 3, width, height };
+        let slot = |x, width, height| Slot {
+            x,
+            y: 3,
+            width,
+            height,
+        };
         let slots = [
             (slot(0, 1, 1), None),
             (slot(10, 64, 65), blur(4.0, 4.0, 1)),
@@ -426,7 +486,11 @@ mod tests {
                     let job = plan.jobs[(tile & 0xfff) as usize];
                     assert_eq!(job.params[3], d as f32);
                     let [x, _, width, height] = job.rect;
-                    let (along, across) = if d == 1 { (height, width) } else { (width, height) };
+                    let (along, across) = if d == 1 {
+                        (height, width)
+                    } else {
+                        (width, height)
+                    };
                     let (stretch, line) = (((tile >> 12) & 0x3ff) * SPAN, (tile >> 22) * SPAN);
                     assert!(stretch < along && line < across);
                     let texels = (along - stretch).min(SPAN) * (across - line).min(SPAN);
@@ -453,8 +517,14 @@ mod tests {
     #[test]
     fn the_weights_add_up() {
         for width in [1.5f32, 2.0, 3.0, 4.0, 5.8, 17.25, 255.0] {
-            let slot = Slot { x: 0, y: 0, width: 9, height: 9 };
-            let [full_size, m, weight, _] = Plan::new(&[(slot, blur(width, width, 1))]).jobs[0].params;
+            let slot = Slot {
+                x: 0,
+                y: 0,
+                width: 9,
+                height: 9,
+            };
+            let [full_size, m, weight, _] =
+                Plan::new(&[(slot, blur(width, width, 1))]).jobs[0].params;
             // (In 65536ths.)
             assert!((full_size - width).abs() < 1.0 / 32768.0);
             assert!((2.0 * m + 1.0 + 2.0 * weight - width).abs() <= 2.1 / 255.0);

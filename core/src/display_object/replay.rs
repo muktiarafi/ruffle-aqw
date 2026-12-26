@@ -16,9 +16,9 @@ use crate::display_object::graphic::Graphic;
 use crate::display_object::{
     DisplayObject, DisplayObjectBase, RenderOptions, TDisplayObject, interp, render_base,
 };
-use ruffle_render::blend::ExtendedBlendMode;
 use crate::tessellation_cache::{Measure, TessellationCache};
 use gc_arena::Collect;
+use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::tessellator::EdgeMode;
@@ -148,12 +148,14 @@ enum Fault {
 
 fn fault() -> Fault {
     static FAULT: std::sync::OnceLock<Fault> = std::sync::OnceLock::new();
-    *FAULT.get_or_init(|| match std::env::var("RUFFLE_LEAN_RENDER_FAULT").as_deref() {
-        Err(_) => Fault::None,
-        Ok("climb") => Fault::Climb,
-        Ok("invalidate") => Fault::Invalidate,
-        Ok(_) => Fault::All,
-    })
+    *FAULT.get_or_init(
+        || match std::env::var("RUFFLE_LEAN_RENDER_FAULT").as_deref() {
+            Err(_) => Fault::None,
+            Ok("climb") => Fault::Climb,
+            Ok("invalidate") => Fault::Invalidate,
+            Ok(_) => Fault::All,
+        },
+    )
 }
 
 /// Whether recordings are kept for lean render, and objects marked dirty.
@@ -210,7 +212,8 @@ impl Note {
     }
 
     fn stamp(&self, generation: u32, node: u32) {
-        self.stamp.set((u64::from(generation) << 32) | u64::from(node));
+        self.stamp
+            .set((u64::from(generation) << 32) | u64::from(node));
     }
 
     /// Its node in the recording of `generation`, if it was stamped for it.
@@ -382,7 +385,10 @@ fn describe(object: DisplayObject<'_>) -> String {
 /// The check: a branch of the last program (`node`) gave other commands than its walk. The
 /// deepest node below it of which that is true too (the node itself, if none is).
 fn blame<'gc>(context: &mut RenderContext<'_, 'gc>, prev: &Program<'gc>, node: u32) -> u32 {
-    let end = prev.nodes[node as usize].seg.nodes_end.min(prev.nodes.len() as u32);
+    let end = prev.nodes[node as usize]
+        .seg
+        .nodes_end
+        .min(prev.nodes.len() as u32);
     let drawn = Drawn {
         nodes: &prev.nodes,
         drawn: &prev.drawn,
@@ -492,16 +498,34 @@ pub(crate) fn difference(reused: &[Command], walked: &[Command]) -> Option<Strin
                 },
             ) => a == b && same_transform(ta, tb) && sa == sb && same_debug(pa, pb) && ra == rb,
             (
-                Command::RenderStage3D { bitmap: a, transform: ta },
-                Command::RenderStage3D { bitmap: b, transform: tb },
+                Command::RenderStage3D {
+                    bitmap: a,
+                    transform: ta,
+                },
+                Command::RenderStage3D {
+                    bitmap: b,
+                    transform: tb,
+                },
             ) => a == b && same_transform(ta, tb),
             (
-                Command::RenderShape { shape: a, transform: ta },
-                Command::RenderShape { shape: b, transform: tb },
+                Command::RenderShape {
+                    shape: a,
+                    transform: ta,
+                },
+                Command::RenderShape {
+                    shape: b,
+                    transform: tb,
+                },
             ) => crate::tessellation_cache::made_alike(a, b) && same_transform(ta, tb),
             (
-                Command::RenderAlphaMask { maskee_commands: a, mask_commands: ma },
-                Command::RenderAlphaMask { maskee_commands: b, mask_commands: mb },
+                Command::RenderAlphaMask {
+                    maskee_commands: a,
+                    mask_commands: ma,
+                },
+                Command::RenderAlphaMask {
+                    maskee_commands: b,
+                    mask_commands: mb,
+                },
             ) => {
                 if let Some(inner) = difference(&a.commands, &b.commands)
                     .or_else(|| difference(&ma.commands, &mb.commands))
@@ -511,16 +535,34 @@ pub(crate) fn difference(reused: &[Command], walked: &[Command]) -> Option<Strin
                 true
             }
             (
-                Command::DrawRect { color: a, matrix: ma },
-                Command::DrawRect { color: b, matrix: mb },
+                Command::DrawRect {
+                    color: a,
+                    matrix: ma,
+                },
+                Command::DrawRect {
+                    color: b,
+                    matrix: mb,
+                },
             )
             | (
-                Command::DrawLine { color: a, matrix: ma },
-                Command::DrawLine { color: b, matrix: mb },
+                Command::DrawLine {
+                    color: a,
+                    matrix: ma,
+                },
+                Command::DrawLine {
+                    color: b,
+                    matrix: mb,
+                },
             )
             | (
-                Command::DrawLineRect { color: a, matrix: ma },
-                Command::DrawLineRect { color: b, matrix: mb },
+                Command::DrawLineRect {
+                    color: a,
+                    matrix: ma,
+                },
+                Command::DrawLineRect {
+                    color: b,
+                    matrix: mb,
+                },
             ) => a == b && ma == mb,
             (Command::PushMask, Command::PushMask)
             | (Command::ActivateMask, Command::ActivateMask)
@@ -544,8 +586,14 @@ pub(crate) fn difference(reused: &[Command], walked: &[Command]) -> Option<Strin
                 command_name(pair.1),
                 match pair {
                     (
-                        Command::RenderShape { shape: a, transform: ta },
-                        Command::RenderShape { shape: b, transform: tb },
+                        Command::RenderShape {
+                            shape: a,
+                            transform: ta,
+                        },
+                        Command::RenderShape {
+                            shape: b,
+                            transform: tb,
+                        },
                     ) => format!(
                         " (the same tessellation: {} ({} and {}), the same transform: {}{})",
                         crate::tessellation_cache::made_alike(a, b),
@@ -555,12 +603,26 @@ pub(crate) fn difference(reused: &[Command], walked: &[Command]) -> Option<Strin
                         transforms_apart(ta, tb)
                     ),
                     (
-                        Command::DrawRect { color: a, matrix: ma },
-                        Command::DrawRect { color: b, matrix: mb },
+                        Command::DrawRect {
+                            color: a,
+                            matrix: ma,
+                        },
+                        Command::DrawRect {
+                            color: b,
+                            matrix: mb,
+                        },
                     ) => format!(" (colour {a:?} and {b:?}, the same matrix: {})", ma == mb),
                     (
-                        Command::RenderBitmap { bitmap: a, transform: ta, .. },
-                        Command::RenderBitmap { bitmap: b, transform: tb, .. },
+                        Command::RenderBitmap {
+                            bitmap: a,
+                            transform: ta,
+                            ..
+                        },
+                        Command::RenderBitmap {
+                            bitmap: b,
+                            transform: tb,
+                            ..
+                        },
                     ) => format!(
                         " (the same bitmap: {}, the same transform: {}{})",
                         a == b,
@@ -589,11 +651,24 @@ fn transforms_apart(a: &Transform, b: &Transform) -> String {
     let (ma, mb) = (&a.matrix, &b.matrix);
     let mut out = format!(
         ": [{} {} {} {} {:.2} {:.2}] and [{} {} {} {} {:.2} {:.2}] px",
-        ma.a, ma.b, ma.c, ma.d, ma.tx.to_pixels(), ma.ty.to_pixels(),
-        mb.a, mb.b, mb.c, mb.d, mb.tx.to_pixels(), mb.ty.to_pixels()
+        ma.a,
+        ma.b,
+        ma.c,
+        ma.d,
+        ma.tx.to_pixels(),
+        ma.ty.to_pixels(),
+        mb.a,
+        mb.b,
+        mb.c,
+        mb.d,
+        mb.tx.to_pixels(),
+        mb.ty.to_pixels()
     );
     if a.color_transform != b.color_transform {
-        out.push_str(&format!("; colour {:?} and {:?}", a.color_transform, b.color_transform));
+        out.push_str(&format!(
+            "; colour {:?} and {:?}",
+            a.color_transform, b.color_transform
+        ));
     }
     out
 }
@@ -931,7 +1006,11 @@ impl<'gc> Recorder<'gc> {
     /// The stage is about to be walked, with `scene`. Returns how many commands the last
     /// lean recording's picture had (room to make for this one's).
     pub(crate) fn scene(&mut self, scene: Scene) -> usize {
-        if self.prev.as_ref().is_some_and(|prev| prev.scene != Some(scene)) {
+        if self
+            .prev
+            .as_ref()
+            .is_some_and(|prev| prev.scene != Some(scene))
+        {
             self.prev = None;
         }
         self.scene = Some(scene);
@@ -1099,14 +1178,18 @@ impl<'gc> Recorder<'gc> {
                             path = format!("/{}{path}", describe(o));
                             at = o.parent();
                         }
-                        lean_found(object, format!("{what}; the deepest branch that differs: {path}"));
+                        lean_found(
+                            object,
+                            format!("{what}; the deepest branch that differs: {path}"),
+                        );
                     }
                 }
             }
             context.commands.commands.extend(walked.commands);
             if result.is_err() && invalid.is_none() {
                 // (What was walked has no ops: this recording can't be used.)
-                *invalid = Some("lean render's check: a branch couldn't be drawn again".to_string());
+                *invalid =
+                    Some("lean render's check: a branch couldn't be drawn again".to_string());
             }
         } else {
             let before = context.commands.commands.len();
@@ -1208,7 +1291,11 @@ impl<'gc> Recorder<'gc> {
             return;
         }
         let list = self.lists.last_mut().expect("a list");
-        let node = self.path.last().copied().filter(|&n| self.nodes[n as usize].moving);
+        let node = self
+            .path
+            .last()
+            .copied()
+            .filter(|&n| self.nodes[n as usize].moving);
         let mut failed = None;
         let mut placeholder = false;
         for command in &commands.commands[list.accounted.min(commands.commands.len())..] {
@@ -1356,11 +1443,9 @@ impl<'gc> Recorder<'gc> {
         let parent = self.path.last().copied().unwrap_or(NONE);
         let outer = stack.transform();
         let recorded = outer.then(drawn);
-        let changes = from.is_some_and(|(matrix, color)| {
-            matrix != real.matrix || color != real.color_transform
-        });
-        let moving =
-            changes || follows || (parent != NONE && self.nodes[parent as usize].moving);
+        let changes = from
+            .is_some_and(|(matrix, color)| matrix != real.matrix || color != real.color_transform);
+        let moving = changes || follows || (parent != NONE && self.nodes[parent as usize].moving);
         let index = self.nodes.len() as u32;
         if follows {
             self.followers.push((index, object));
@@ -1639,9 +1724,8 @@ pub(crate) fn reuse_branch<'gc>(
     };
     let parent = recorder.path.last().copied();
     let outer = context.transform_stack.transform();
-    let moving = from.is_some_and(|(matrix, color)| {
-        matrix != real.matrix || color != real.color_transform
-    });
+    let moving =
+        from.is_some_and(|(matrix, color)| matrix != real.matrix || color != real.color_transform);
     if !old.seg.usable
         || moving
         || !(options.skip_masks && options.apply_transform && options.apply_matrix)
@@ -1830,7 +1914,10 @@ impl<'gc> Program<'gc> {
         let t = interp::amount().unwrap_or(1.0);
         if t < 1.0
             && (!self.followers.is_empty()
-                || self.moving.iter().any(|&n| self.nodes[n as usize].from.is_some()))
+                || self
+                    .moving
+                    .iter()
+                    .any(|&n| self.nodes[n as usize].from.is_some()))
         {
             interp::note_blend();
         }
@@ -1888,12 +1975,15 @@ impl<'gc> Program<'gc> {
         let drawn = Drawn {
             nodes: &self.nodes,
             // (As the replay drew them, the fault included.)
-            drawn: if self_check::replay_fault() { &[] } else { &self.drawn },
+            drawn: if self_check::replay_fault() {
+                &[]
+            } else {
+                &self.drawn
+            },
             fresh: false,
             dragged: self.dragged(),
         };
-        let by_node =
-            !self.node_objects.is_empty() && self.node_objects.len() == self.nodes.len();
+        let by_node = !self.node_objects.is_empty() && self.node_objects.len() == self.nodes.len();
         if self.clean {
             if let Some(what) = difference(&replayed.commands, &walked.commands) {
                 let deepest = if by_node {
@@ -2119,13 +2209,20 @@ fn run<'gc>(
                 if Measure::of(&transform.matrix) != *measure {
                     return Err("a drawing changed scale".to_string());
                 }
-                context.commands.commands.push(with_transform(command, transform));
+                context
+                    .commands
+                    .commands
+                    .push(with_transform(command, transform));
             }
             Op::Shape { node, source } => {
                 let transform = drawn.get(*node);
                 if let Some(shape) = Graphic::handle_for(
                     context,
-                    |library| library.library_at(source.movie).map(|library| library.movie()),
+                    |library| {
+                        library
+                            .library_at(source.movie)
+                            .map(|library| library.movie())
+                    },
                     &source.shape,
                     &source.cache,
                     Measure::of(&transform.matrix),
@@ -2144,7 +2241,10 @@ fn run<'gc>(
             } => {
                 let transform = drawn.get(*node);
                 if !drawn.fresh && Measure::of(&transform.matrix) == *measure {
-                    context.commands.commands.push(with_transform(command, transform));
+                    context
+                        .commands
+                        .commands
+                        .push(with_transform(command, transform));
                 } else {
                     context.transform_stack.push_absolute(transform);
                     match objects[*object as usize] {
@@ -2480,11 +2580,13 @@ mod tests {
         assert!(!base.transformed_by_script());
         assert!(!base.set_x(Twips::ZERO));
         assert!(base.transformed_by_script());
-        let filters = || Box::new([Filter::BlurFilter(swf::BlurFilter {
-            blur_x: swf::Fixed16::from_f64(4.0),
-            blur_y: swf::Fixed16::from_f64(4.0),
-            flags: swf::BlurFilterFlags::from_passes(1),
-        })]);
+        let filters = || {
+            Box::new([Filter::BlurFilter(swf::BlurFilter {
+                blur_x: swf::Fixed16::from_f64(4.0),
+                blur_y: swf::Fixed16::from_f64(4.0),
+                flags: swf::BlurFilterFlags::from_passes(1),
+            })])
+        };
         assert!(base.set_filters(filters()));
         begin_recording(10);
         let before = changes();
@@ -2557,7 +2659,10 @@ mod tests {
         assert!(!base.set_perspective_projection(None));
         assert!(base.extra.get().is_none());
 
-        let quiet = SoundTransform { volume: 20, ..Default::default() };
+        let quiet = SoundTransform {
+            volume: 20,
+            ..Default::default()
+        };
         base.set_sound_transform(quiet);
         assert!(base.set_perspective_projection(Some(PerspectiveProjection::default())));
         base.set_z(4.5);
@@ -2580,23 +2685,28 @@ mod tests {
             let mut recorder = Recorder::new();
             let commands = CommandList::default();
             let mut stack = TransformStack::new();
-            let push = |recorder: &mut Recorder<'gc>, stack: &mut TransformStack, x, moving: bool| {
-                let mut local = Transform::default();
-                local.matrix.tx = Twips::new(x);
-                let previous = if moving { Matrix::default() } else { local.matrix };
-                let from = Some((previous, local.color_transform));
-                assert!(recorder.push_node(
-                    &commands,
-                    stack,
-                    local.clone(),
-                    from,
-                    &local,
-                    MovieClip::new(movie, mc).into(),
-                    true,
-                    false,
-                ));
-                stack.push(&local);
-            };
+            let push =
+                |recorder: &mut Recorder<'gc>, stack: &mut TransformStack, x, moving: bool| {
+                    let mut local = Transform::default();
+                    local.matrix.tx = Twips::new(x);
+                    let previous = if moving {
+                        Matrix::default()
+                    } else {
+                        local.matrix
+                    };
+                    let from = Some((previous, local.color_transform));
+                    assert!(recorder.push_node(
+                        &commands,
+                        stack,
+                        local.clone(),
+                        from,
+                        &local,
+                        MovieClip::new(movie, mc).into(),
+                        true,
+                        false,
+                    ));
+                    stack.push(&local);
+                };
             push(&mut recorder, &mut stack, 20, false);
             push(&mut recorder, &mut stack, 40, true);
             push(&mut recorder, &mut stack, 10, false);
@@ -2644,7 +2754,14 @@ mod tests {
                 let follows = x == 20;
                 let from = Some((local.matrix, local.color_transform));
                 assert!(recorder.push_node(
-                    &commands, &stack, local.clone(), from, &local, *clip, true, follows,
+                    &commands,
+                    &stack,
+                    local.clone(),
+                    from,
+                    &local,
+                    *clip,
+                    true,
+                    follows,
                 ));
                 stack.push(&local);
             }
@@ -2894,7 +3011,10 @@ mod tests {
                 | Command::RenderStage3D { transform, .. } => *transform = new.clone(),
                 _ => {}
             }
-            assert_eq!(difference(&[with_transform(command, &new)], &[expected]), None);
+            assert_eq!(
+                difference(&[with_transform(command, &new)], &[expected]),
+                None
+            );
         }
     }
 

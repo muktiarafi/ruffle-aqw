@@ -30,11 +30,11 @@ type Error = Box<dyn std::error::Error>;
 pub mod utils;
 mod workers;
 pub use workers::{on_every_worker, on_every_worker_later};
-pub mod segments;
+mod arena;
+pub mod layer_cache;
 pub mod present;
 pub mod render_thread;
-pub mod layer_cache;
-mod arena;
+pub mod segments;
 pub mod shape_uploads;
 
 mod bitmaps;
@@ -48,15 +48,15 @@ pub mod backend;
 mod blend;
 mod buffer_builder;
 mod buffer_pool;
+mod cache_batch;
 #[cfg(feature = "clap")]
 pub mod clap;
 pub mod descriptors;
 mod dynamic_transforms;
 mod filters;
-mod cache_batch;
-mod packing;
 mod layouts;
 mod mesh;
+mod packing;
 mod shaders;
 mod surface;
 
@@ -146,7 +146,12 @@ impl From<TessVertex> for PosColorVertex {
     fn from(vertex: TessVertex) -> Self {
         Self {
             position: [vertex.x, vertex.y],
-            color: [vertex.color.r, vertex.color.g, vertex.color.b, vertex.color.a],
+            color: [
+                vertex.color.r,
+                vertex.color.g,
+                vertex.color.b,
+                vertex.color.a,
+            ],
         }
     }
 }
@@ -311,7 +316,10 @@ impl Texture {
 
     /// AQW build: what identifies the texture's current contents.
     pub(crate) fn stamp(&self) -> (u64, u64) {
-        (self.id, self.version.load(std::sync::atomic::Ordering::Relaxed))
+        (
+            self.id,
+            self.version.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn bind_group(
@@ -804,9 +812,7 @@ pub(crate) fn catch_out_of_memory<R>(device: &wgpu::Device, f: impl FnOnce() -> 
 /// their memory is really released (including resources only kept alive by finished command
 /// buffers waiting on wgpu's background drop thread).
 pub(crate) fn release_gpu_memory(descriptors: &descriptors::Descriptors) {
-    let _ = descriptors
-        .device
-        .poll(wgpu::PollType::wait_indefinitely());
+    let _ = descriptors.device.poll(wgpu::PollType::wait_indefinitely());
     #[cfg(not(target_family = "wasm"))]
     wgpu_core::aqw_flush_encoder_drops();
 }

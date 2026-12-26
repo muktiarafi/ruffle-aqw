@@ -183,9 +183,18 @@ pub trait RenderBackend: Any {
         jobs.into_iter()
             .map(|(ticket, shape, scale, stretch, source)| {
                 let shape = shape.shape();
-                let handle = self.register_shape_stretched((&*shape).into(), source, scale, stretch);
+                let handle =
+                    self.register_shape_stretched((&*shape).into(), source, scale, stretch);
                 let data = Box::new(handle);
-                (ticket, TessellatedShape { data, micros: 0, vertices: 0, indices: 0 })
+                (
+                    ticket,
+                    TessellatedShape {
+                        data,
+                        micros: 0,
+                        vertices: 0,
+                        indices: 0,
+                    },
+                )
             })
             .collect()
     }
@@ -224,7 +233,11 @@ pub trait RenderBackend: Any {
         shape: TessellatedShape,
         _bitmap_source: &dyn BitmapSource,
     ) -> Option<ShapeHandle> {
-        shape.data.downcast::<ShapeHandle>().ok().map(|handle| *handle)
+        shape
+            .data
+            .downcast::<ShapeHandle>()
+            .ok()
+            .map(|handle| *handle)
     }
 
     /// AQW build: whether draws into bitmaps may be held back: it calls `held::let_go` first in

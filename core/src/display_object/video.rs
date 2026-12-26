@@ -527,9 +527,9 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
             recorder.video();
         }
         if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&crate::display_object::interp::cull_bounds(context.stage.view_bounds()))
+            && !self.world_bounds(BoundsMode::Engine).intersects(
+                &crate::display_object::interp::cull_bounds(context.stage.view_bounds()),
+            )
         {
             // Off-screen; culled
             return;

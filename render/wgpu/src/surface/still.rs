@@ -92,7 +92,10 @@ impl Tiles {
     }
 
     fn count(&self) -> usize {
-        self.bits.iter().map(|word| word.count_ones() as usize).sum()
+        self.bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
     }
 
     fn get(&self, column: usize, row: usize) -> bool {
@@ -133,7 +136,8 @@ impl Tiles {
         }
         let (x, y) = self.span(area);
         masks(x).any(|(word, mask)| {
-            y.clone().any(|row| self.bits[row * self.words + word] & mask != 0)
+            y.clone()
+                .any(|row| self.bits[row * self.words + word] & mask != 0)
         })
     }
 
@@ -171,7 +175,10 @@ impl Tiles {
         // Runs of tiles, joined with the run above they touch (in tiles; x1, y1 exclusive).
         let mut found: Vec<Area> = Vec::new();
         for row in 0..self.rows {
-            if self.bits[row * self.words..(row + 1) * self.words].iter().all(|&word| word == 0) {
+            if self.bits[row * self.words..(row + 1) * self.words]
+                .iter()
+                .all(|&word| word == 0)
+            {
                 continue;
             }
             let mut x = 0;
@@ -215,7 +222,8 @@ impl Tiles {
                 let mut least = u64::MAX;
                 for i in 0..found.len() {
                     for j in i + 1..found.len() {
-                        let waste = size(found[i].union(found[j])) - size(found[i]) - size(found[j]);
+                        let waste =
+                            size(found[i].union(found[j])) - size(found[i]) - size(found[j]);
                         if waste < least {
                             least = waste;
                             joined = Some((i, j));
@@ -376,7 +384,11 @@ impl Still {
             while next < self.entries.len() && self.entries[next].is_none() {
                 next += 1;
             }
-            if self.entries.get(next).is_some_and(|e| e.is_some_and(|e| e.hash == hash)) {
+            if self
+                .entries
+                .get(next)
+                .is_some_and(|e| e.is_some_and(|e| e.hash == hash))
+            {
                 at.push(next as u32);
                 next += 1;
                 continue;
@@ -497,7 +509,11 @@ impl Still {
             }
             let kept = still.iter().filter(|&&still| still).count();
             // What a picture would save with the base repaired.
-            let saved = if first { 0 } else { self.full_areas(units, &still).1 };
+            let saved = if first {
+                0
+            } else {
+                self.full_areas(units, &still).1
+            };
             if !first && (kept == 0 || (saved * self.share() < units.len() && !always())) {
                 self.rest(now);
                 return Decision::Whole;
@@ -517,7 +533,10 @@ impl Still {
                         continue;
                     }
                     if whole {
-                        parts.push(Part { unit: n as u32, clip: None });
+                        parts.push(Part {
+                            unit: n as u32,
+                            clip: None,
+                        });
                     } else {
                         push_clipped(&mut parts, n, unit.area, &clears);
                     }
@@ -548,7 +567,10 @@ impl Still {
                 continue;
             }
             if !still[n] {
-                parts.push(Part { unit: n as u32, clip: None });
+                parts.push(Part {
+                    unit: n as u32,
+                    clip: None,
+                });
             } else if self.full.touches(unit.area) {
                 push_clipped(&mut parts, n, unit.area, &clears);
             }
@@ -675,7 +697,11 @@ mod tests {
                     continue;
                 }
                 let at = &mut canvas[(y * W + x) as usize];
-                *at = if p.mix { at.wrapping_mul(31).wrapping_add(p.id) } else { p.id };
+                *at = if p.mix {
+                    at.wrapping_mul(31).wrapping_add(p.id)
+                } else {
+                    p.id
+                };
             }
         }
     }
@@ -704,11 +730,20 @@ mod tests {
             let mut next_id = 1;
             let mut new = |random: &mut dyn FnMut(u32) -> u32| {
                 next_id += 1;
-                let (w, h) = if random(12) == 0 { (W, H) } else { (4 + random(60), 4 + random(50)) };
+                let (w, h) = if random(12) == 0 {
+                    (W, H)
+                } else {
+                    (4 + random(60), 4 + random(50))
+                };
                 let (x, y) = (random(W + 1 - w.min(W)), random(H + 1 - h.min(H)));
                 Paint {
                     id: next_id,
-                    area: Area { x0: x, y0: y, x1: x + w, y1: y + h },
+                    area: Area {
+                        x0: x,
+                        y0: y,
+                        x1: x + w,
+                        y1: y + h,
+                    },
                     mix: random(2) == 0,
                     known: random(60) != 0,
                 }
@@ -762,7 +797,12 @@ mod tests {
                             repaired += 1;
                             // (`Surface::draw_stage` takes one that covers everything for a new
                             // base: its parts have no clips.)
-                            let all = Area { x0: 0, y0: 0, x1: W, y1: H };
+                            let all = Area {
+                                x0: 0,
+                                y0: 0,
+                                x1: W,
+                                y1: H,
+                            };
                             let new = clears.as_slice() == [all];
                             assert!(!new || parts.iter().all(|part| part.clip.is_none()));
                             for &c in clears {
@@ -795,17 +835,45 @@ mod tests {
     /// A thin frame around the stage is few tiles, but the one rectangle around it is all of it.
     #[test]
     fn repairs_that_join_to_the_whole_stage_are_a_new_base() {
-        let everything = Area { x0: 0, y0: 0, x1: W, y1: H };
-        let unit = |n: u32, area: Area| Unit { start: n, end: n, hash: Some(u64::from(n) + 1), area };
+        let everything = Area {
+            x0: 0,
+            y0: 0,
+            x1: W,
+            y1: H,
+        };
+        let unit = |n: u32, area: Area| Unit {
+            start: n,
+            end: n,
+            hash: Some(u64::from(n) + 1),
+            area,
+        };
         let mut units: Vec<Unit> = (0..80).map(|n| unit(n, everything)).collect();
         let mut keeper = Still::new(W, H, false);
         let start = Instant::now();
         let mut joined = 0;
         for picture in 0..60u32 {
             if picture == 20 {
-                units.push(unit(100, Area { y1: 1, ..everything }));
-                units.push(unit(101, Area { x1: 1, ..everything }));
-                units.push(unit(102, Area { x0: W - 1, ..everything }));
+                units.push(unit(
+                    100,
+                    Area {
+                        y1: 1,
+                        ..everything
+                    },
+                ));
+                units.push(unit(
+                    101,
+                    Area {
+                        x1: 1,
+                        ..everything
+                    },
+                ));
+                units.push(unit(
+                    102,
+                    Area {
+                        x0: W - 1,
+                        ..everything
+                    },
+                ));
             }
             let now = start + Duration::from_millis(u64::from(picture) * 100);
             if !keeper.wants(1000, now) {
@@ -830,9 +898,16 @@ mod tests {
         for round in 0..200 {
             let mut tiles = Tiles::new(1920, 1080);
             for _ in 0..1 + round % 40 {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let (x, y) = ((seed >> 20) as u32 % 1900, (seed >> 40) as u32 % 1060);
-                tiles.mark(Area { x0: x, y0: y, x1: (x + 60).min(1920), y1: (y + 90).min(1080) });
+                tiles.mark(Area {
+                    x0: x,
+                    y0: y,
+                    x1: (x + 60).min(1920),
+                    y1: (y + 90).min(1080),
+                });
             }
             let found = tiles.rectangles(12, 1920, 1080);
             assert!(found.len() <= 12);
@@ -843,7 +918,11 @@ mod tests {
                 for column in 0..tiles.columns {
                     if tiles.get(column, row) {
                         let (x, y) = (column as u32 * 16, row as u32 * 16);
-                        assert!(found.iter().any(|a| a.x0 <= x && x < a.x1 && a.y0 <= y && y < a.y1));
+                        assert!(
+                            found
+                                .iter()
+                                .any(|a| a.x0 <= x && x < a.x1 && a.y0 <= y && y < a.y1)
+                        );
                     }
                 }
             }
@@ -852,7 +931,10 @@ mod tests {
 
     #[test]
     fn increasing_runs_are_the_longest() {
-        assert_eq!(longest_increasing(&[5, 0, 1, u32::MAX, 2, 4, 3]), [1, 2, 4, 6]);
+        assert_eq!(
+            longest_increasing(&[5, 0, 1, u32::MAX, 2, 4, 3]),
+            [1, 2, 4, 6]
+        );
         assert!(longest_increasing(&[u32::MAX, u32::MAX]).is_empty());
         assert_eq!(longest_increasing(&[7, 7, 7]).len(), 1);
     }

@@ -55,7 +55,9 @@ pub fn load_client(player: &mut crate::Player, bytes: Vec<u8>) {
         let domain = context.avm2.stage_domain();
         let mut activation = Activation::from_domain(context, domain);
         let loader_class = activation.avm2().classes().loader;
-        let loader = loader_class.construct(&mut activation, &[]).expect("a Loader");
+        let loader = loader_class
+            .construct(&mut activation, &[])
+            .expect("a Loader");
         let storage = ByteArrayStorage::from_vec(activation.context, bytes);
         let byte_array = ByteArrayObject::from_storage(activation.context, storage);
         let own = activation.context.avm2.stage_domain();
@@ -64,10 +66,18 @@ pub fn load_client(player: &mut crate::Player, bytes: Vec<u8>) {
         let class_name = name(&mut activation, "flash.system.LoaderContext");
         let class = call(&mut activation, own, "getDefinition", &[class_name.into()]).unwrap();
         let context_object = class
-            .construct(&mut activation, FunctionArgs::from_slice(&[false.into(), own]))
+            .construct(
+                &mut activation,
+                FunctionArgs::from_slice(&[false.into(), own]),
+            )
             .expect("a LoaderContext");
-        call(&mut activation, loader, "loadBytes", &[byte_array.into(), context_object])
-            .expect("loadBytes");
+        call(
+            &mut activation,
+            loader,
+            "loadBytes",
+            &[byte_array.into(), context_object],
+        )
+        .expect("loadBytes");
     });
     for _ in 0..40 {
         player.tick(FloatDuration::from_millis(1000.0 / 24.0));
@@ -102,11 +112,17 @@ pub fn drag_shop(player: &mut crate::Player, on: bool) {
         let activation = &mut activation;
         let stage = stage(activation);
         let class_name = name(activation, "LPFLayoutInvShopEnh");
-        let own: Value<'_> = crate::avm2::object::DomainObject::from_domain(activation, domain).into();
+        let own: Value<'_> =
+            crate::avm2::object::DomainObject::from_domain(activation, domain).into();
         call(activation, own, "getDefinition", &[class_name.into()])?;
         let windows = get(activation, stage, "numChildren")?.as_i32();
         let window = call(activation, stage, "getChildAt", &[(windows - 1).into()])?;
-        call(activation, window, if on { "startDrag" } else { "stopDrag" }, &[])?;
+        call(
+            activation,
+            window,
+            if on { "startDrag" } else { "stopDrag" },
+            &[],
+        )?;
         Ok(())
     });
     done.expect("the shop window");
@@ -120,7 +136,8 @@ pub fn open_panel(player: &mut crate::Player, which: &str) {
         let domain = context.avm2.stage_domain();
         let mut activation = Activation::from_domain(context, domain);
         let activation = &mut activation;
-        let own: Value<'_> = crate::avm2::object::DomainObject::from_domain(activation, domain).into();
+        let own: Value<'_> =
+            crate::avm2::object::DomainObject::from_domain(activation, domain).into();
         macro_rules! new {
             ($class:expr $(, $arg:expr)*) => {{
                 let class_name = name(activation, $class);

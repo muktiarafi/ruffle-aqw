@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
 use crate::display_object::{
-    Avm1Button, Avm2Button, BitmapClass, EditText, GraphicSymbol, MorphShape, MovieClip, SpriteSymbol,
-    Text, Video,
+    Avm1Button, Avm2Button, BitmapClass, EditText, GraphicSymbol, MorphShape, MovieClip,
+    SpriteSymbol, Text, Video,
 };
 use crate::font::Font;
 use crate::tag_utils::SwfSlice;
@@ -221,6 +221,9 @@ mod tests {
         });
         assert_eq!(bytes.jpeg_parts(None), (&[1, 2, 3, 4][..], None));
         assert_eq!(bytes.jpeg_parts(Some(2)), (&[1, 2][..], Some(&[3, 4][..])));
-        assert_eq!(bytes.jpeg_parts(Some(4)), (&[1, 2, 3, 4][..], Some(&[][..])));
+        assert_eq!(
+            bytes.jpeg_parts(Some(4)),
+            (&[1, 2, 3, 4][..], Some(&[][..]))
+        );
     }
 }

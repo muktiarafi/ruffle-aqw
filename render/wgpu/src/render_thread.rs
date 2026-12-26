@@ -138,7 +138,9 @@ struct AssertSend<T>(T);
 unsafe impl<T> Send for AssertSend<T> {}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A `WgpuRenderBackend` whose pictures are recorded on a render thread (see the module).
@@ -260,7 +262,11 @@ impl<T: RenderTarget + 'static> ThreadedBackend<T> {
         let shapes = backend.shape_uploader().map(|uploads| {
             let mut background = BackgroundShapes::new();
             background.upload_on_workers(Some(uploads.clone()), &descriptors);
-            DirectShapes { uploads, tessellator: ShapeTessellator::new(), background }
+            DirectShapes {
+                uploads,
+                tessellator: ShapeTessellator::new(),
+                background,
+            }
         });
         if shapes.is_some() {
             tracing::info!(
@@ -286,7 +292,9 @@ impl<T: RenderTarget + 'static> ThreadedBackend<T> {
     }
 
     fn thread(&self) -> &PresentThread {
-        self.thread.as_ref().expect("the render thread is there until the backend is dropped")
+        self.thread
+            .as_ref()
+            .expect("the render thread is there until the backend is dropped")
     }
 
     /// Waits until the picture handed to the render thread has been recorded. How long that
@@ -589,7 +597,11 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
         let handles = meshes
             .into_iter()
             .map(|(bounds, lyon_mesh)| {
-                ShapeHandle(Arc::new(self.upload_direct(bounds, lyon_mesh, bitmap_source)))
+                ShapeHandle(Arc::new(self.upload_direct(
+                    bounds,
+                    lyon_mesh,
+                    bitmap_source,
+                )))
             })
             .collect();
         crate::perf_counters::add(crate::perf_counters::SHAPES_BATCHED, shapes.len() as u32);
@@ -667,7 +679,13 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
 
     fn start_shapes(
         &mut self,
-        jobs: Vec<(u64, ruffle_render::backend::ShapeJob, f32, Stretch, &dyn BitmapSource)>,
+        jobs: Vec<(
+            u64,
+            ruffle_render::backend::ShapeJob,
+            f32,
+            Stretch,
+            &dyn BitmapSource,
+        )>,
     ) -> Vec<(u64, TessellatedShape)> {
         // (The shapes started here are collected here: see `DirectShapes`.)
         match &mut self.shapes {
@@ -686,7 +704,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
     ) -> Option<TessellatedShape> {
         match &mut self.shapes {
             Some(shapes) => {
-                shapes.background.start_needed(ticket, shape, scale, stretch, source);
+                shapes
+                    .background
+                    .start_needed(ticket, shape, scale, stretch, source);
                 None
             }
             None => self
@@ -797,7 +817,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
     ) {
         ruffle_render::held::let_go(self);
         if self.sync_only {
-            self.backend_for("submit_frame").0.submit_frame(clear, commands, cache_entries);
+            self.backend_for("submit_frame")
+                .0
+                .submit_frame(clear, commands, cache_entries);
             return;
         }
         // One picture at a time.
@@ -861,7 +883,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
-        self.backend_for("register_bitmap").0.register_bitmap(bitmap)
+        self.backend_for("register_bitmap")
+            .0
+            .register_bitmap(bitmap)
     }
 
     fn update_texture(
@@ -871,7 +895,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
         region: PixelRegion,
     ) -> Result<(), Error> {
         ruffle_render::held::let_go(self);
-        self.backend_for("update_texture").0.update_texture(handle, bitmap, region)
+        self.backend_for("update_texture")
+            .0
+            .update_texture(handle, bitmap, region)
     }
 
     fn create_context3d(&mut self, profile: Context3DProfile) -> Result<Box<dyn Context3D>, Error> {
@@ -885,7 +911,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
             );
         }
         self.sync_only = true;
-        self.backend_for("create_context3d").0.create_context3d(profile)
+        self.backend_for("create_context3d")
+            .0
+            .create_context3d(profile)
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
@@ -905,7 +933,9 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
         &mut self,
         shader: PixelBenderShader,
     ) -> Result<PixelBenderShaderHandle, Error> {
-        self.backend_for("compile_pixelbender_shader").0.compile_pixelbender_shader(shader)
+        self.backend_for("compile_pixelbender_shader")
+            .0
+            .compile_pixelbender_shader(shader)
     }
 
     fn run_pixelbender_shader(
@@ -926,6 +956,8 @@ impl<T: RenderTarget + 'static> RenderBackend for ThreadedBackend<T> {
         with_rgba: RgbaBufRead,
     ) -> Result<(), Error> {
         ruffle_render::held::let_go(self);
-        self.backend_for("resolve_sync_handle").0.resolve_sync_handle(handle, with_rgba)
+        self.backend_for("resolve_sync_handle")
+            .0
+            .resolve_sync_handle(handle, with_rgba)
     }
 }

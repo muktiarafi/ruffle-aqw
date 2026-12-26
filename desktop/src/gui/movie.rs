@@ -279,7 +279,9 @@ impl RenderTarget for MovieView {
         _device: &wgpu::Device,
         _frame: Self::Frame,
     ) -> Result<ruffle_render_wgpu::target::LaterSubmit, Self::Frame> {
-        Ok(Box::new(|queue, command_buffers| queue.submit(command_buffers)))
+        Ok(Box::new(|queue, command_buffers| {
+            queue.submit(command_buffers)
+        }))
     }
 }
 

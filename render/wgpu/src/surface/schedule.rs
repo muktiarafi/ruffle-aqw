@@ -243,7 +243,9 @@ thread_local! {
 pub(super) fn worth_planning(count: usize) -> bool {
     count < LONG_LIST
         || super::always()
-        || LET_BE_UNTIL.get().is_none_or(|until| std::time::Instant::now() >= until)
+        || LET_BE_UNTIL
+            .get()
+            .is_none_or(|until| std::time::Instant::now() >= until)
 }
 
 /// The stage's list of `count` commands wasn't worth its plan.
@@ -257,7 +259,8 @@ pub(super) fn let_be(count: usize) {
 /// processor every pass less is a gain: there the GPU is what everything waits for.
 fn worth_it(count: usize, blends: usize, levels: usize, integrated: bool) -> bool {
     super::always()
-        || levels * 5 <= blends * 4 && (integrated || (blends - levels) * COMMANDS_PER_PASS >= count)
+        || levels * 5 <= blends * 4
+            && (integrated || (blends - levels) * COMMANDS_PER_PASS >= count)
 }
 
 /// Works out the new order of `count` commands (`item`: what starts at an index; whether its
@@ -300,7 +303,11 @@ pub(super) fn plan(
                     let level = tiles.place(area, 1);
                     if area.is_empty() {
                         // (It draws nothing.)
-                        window.push(Unit { start: index as u32, end: index as u32, key: 1 });
+                        window.push(Unit {
+                            start: index as u32,
+                            end: index as u32,
+                            key: 1,
+                        });
                     } else {
                         blends += 1;
                         top = top.max(level);
@@ -334,7 +341,11 @@ pub(super) fn plan(
 /// Moves the window's units to the new order: by level, and as they came within one.
 fn emit(window: &mut Vec<Unit>, order: &mut Vec<(u32, Step)>) {
     // (A counting sort: there are few keys, and thousands of units.)
-    let keys = window.iter().map(|unit| unit.key as usize + 1).max().unwrap_or(0);
+    let keys = window
+        .iter()
+        .map(|unit| unit.key as usize + 1)
+        .max()
+        .unwrap_or(0);
     let mut starts = vec![0u32; keys + 1];
     for unit in window.iter() {
         starts[unit.key as usize + 1] += 1;
@@ -342,7 +353,14 @@ fn emit(window: &mut Vec<Unit>, order: &mut Vec<(u32, Step)>) {
     for key in 0..keys {
         starts[key + 1] += starts[key];
     }
-    let mut sorted = vec![Unit { start: 0, end: 0, key: 0 }; window.len()];
+    let mut sorted = vec![
+        Unit {
+            start: 0,
+            end: 0,
+            key: 0
+        };
+        window.len()
+    ];
     for unit in window.drain(..) {
         let at = &mut starts[unit.key as usize];
         sorted[*at as usize] = unit;
@@ -351,7 +369,11 @@ fn emit(window: &mut Vec<Unit>, order: &mut Vec<(u32, Step)>) {
     let mut last_blend = u32::MAX;
     for unit in sorted {
         if unit.key % 2 == 0 {
-            let step = if last_blend == unit.key { Step::Next } else { Step::First };
+            let step = if last_blend == unit.key {
+                Step::Next
+            } else {
+                Step::First
+            };
             last_blend = unit.key;
             order.push((unit.start, step));
         } else {
@@ -367,13 +389,21 @@ mod tests {
     /// An item as the renderer gives it: without a draw's area where it doesn't matter.
     fn given(items: &[Item], index: usize, needed: bool) -> Item {
         match items[index] {
-            Item::Draw { end, .. } if !needed => Item::Draw { end, area: Area::EMPTY },
+            Item::Draw { end, .. } if !needed => Item::Draw {
+                end,
+                area: Area::EMPTY,
+            },
             item => item,
         }
     }
 
     fn area(x: u32, y: u32, w: u32, h: u32) -> Area {
-        Area { x0: x, y0: y, x1: x + w, y1: y + h }
+        Area {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+        }
     }
 
     #[test]
@@ -386,11 +416,17 @@ mod tests {
                 [
                     Item::Draw { end: at, area: a },
                     Item::Backdrop { area: a },
-                    Item::Draw { end: at + 2, area: a },
+                    Item::Draw {
+                        end: at + 2,
+                        area: a,
+                    },
                 ]
             })
             .collect();
-        let order = plan(items.len(), 1920, 1080, false, |i, needed| given(&items, i, needed)).expect("a plan");
+        let order = plan(items.len(), 1920, 1080, false, |i, needed| {
+            given(&items, i, needed)
+        })
+        .expect("a plan");
         assert_eq!(order.iter().filter(|o| o.1 == Step::First).count(), 1);
         assert_eq!(order.iter().filter(|o| o.1 == Step::Next).count(), 29);
         let of = |n: usize| (0..30).map(|i| i * 3 + n as u32).collect::<Vec<_>>();
@@ -415,17 +451,38 @@ mod tests {
 
     #[test]
     fn a_pile_of_overlays_is_left_alone() {
-        let items = vec![Item::Backdrop { area: area(10, 10, 50, 50) }; 20];
-        assert!(plan(items.len(), 640, 480, false, |i, needed| given(&items, i, needed)).is_none());
+        let items = vec![
+            Item::Backdrop {
+                area: area(10, 10, 50, 50)
+            };
+            20
+        ];
+        assert!(
+            plan(items.len(), 640, 480, false, |i, needed| given(
+                &items, i, needed
+            ))
+            .is_none()
+        );
     }
 
     #[test]
     fn a_pile_higher_than_there_are_levels_keeps_its_order() {
         // Two piles side by side.
-        let items: Vec<Item> = (0..1500).map(|i| Item::Backdrop { area: area(i % 2 * 100, 10, 50, 50) }).collect();
-        let order = plan(items.len(), 640, 480, false, |i, needed| given(&items, i, needed)).expect("a plan");
+        let items: Vec<Item> = (0..1500)
+            .map(|i| Item::Backdrop {
+                area: area(i % 2 * 100, 10, 50, 50),
+            })
+            .collect();
+        let order = plan(items.len(), 640, 480, false, |i, needed| {
+            given(&items, i, needed)
+        })
+        .expect("a plan");
         for side in 0..2 {
-            let pile: Vec<u32> = order.iter().map(|o| o.0).filter(|i| i % 2 == side).collect();
+            let pile: Vec<u32> = order
+                .iter()
+                .map(|o| o.0)
+                .filter(|i| i % 2 == side)
+                .collect();
             assert!(pile.len() == 750 && pile.is_sorted());
         }
         assert!((750..755).contains(&order.iter().filter(|o| o.1 == Step::First).count()));
@@ -435,21 +492,34 @@ mod tests {
     fn what_stays_put_splits_the_list_and_groups_stay_whole() {
         let mut items = Vec::new();
         for i in 0..10u32 {
-            items.push(Item::Backdrop { area: area(i * 40, 0, 16, 16) });
+            items.push(Item::Backdrop {
+                area: area(i * 40, 0, 16, 16),
+            });
         }
         items.push(Item::Fixed { end: 11 });
         items.push(Item::Fixed { end: 11 });
         // A mask of four commands.
-        items.push(Item::Draw { end: 15, area: area(0, 0, 16, 16) });
+        items.push(Item::Draw {
+            end: 15,
+            area: area(0, 0, 16, 16),
+        });
         items.extend([Item::Fixed { end: 99 }; 3]);
         for i in 0..10u32 {
-            items.push(Item::Backdrop { area: area(i * 40, 0, 16, 16) });
+            items.push(Item::Backdrop {
+                area: area(i * 40, 0, 16, 16),
+            });
         }
-        let order = plan(items.len(), 640, 480, false, |i, needed| given(&items, i, needed)).expect("a plan");
+        let order = plan(items.len(), 640, 480, false, |i, needed| {
+            given(&items, i, needed)
+        })
+        .expect("a plan");
         let indices: Vec<u32> = order.iter().map(|o| o.0).collect();
         assert_eq!(indices[..16], (0..16).collect::<Vec<_>>());
         assert_eq!(order[10].1, Step::Fixed);
-        assert_eq!(order[12..16].iter().map(|o| o.1).collect::<Vec<_>>(), [Step::Draw; 4]);
+        assert_eq!(
+            order[12..16].iter().map(|o| o.1).collect::<Vec<_>>(),
+            [Step::Draw; 4]
+        );
         assert_eq!(order.iter().filter(|o| o.1 == Step::First).count(), 2);
         // (The blend on the mask and the nine beside it: level one, together.)
         assert_eq!(indices[16..], (16..26).collect::<Vec<_>>());
@@ -475,11 +545,18 @@ mod tests {
             let mut plain = vec![0u8; (columns * height.div_ceil(size)) as usize];
             for _ in 0..600 {
                 let most = [12, 90, 900][random(3) as usize];
-                let a = area(random(width), random(height), 1 + random(most), 1 + random(most))
-                    .intersect(area(0, 0, width, height));
+                let a = area(
+                    random(width),
+                    random(height),
+                    1 + random(most),
+                    1 + random(most),
+                )
+                .intersect(area(0, 0, width, height));
                 let step = u8::from(random(3) == 0);
                 let covered: Vec<usize> = (a.y0 / size..a.y1.div_ceil(size))
-                    .flat_map(|y| (a.x0 / size..a.x1.div_ceil(size)).map(move |x| (y * columns + x) as usize))
+                    .flat_map(|y| {
+                        (a.x0 / size..a.x1.div_ceil(size)).map(move |x| (y * columns + x) as usize)
+                    })
                     .collect();
                 let level = covered.iter().map(|&at| plain[at]).max().unwrap_or(0) + step;
                 covered.iter().for_each(|&at| plain[at] = level);
@@ -506,7 +583,12 @@ mod tests {
             let mut items = Vec::new();
             while items.len() < count {
                 let at = items.len();
-                let a = area(random(1200), random(700), 1 + random(size), 1 + random(size));
+                let a = area(
+                    random(1200),
+                    random(700),
+                    1 + random(size),
+                    1 + random(size),
+                );
                 match random(20) {
                     0 if round % 3 == 0 => items.push(Item::Fixed { end: at }),
                     1 => {
@@ -517,7 +599,11 @@ mod tests {
                     _ => items.push(Item::Draw { end: at, area: a }),
                 }
             }
-            let Some(order) = plan(items.len(), 1300, 800, true, |i, needed| given(&items, i, needed)) else { continue };
+            let Some(order) = plan(items.len(), 1300, 800, true, |i, needed| {
+                given(&items, i, needed)
+            }) else {
+                continue;
+            };
             planned += 1;
             let mut sorted: Vec<u32> = order.iter().map(|o| o.0).collect();
             sorted.sort_unstable();
@@ -541,7 +627,10 @@ mod tests {
                     if !overlaps(of(first), of(second)) {
                         continue;
                     }
-                    assert!(places[i].0 < places[j].0, "{i} {first:?} after {j} {second:?}");
+                    assert!(
+                        places[i].0 < places[j].0,
+                        "{i} {first:?} after {j} {second:?}"
+                    );
                     if matches!(second, Item::Backdrop { .. }) {
                         assert!(places[i].1 < places[j].1, "{j} reads {i}'s pass");
                     }

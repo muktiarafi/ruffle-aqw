@@ -36,7 +36,11 @@ fn get_default_config_directory() -> std::path::PathBuf {
 
 fn get_default_cache_directory() -> std::path::PathBuf {
     if let Some(dir) = crate::mugetsu::test_data_dir() {
-        return dir.join(if crate::mugetsu::boss_control() { "Control" } else { "Optimized" });
+        return dir.join(if crate::mugetsu::boss_control() {
+            "Control"
+        } else {
+            "Optimized"
+        });
     }
     dirs::cache_dir()
         .expect("Couldn't find a valid cache dir")

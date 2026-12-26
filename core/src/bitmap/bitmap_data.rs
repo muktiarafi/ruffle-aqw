@@ -796,10 +796,7 @@ mod wrapper {
             }
 
             let mut transform = context.transform_stack.transform();
-            crate::display_object::visible_part::snap_bitmap(
-                &mut transform.matrix,
-                pixel_snapping,
-            );
+            crate::display_object::visible_part::snap_bitmap(&mut transform.matrix, pixel_snapping);
             context.commands.render_bitmap(
                 handle,
                 transform,
@@ -987,7 +984,9 @@ impl<'gc> BitmapRawData<'gc> {
             Sharp::None => return None,
             Sharp::Copy { width, height, .. } => (width, height),
             Sharp::Blank(_) => {
-                let scale = (view.a.hypot(view.b)).max(view.c.hypot(view.d)).min(Sharp::MOST);
+                let scale = (view.a.hypot(view.b))
+                    .max(view.c.hypot(view.d))
+                    .min(Sharp::MOST);
                 if !(scale >= Sharp::LEAST) {
                     return None;
                 }
@@ -997,7 +996,10 @@ impl<'gc> BitmapRawData<'gc> {
                 )
             }
         };
-        Some((width as f32 / self.width as f32, height as f32 / self.height as f32))
+        Some((
+            width as f32 / self.width as f32,
+            height as f32 / self.height as f32,
+        ))
     }
 
     /// AQW build: the sharp copy as it is, leaving none (for `operations::draw`, which puts
@@ -1022,10 +1024,21 @@ impl<'gc> BitmapRawData<'gc> {
                 let width = (self.width as f32 * scale.0).round() as u32;
                 let height = (self.height as f32 * scale.1).round() as u32;
                 let pixels = vec![fill; width as usize * height as usize];
-                let bitmap =
-                    Bitmap::new(width, height, BitmapFormat::Rgba, Color::slice_as_rgba(&pixels));
+                let bitmap = Bitmap::new(
+                    width,
+                    height,
+                    BitmapFormat::Rgba,
+                    Color::slice_as_rgba(&pixels),
+                );
                 let handle = renderer.register_bitmap(bitmap).ok()?;
-                Some((Sharp::Copy { handle, width, height }, true))
+                Some((
+                    Sharp::Copy {
+                        handle,
+                        width,
+                        height,
+                    },
+                    true,
+                ))
             }
         }
     }
@@ -1207,9 +1220,7 @@ fn bitmap_library_registers_the_displayed_instance() {
         let mut library = MovieLibrary::new(SwfMovie::new(mc, SwfMovieData::empty(10, None)));
         let pixel = CompressedBitmap::Lossless {
             // Zlib stored block containing a single transparent ARGB pixel.
-            data: BitmapBytes::Owned(vec![
-                0x78, 1, 1, 4, 0, 0xfb, 0xff, 0, 0, 0, 0, 0, 4, 0, 1,
-            ]),
+            data: BitmapBytes::Owned(vec![0x78, 1, 1, 4, 0, 0xfb, 0xff, 0, 0, 0, 0, 0, 4, 0, 1]),
             version: 2,
             id: 1,
             width: 1,

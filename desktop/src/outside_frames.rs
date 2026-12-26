@@ -142,7 +142,7 @@ impl GapTrace {
         // The private diagnostics launcher already enables shape timing.
         (std::env::var_os("RUFFLE_TRACE_GAPS").is_some()
             || std::env::var_os("RUFFLE_TRACE_SHAPES").is_some())
-            .then(Self::default)
+        .then(Self::default)
     }
 
     pub fn sleep(&mut self, now: Instant) {
@@ -182,8 +182,13 @@ impl GapTrace {
     }
 
     fn measured(&self) -> Duration {
-        self.tick.total + self.between.total + self.draws.total + self.events.total
-            + self.tasks.total + self.wake.total + self.maintenance.total
+        self.tick.total
+            + self.between.total
+            + self.draws.total
+            + self.events.total
+            + self.tasks.total
+            + self.wake.total
+            + self.maintenance.total
     }
 
     pub fn tick(&mut self, now: Instant, elapsed: Duration, advanced: bool) {

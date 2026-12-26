@@ -58,7 +58,12 @@ fn bytecode_arguments<'gc>(
 
 #[test]
 fn bytecode_arguments_keep_coercions_and_omit_missing_defaults() {
-    let raw = [Value::Bool(true), Value::Bool(false), Value::Undefined, Value::Null];
+    let raw = [
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Undefined,
+        Value::Null,
+    ];
     let args = FunctionArgs::from_slice(&raw);
     // peek(0) reads the last declared parameter, even when supplied by a default.
     let top_first = [Value::Integer(0), Value::Integer(1)];

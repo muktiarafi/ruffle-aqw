@@ -86,7 +86,10 @@ impl<'gc> OrphanManager<'gc> {
             crate::display_object::settle::violation(
                 "nested orphan cleanup",
                 "the list still needed pruning",
-                format!("{} of {before} entries removed", before - self.orphans.len()),
+                format!(
+                    "{} of {before} entries removed",
+                    before - self.orphans.len()
+                ),
             );
         }
     }
@@ -198,7 +201,10 @@ mod tests {
             first.replace_with_movie(context, None, false, None);
             context.orphan_manager.cleanup_after_goto(mc);
             assert_eq!(context.orphan_manager.orphans.len(), base + 1);
-            assert_eq!(context.orphan_manager.orphans[base].as_ptr(), second.as_ptr());
+            assert_eq!(
+                context.orphan_manager.orphans[base].as_ptr(),
+                second.as_ptr()
+            );
         });
     }
 }

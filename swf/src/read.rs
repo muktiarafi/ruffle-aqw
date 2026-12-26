@@ -2869,7 +2869,10 @@ pub mod tests {
             let movie = decompress_swf_slice(&bytes).unwrap();
             assert_eq!(movie.header.compression(), Compression::Zlib);
             assert!(movie.header.is_action_script_3());
-            assert_eq!(movie.header.background_color(), Some(Color::from_rgb(0x010203, 255)));
+            assert_eq!(
+                movie.header.background_color(),
+                Some(Color::from_rgb(0x010203, 255))
+            );
             compare(&bytes);
         }
 
@@ -2911,7 +2914,10 @@ pub mod tests {
             use std::time::Instant;
 
             let bytes = std::fs::read(std::env::var_os("AQW_CWS_FILE").unwrap()).unwrap();
-            assert!(inflate_large_cws(&bytes).is_some(), "fixture took the fallback");
+            assert!(
+                inflate_large_cws(&bytes).is_some(),
+                "fixture took the fallback"
+            );
             compare(&bytes);
             let mut samples = [Vec::new(), Vec::new()];
             for pair in 0..12 {
@@ -2927,7 +2933,10 @@ pub mod tests {
                     samples[index].push(start.elapsed().as_micros());
                 }
             }
-            println!("{} bytes, alternating pairs in us, stream / slice: {samples:?}", bytes.len());
+            println!(
+                "{} bytes, alternating pairs in us, stream / slice: {samples:?}",
+                bytes.len()
+            );
         }
     }
 
@@ -3308,7 +3317,9 @@ pub mod tests {
     #[test]
     fn read_fill_style() {
         let read = |buf: &[u8], shape_version| {
-            reader(buf).read_fill_style(shape_version, &mut FullShape).unwrap()
+            reader(buf)
+                .read_fill_style(shape_version, &mut FullShape)
+                .unwrap()
         };
 
         let fill_style = FillStyle::Color(Color {
@@ -3360,7 +3371,9 @@ pub mod tests {
             .with_width(Twips::ZERO)
             .with_color(Color::from_rgba(0xffff0000));
         assert_eq!(
-            reader(&[0, 0, 255, 0, 0]).read_line_style(2, &mut FullShape).unwrap(),
+            reader(&[0, 0, 255, 0, 0])
+                .read_line_style(2, &mut FullShape)
+                .unwrap(),
             line_style
         );
 
@@ -3529,7 +3542,9 @@ pub mod tests {
                         match (summary, shape) {
                             (Ok(a), Ok(b)) => assert_eq!(a.records, b.shape.len()),
                             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-                            _ => panic!("gradient {kind:#x}, shape {version}, {count} stops, {end}"),
+                            _ => {
+                                panic!("gradient {kind:#x}, shape {version}, {count} stops, {end}")
+                            }
                         }
                     }
                 }
@@ -3577,9 +3592,11 @@ pub mod tests {
             }
             let consumed = body.len() - reference.get_ref().len();
             let truncated = &body[..consumed - 1];
-            assert!(reader(truncated)
-                .read_define_shape_with_capacity(version, summary.records)
-                .is_err());
+            assert!(
+                reader(truncated)
+                    .read_define_shape_with_capacity(version, summary.records)
+                    .is_err()
+            );
         }
     }
 

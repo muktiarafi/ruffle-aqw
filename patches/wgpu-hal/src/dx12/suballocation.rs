@@ -44,10 +44,7 @@ pub(crate) struct Allocation {
 impl Allocation {
     pub fn placed(inner: gpu_allocator::d3d12::Allocation, ty: AllocationType) -> Self {
         Self {
-            inner: AllocationInner::Placed {
-                inner,
-                kind: 0,
-            },
+            inner: AllocationInner::Placed { inner, kind: 0 },
             ty,
         }
     }
@@ -217,7 +214,10 @@ fn timed<R>(count: &AtomicU32, took: &[AtomicU64; 2], what: impl FnOnce() -> R) 
 /// AQW build: the time in ms, for the blocks that are empty (see `AQW_PACKED`).
 fn tell_time() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32;
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u32;
     gpu_allocator::d3d12::AQW_NOW.store(now, Ordering::Relaxed);
 }
 
@@ -226,8 +226,11 @@ fn allocate(
     desc: &AllocationCreateDesc<'_>,
 ) -> gpu_allocator::Result<gpu_allocator::d3d12::Allocation> {
     tell_time();
-    let mut allocate =
-        || timed(&gpu_allocator::d3d12::AQW_BLOCKS_MADE, &MADE_IN, || allocator.allocate(desc));
+    let mut allocate = || {
+        timed(&gpu_allocator::d3d12::AQW_BLOCKS_MADE, &MADE_IN, || {
+            allocator.allocate(desc)
+        })
+    };
     match allocate() {
         Err(gpu_allocator::AllocationError::OutOfMemory) => {}
         result => return result,
@@ -267,7 +270,9 @@ fn to_giver(job: GiveBack) -> Result<(), GiveBack> {
                 }
             }
         };
-        let thread = std::thread::Builder::new().name("gpu memory".into()).spawn(work);
+        let thread = std::thread::Builder::new()
+            .name("gpu memory".into())
+            .spawn(work);
         thread.ok().map(|_| sender)
     });
     match giver {
