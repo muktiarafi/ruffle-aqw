@@ -12,6 +12,11 @@ pub trait RenderTargetFrame: Debug {
     fn view(&self) -> &wgpu::TextureView;
 }
 
+/// AQW build: submits a frame's command buffers, from any thread (see
+/// `RenderTarget::submit_later`).
+pub type LaterSubmit =
+    Box<dyn FnOnce(&wgpu::Queue, Vec<wgpu::CommandBuffer>) -> wgpu::SubmissionIndex + Send>;
+
 pub trait RenderTarget: Debug + 'static {
     type Frame: RenderTargetFrame;
 
@@ -35,6 +40,16 @@ pub trait RenderTarget: Debug + 'static {
         command_buffers: I,
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex;
+
+    /// AQW build: what submits `frame`, from another thread (see `crate::present`), or the
+    /// frame back when this target can only `submit` on this thread (the default).
+    fn submit_later(
+        &self,
+        _device: &wgpu::Device,
+        frame: Self::Frame,
+    ) -> Result<LaterSubmit, Self::Frame> {
+        Err(frame)
+    }
 }
 
 #[derive(Debug)]
@@ -269,6 +284,42 @@ impl TextureTarget {
     pub fn take_buffer(self) -> Option<TextureBufferInfo> {
         self.buffer
     }
+
+    /// The copy of the picture into the buffer it is read from, if there is one.
+    fn copy_out(&self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        let TextureBufferInfo { buffer, copy_area } = self.buffer.as_ref()?;
+        let label = create_debug_label!("Render target transfer encoder");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: label.as_deref(),
+        });
+        let (buffer, dimensions) = buffer.inner();
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: copy_area.x_min,
+                    y: copy_area.y_min,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(dimensions.padded_bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: copy_area.width(),
+                height: copy_area.height(),
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(encoder.finish())
+    }
 }
 
 impl RenderTarget for TextureTarget {
@@ -305,40 +356,19 @@ impl RenderTarget for TextureTarget {
         command_buffers: I,
         _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
-        if let Some(TextureBufferInfo { buffer, copy_area }) = &self.buffer {
-            let label = create_debug_label!("Render target transfer encoder");
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: label.as_deref(),
-            });
-            let (buffer, dimensions) = buffer.inner();
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: copy_area.x_min,
-                        y: copy_area.y_min,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(dimensions.padded_bytes_per_row),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: copy_area.width(),
-                    height: copy_area.height(),
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())))
-        } else {
-            queue.submit(command_buffers)
-        }
+        queue.submit(command_buffers.into_iter().chain(self.copy_out(device)))
+    }
+
+    /// AQW build: for tests of the present thread without a window (it is only used if one is
+    /// set, see `WgpuRenderBackend::set_present_thread`).
+    fn submit_later(
+        &self,
+        device: &wgpu::Device,
+        _frame: Self::Frame,
+    ) -> Result<LaterSubmit, Self::Frame> {
+        let copy = self.copy_out(device);
+        Ok(Box::new(move |queue, command_buffers| {
+            queue.submit(command_buffers.into_iter().chain(copy))
+        }))
     }
 }

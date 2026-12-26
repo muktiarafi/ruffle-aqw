@@ -16,7 +16,7 @@ use crate::backend::audio::{AudioManager, SoundInstanceHandle};
 use crate::backend::navigator::Request;
 use crate::backend::ui::MouseCursor;
 use crate::binary_data::BinaryData;
-use crate::character::{BitmapCharacter, Character, CompressedBitmap};
+use crate::character::{BitmapBytes, BitmapCharacter, Character, CompressedBitmap};
 use crate::config::NetworkingAccessMode;
 use crate::context::{ActionType, RenderContext, UpdateContext};
 use crate::display_object::container::{ChildContainer, dispatch_removed_event};
@@ -25,7 +25,7 @@ use crate::display_object::interactive::{
 };
 use crate::display_object::{
     Avm1Button, Avm1TextFieldBinding, Avm2Button, BoundsMode, DisplayObjectBase, DisplayObjectPtr,
-    EditText, Graphic, MorphShape, Text, Video,
+    EditText, GraphicSymbol, MorphShape, Text, Video, settle,
 };
 use crate::drawing::Drawing;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
@@ -54,7 +54,7 @@ use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::HashMap;
 use swf::extensions::ReadSwfExt;
-use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
+use swf::{ClipEventFlag, FrameLabelData, TagCode, UTF_8};
 
 use super::BitmapClass;
 use super::interactive::Avm2MousePick;
@@ -222,6 +222,11 @@ pub struct MovieClipData<'gc> {
 
     /// Show a hand cursor when the clip is in button mode.
     avm2_use_hand_cursor: Cell<bool>,
+
+    /// AQW build: what the mouse pick knows about this clip's branch (see
+    /// `display_object::pick_notes`).
+    #[collect(require_static)]
+    pick_note: Cell<super::pick_notes::Note>,
 }
 
 #[derive(Clone, Collect)]
@@ -234,6 +239,10 @@ struct MovieClipDataMut<'gc> {
 
 impl<'gc> MovieClipData<'gc> {
     fn new(shared: MovieClipShared<'gc>, mc: &Mutation<'gc>) -> Self {
+        Self::over(Gc::new(mc, shared))
+    }
+
+    fn over(shared: Gc<'gc, MovieClipShared<'gc>>) -> Self {
         let movie = shared.movie();
         Self {
             base: Default::default(),
@@ -242,7 +251,7 @@ impl<'gc> MovieClipData<'gc> {
                 frame_scripts: Vec::new(),
                 avm1_text_field_bindings: Vec::new(),
             }),
-            shared: Lock::new(Gc::new(mc, shared)),
+            shared: Lock::new(shared),
             tag_stream_pos: Cell::new(0),
             current_frame: Cell::new(0),
             audio_stream: Cell::new(None),
@@ -264,6 +273,7 @@ impl<'gc> MovieClipData<'gc> {
             hit_area: Lock::new(None),
             attached_audio: Lock::new(None),
             next_avm1_clip: Lock::new(None),
+            pick_note: Default::default(),
         }
     }
 
@@ -273,7 +283,116 @@ impl<'gc> MovieClipData<'gc> {
     }
 }
 
+/// AQW build: while a `SimpleButton` with a movie clip state is constructed, Ruffle runs the
+/// whole stage's frame scripts (`Avm2Button::construct_frame`). The clips around that button
+/// can still be inside their constructors, so their parents' instance variables don't point at
+/// them yet. A frame script of such a parent that fails there gets one more run in the regular
+/// order: AQW's cutscenes set up their Next button in the frame script (`__setProp___id0_…`),
+/// which threw on the still-null button, so the `stop()` after it never ran and the cutscene
+/// played on past every Next button. Scripts that don't fail behave exactly as before.
+pub mod frame_script_retry {
+    use crate::display_object::{DisplayObject, DisplayObjectPtr, TDisplayObject};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PARENTS: RefCell<Vec<*const DisplayObjectPtr>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Ends the retry window when dropped.
+    pub struct Scope(usize);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            PARENTS.with(|p| p.borrow_mut().truncate(self.0));
+        }
+    }
+
+    /// Opens the window for the parents of `button`'s ancestors that are still constructing.
+    pub fn open(button: DisplayObject<'_>) -> Scope {
+        PARENTS.with(|p| {
+            let mut p = p.borrow_mut();
+            let len = p.len();
+            let mut child = button;
+            while let Some(parent) = child.parent() {
+                if child.as_movie_clip().is_some_and(|clip| !clip.initialized()) {
+                    p.push(parent.as_ptr());
+                }
+                child = parent;
+            }
+            Scope(len)
+        })
+    }
+
+    pub fn applies_to(clip: DisplayObject<'_>) -> bool {
+        PARENTS.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && p.contains(&clip.as_ptr())
+        })
+    }
+}
+
+/// AQW build: a sprite as its movie's library holds it: what all its instances share.
+///
+/// As `GraphicSymbol`: the library held a whole `MovieClip` of each sprite, only ever used to
+/// copy it.
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+pub struct SpriteSymbol<'gc>(Gc<'gc, MovieClipShared<'gc>>);
+
+impl std::fmt::Debug for SpriteSymbol<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpriteSymbol")
+            .field("ptr", &Gc::as_ptr(self.0))
+            .finish()
+    }
+}
+
+impl<'gc> SpriteSymbol<'gc> {
+    pub fn new(
+        mc: &Mutation<'gc>,
+        id: CharacterId,
+        movie: SwfMovie<'gc>,
+        swf: SwfSlice,
+        num_frames: u16,
+    ) -> Self {
+        let shared = MovieClipShared::with_data(id, movie, swf, num_frames, None, None);
+        Self(Gc::new(mc, shared))
+    }
+
+    /// The data that every instance points to, used to tell whether the symbol (and so its
+    /// movie's library) is still in use.
+    pub fn aqw_shared(self) -> Gc<'gc, ()> {
+        Gc::erase(self.0)
+    }
+
+    pub fn instantiate(self, mc: &Mutation<'gc>) -> MovieClip<'gc> {
+        let data = MovieClipData::over(self.0);
+        data.flags.set(MovieClipFlags::PLAYING);
+        let clip = MovieClip(Gc::new(mc, data));
+        if let Some(grid) = self.0.scaling_grid.get() {
+            clip.set_scaling_grid(**grid);
+        }
+        clip
+    }
+
+    /// Reads (some of) the sprite's tags, see `MovieClip::preload`.
+    fn preload(self, context: &mut UpdateContext<'gc>, chunk_limit: &mut ExecutionLimit) -> bool {
+        // (All that preloading changes is shared.)
+        self.instantiate(context.gc()).preload(context, chunk_limit)
+    }
+
+    fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
+        unlock!(Gc::write(mc, self.0), MovieClipShared, avm2_class).set(Some(class));
+    }
+}
+
 impl<'gc> MovieClip<'gc> {
+    /// AQW build: the shared data that every instance of this library symbol points to, used
+    /// to tell whether the symbol (and so its movie's library) is still in use.
+    pub fn aqw_shared(self) -> Gc<'gc, ()> {
+        Gc::erase(self.0.shared.get())
+    }
+
     pub fn downgrade(self) -> MovieClipWeak<'gc> {
         MovieClipWeak(Gc::downgrade(self.0))
     }
@@ -297,19 +416,6 @@ impl<'gc> MovieClip<'gc> {
     }
 
     /// Constructs a non-root movie
-    pub fn new_with_data(
-        mc: &Mutation<'gc>,
-        id: CharacterId,
-        movie: SwfMovie<'gc>,
-        swf: SwfSlice,
-        num_frames: u16,
-    ) -> Self {
-        let shared = MovieClipShared::with_data(id, movie, swf, num_frames, None, None);
-        let data = MovieClipData::new(shared, mc);
-        data.flags.set(MovieClipFlags::PLAYING);
-        MovieClip(Gc::new(mc, data))
-    }
-
     pub fn new_import_assets(
         context: &mut UpdateContext<'gc>,
         movie: SwfMovie<'gc>,
@@ -374,6 +480,12 @@ impl<'gc> MovieClip<'gc> {
         is_root: bool,
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
+        self.unsettle();
+        self.wake();
+        // AQW build: another movie, perhaps of the other VM (see `display_object::pick_notes`).
+        super::pick_notes::mark_from(Some(self.into()));
+        // (Its children go, and it's visible again: see `replay::lean_render`.)
+        super::replay::mark_dirty(&self.base());
         let write = Gc::write(context.gc(), self.0);
 
         let movie = movie.unwrap_or_else(|| {
@@ -386,6 +498,9 @@ impl<'gc> MovieClip<'gc> {
             "Called replace_movie on a clip with LoaderInfo set"
         );
 
+        // Replacing the movie clears the script-placement flag, including
+        // on an orphan retained by the previous nested cleanup.
+        context.orphan_manager.note_eligibility_change();
         write.base.base.reset_for_movie_load();
         write.base.base.set_is_root(is_root);
 
@@ -507,8 +622,8 @@ impl<'gc> MovieClip<'gc> {
                 .library_for_movie_mut(self.movie())
                 .character_by_id(symbol)
             {
-                Some(Character::MovieClip(mc)) => {
-                    sub_preload_done = mc.preload(context, chunk_limit);
+                Some(Character::Sprite(sprite)) => {
+                    sub_preload_done = sprite.preload(context, chunk_limit);
                     if !sub_preload_done {
                         progress.cur_preload_symbol.set(Some(symbol));
                     }
@@ -828,6 +943,7 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_has_pending_script(self, value: bool) {
+        self.unsettle();
         self.0.has_pending_script.set(value);
     }
 
@@ -836,6 +952,7 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
+        self.unsettle();
         self.0.last_queued_script_frame.set(frame);
     }
 
@@ -857,6 +974,8 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn play(self) {
+        // AQW build: its timeline advances again (see `display_object::settle`).
+        self.wake();
         self.0.play()
     }
 
@@ -923,6 +1042,8 @@ impl<'gc> MovieClip<'gc> {
                 // On all other versions, as well as in SWFv9 for gotos not to
                 // the current frame, the goto is properly queued.
 
+                self.unsettle();
+                self.wake();
                 self.0.queued_goto.set(Some(goto_info));
 
                 // If we have a frame script on that frame, add ourselves to the
@@ -940,6 +1061,18 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn goto_frame_now(self, context: &mut UpdateContext<'gc>, goto_info: GotoInfo) {
+        // A same-frame play/stop changes enter_frame and possibly sound, but
+        // queues no construction or script work. Preserve an existing settled
+        // mark only. The nested lifecycle below still runs, and a callback
+        // registering a script or changing children invalidates the mark.
+        if goto_info.frame != self.current_frame()
+            || !settle::keep_same_frame_marks()
+            || self.swf_version() <= 9
+            || self.0.queued_goto.get().is_some()
+        {
+            self.unsettle();
+        }
+        self.wake();
         match goto_info.stop_or_play {
             StopOrPlay::Stop => self.stop(context),
             StopOrPlay::Play => self.play(),
@@ -1158,6 +1291,8 @@ impl<'gc> MovieClip<'gc> {
 
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
+        self.unsettle();
+        self.wake();
         self.0.current_frame.set(current_frame);
     }
 
@@ -1254,7 +1389,7 @@ impl<'gc> MovieClip<'gc> {
         self.0
             .shared_cell()
             .scene_labels_map
-            .get(&WString::from(scene_label))
+            .get(scene_label)
             .map(|Scene { start, .. }| start)
             .copied()
     }
@@ -1405,8 +1540,8 @@ impl<'gc> MovieClip<'gc> {
             NextFrame::Same => self.stop(context),
         }
 
-        let tag_stream_start = shared.swf_data.as_ref().as_ptr() as u64;
-        let data = shared.swf_data.clone();
+        let data = &shared.swf_data;
+        let tag_stream_start = data.as_ref().as_ptr() as u64;
         let mut reader = data.read_from(self.0.tag_stream_pos.get());
 
         let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
@@ -1468,7 +1603,7 @@ impl<'gc> MovieClip<'gc> {
         // an invalid state.
         let remove_actions = self.unqueue_filtered(|q| q.unqueue_remove());
 
-        for (_, tag) in remove_actions {
+        for tag in remove_actions {
             let mut reader = data.read_from(tag.tag_start);
             let version = match tag.tag_type {
                 QueuedTagAction::Remove(v) => v,
@@ -1498,8 +1633,9 @@ impl<'gc> MovieClip<'gc> {
             self.0.increment_current_frame();
         }
 
+        self.unsettle();
         self.0.queued_script_frame.set(self.0.current_frame.get());
-        if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
+        if self.last_queued_script_frame().is_some_and(|id| id != self.0.current_frame.get()) {
             // We explicitly clear this variable since AS3 may later GOTO back
             // to the already-ran frame. Since the frame number *has* changed
             // in the meantime, it should absolutely run again.
@@ -1649,6 +1785,8 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn run_goto(mut self, context: &mut UpdateContext<'gc>, frame: FrameNumber, is_implicit: bool) {
+        self.unsettle();
+        self.wake();
         if cfg!(feature = "timeline_debug") {
             tracing::debug!(
                 "[{}]: {} from frame {} to frame {}",
@@ -1704,6 +1842,7 @@ impl<'gc> MovieClip<'gc> {
         }
 
         if is_implicit {
+            self.unsettle();
             self.0.set_loop_queued();
         }
 
@@ -1782,13 +1921,12 @@ impl<'gc> MovieClip<'gc> {
             // but BTreeMap::retain does not exist.
             // TODO: Should AS3 children ignore GOTOs?
 
-            let final_placements: HashMap<Depth, &GotoPlaceObject<'_>> =
-                goto_commands.iter().map(|cmd| (cmd.depth(), cmd)).collect();
-
-            let children: SmallVec<[_; 16]> = self
-                .iter_render_list()
-                .filter(|child| !self.survives_rewind(*child, &final_placements, frame))
-                .collect();
+            let children: SmallVec<[_; 16]> = {
+                let placements = RewindPlacements::new(&goto_commands);
+                self.iter_render_list()
+                    .filter(|child| !self.survives_rewind(*child, &placements, frame))
+                    .collect()
+            };
 
             for child in children {
                 if !child.placed_by_avm2_script() {
@@ -1916,7 +2054,7 @@ impl<'gc> MovieClip<'gc> {
     fn survives_rewind(
         self,
         old_object: DisplayObject<'_>,
-        final_placements: &HashMap<Depth, &GotoPlaceObject<'_>>,
+        final_placements: &RewindPlacements<'_, '_>,
         frame: FrameNumber,
     ) -> bool {
         // TODO [KJ] This logic is not 100% tested. It's possible it's a bit
@@ -1931,7 +2069,7 @@ impl<'gc> MovieClip<'gc> {
         if !is_candidate_for_removal && old_object.as_morph_shape().is_none() {
             return true;
         }
-        let Some(final_placement) = final_placements.get(&old_object.depth()) else {
+        let Some(final_placement) = final_placements.get(old_object.depth()) else {
             return false;
         };
 
@@ -2145,12 +2283,103 @@ impl<'gc> MovieClip<'gc> {
         self.set_object2(context, object);
     }
 
+    /// AQW build: mark when frame construction and frame scripts are no-ops for this clip and
+    /// all its children until something changes (see `display_object::settle`). Evaluated at
+    /// the end of `run_frame_scripts`; every condition `construct_frame` and
+    /// `run_local_frame_scripts` act on must be false here.
+    fn mark_if_settled(self) {
+        let mut buttons = false;
+        if let Some(why) = self.settle_block(&mut buttons) {
+            settle::blocked(why, || self.describe());
+        } else {
+            self.base().settled.set(buttons);
+        }
+    }
+
+    /// The first blocker (an index into `settle::BLOCKS`). If none, propagate
+    /// any dependency on detached button states all the way up the branch.
+    fn settle_block(self, buttons: &mut bool) -> Option<usize> {
+        let data = &self.0;
+        if data.object2.get().is_none() {
+            return Some(0);
+        }
+        if !data.initialized() {
+            return Some(1);
+        }
+        if data.contains_flag(MovieClipFlags::LOOP_QUEUED) {
+            return Some(2);
+        }
+        if data.contains_flag(MovieClipFlags::EXECUTING_AVM2_FRAME_SCRIPT)
+            || data.contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME)
+            || self.is_executing_avm2_frame_script()
+        {
+            return Some(3);
+        }
+        if data.queued_goto.get().is_some() {
+            return Some(4);
+        }
+        if self.frames_loaded() < self.header_frames() as i32 {
+            return Some(5);
+        }
+        if !self.movie().is_action_script_3() {
+            return Some(6);
+        }
+        // `check_has_pending_script` must leave the flag as it is...
+        let current = data.current_frame.get();
+        if self.has_pending_script() != self.has_frame_script(current) {
+            return Some(7);
+        }
+        // ...and a pending script must not be due to run.
+        if self.has_pending_script() {
+            let frame_id = data.queued_script_frame.get();
+            if self.last_queued_script_frame() != Some(frame_id)
+                && self.frame_script(frame_id).is_some()
+            {
+                return Some(8);
+            }
+        }
+        for child in self.iter_render_list() {
+            if let Some(clip) = child.as_movie_clip() {
+                let mark = &clip.base().settled;
+                if !mark.is_set() {
+                    return Some(9);
+                }
+                *buttons |= mark.depends_on_buttons();
+                continue;
+            }
+            // Leaves whose `construct_frame` only constructs their AS3 object.
+            let block = match child {
+                DisplayObject::Graphic(_)
+                | DisplayObject::MorphShape(_)
+                | DisplayObject::Text(_)
+                | DisplayObject::EditText(_)
+                | DisplayObject::Video(_)
+                | DisplayObject::Bitmap(_) => child.object2().is_none().then_some(10),
+                DisplayObject::Avm2Button(button) => {
+                    if !settle::can_skip_buttons() || !button.states_settled() {
+                        return Some(11);
+                    }
+                    *buttons = true;
+                    None
+                }
+                DisplayObject::LoaderDisplay(_) => Some(12),
+                DisplayObject::TextLine(_) => Some(13),
+                _ => Some(14),
+            };
+            if block.is_some() {
+                return block;
+            }
+        }
+        None
+    }
+
     pub fn register_frame_script(
         self,
         frame_id: FrameNumber,
         callable: Option<Avm2Object<'gc>>,
         context: &mut UpdateContext<'gc>,
     ) {
+        self.unsettle();
         let current_frame = self.current_frame();
 
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
@@ -2170,6 +2399,8 @@ impl<'gc> MovieClip<'gc> {
                     // even if the frame is repeated due to goto.
                     self.set_last_queued_script_frame(None);
                     self.set_has_pending_script(true);
+                    // AQW build: see `frame_lifecycle::early_scripts`.
+                    crate::frame_lifecycle::early_scripts::changed(*context.frame_phase);
                 }
             }
         } else if frame_scripts.len() > index {
@@ -2264,6 +2495,26 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn set_hit_area(self, mc: &Mutation<'gc>, hit_area: Option<DisplayObject<'gc>>) {
         unlock!(Gc::write(mc, self.0), MovieClipData, hit_area).set(hit_area);
+        // AQW build: a clip with a hit area is not plain for the pick.
+        super::pick_notes::mark_from(Some(self.into()));
+    }
+
+    /// AQW build: see `display_object::pick_notes`.
+    pub(super) fn pick_note(self) -> super::pick_notes::Note {
+        self.0.pick_note.get()
+    }
+
+    pub(super) fn set_pick_note(self, note: super::pick_notes::Note) {
+        self.0.pick_note.set(note);
+    }
+
+    /// AQW build: whether this clip itself keeps to the rules of a plain branch (see
+    /// `display_object::pick_notes`): an AVM2 clip, hit where it is drawn.
+    pub(super) fn pick_plain_self(self) -> bool {
+        self.movie().is_action_script_3()
+            && self.0.hit_area.get().is_none()
+            && !self.has_scroll_rect()
+            && self.scroll_rect().is_none()
     }
 
     /// Resolve the AVM1 `hitArea` property for mouse picking, if set.
@@ -2345,26 +2596,23 @@ impl<'gc> MovieClip<'gc> {
     fn unqueue_filtered(
         self,
         mut filter: impl FnMut(&mut QueuedTagList) -> Option<QueuedTag>,
-    ) -> Vec<(Depth, QueuedTag)> {
-        use std::collections::hash_map::Entry;
-
+    ) -> SmallVec<[QueuedTag; 2]> {
         let mut queued_tags = self.0.queued_tags.borrow_mut();
-        let mut unqueued: Vec<_> = queued_tags
-            .iter_mut()
-            .filter_map(|(d, q)| filter(q).map(|q| (*d, q)))
-            .collect();
-
-        unqueued.sort_by_key(|(_, t)| t.tag_start);
-
-        for (depth, _tag) in unqueued.iter() {
-            match queued_tags.entry(*depth) {
-                Entry::Occupied(e) if matches!(e.get(), QueuedTagList::None) => {
-                    e.remove();
-                }
-                _ => (),
-            }
+        if queued_tags.is_empty() {
+            return SmallVec::new();
         }
 
+        // Pop and prune in one pass. An add followed by a removal can
+        // cancel out entirely, leaving no tag to pop. Drop that empty bucket
+        // too, otherwise can_idle() will keep waking the clip indefinitely.
+        let mut unqueued = SmallVec::<[QueuedTag; 2]>::new();
+        queued_tags.retain(|_, queue| {
+            if let Some(tag) = filter(queue) {
+                unqueued.push(tag);
+            }
+            !matches!(queue, QueuedTagList::None)
+        });
+        unqueued.sort_by_key(|t| t.tag_start);
         unqueued
     }
 
@@ -2465,8 +2713,16 @@ impl<'gc> MovieClip<'gc> {
             if !self.is_executing_avm2_frame_script() {
                 let is_fresh_frame = self.last_queued_script_frame() != Some(frame_id);
 
-                if is_fresh_frame && let Some(callable) = self.frame_script(frame_id) {
+                // (AQW build: between frames only the players' gear runs its waiting
+                // scripts; see `frame_lifecycle::early_scripts`.)
+                if is_fresh_frame
+                    && crate::frame_lifecycle::early_scripts::may_run(self.movie().url())
+                    && let Some(callable) = self.frame_script(frame_id)
+                {
+                    settle::work();
+                    crate::frame_lifecycle::early_scripts::script();
                     let callable = Avm2Value::from(callable);
+                    let previous_script_frame = self.last_queued_script_frame();
 
                     self.set_last_queued_script_frame(Some(frame_id));
                     self.set_has_pending_script(false);
@@ -2493,6 +2749,11 @@ impl<'gc> MovieClip<'gc> {
                             e,
                             "Error running AVM2 frame script",
                         );
+                        // AQW build: see `frame_script_retry`.
+                        if frame_script_retry::applies_to(self.into()) {
+                            self.set_last_queued_script_frame(previous_script_frame);
+                            self.set_has_pending_script(true);
+                        }
                     }
 
                     self.0
@@ -2503,6 +2764,8 @@ impl<'gc> MovieClip<'gc> {
 
         let goto_info = self.0.queued_goto.take();
         if let Some(goto_info) = goto_info {
+            settle::script_action();
+            settle::work();
             self.goto_frame_now(context, goto_info);
 
             // In SWFv10+, the `goto_frame_now` above will trigger an inner goto
@@ -2519,24 +2782,92 @@ impl<'gc> MovieClip<'gc> {
 
     fn check_has_pending_script(self) {
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
-        self.set_has_pending_script(has_pending_script);
-    }
-}
-
-impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
-    fn base(self) -> Gc<'gc, DisplayObjectBase<'gc>> {
-        HasPrefixField::as_prefix_gc(self.raw_interactive())
-    }
-
-    fn id(self) -> CharacterId {
-        self.0.id()
+        // A no-op write would unsettle this clip and its ancestors, losing the
+        // mark before the verifier can check the script walk of the same goto.
+        if has_pending_script != self.has_pending_script() {
+            settle::work();
+            self.set_has_pending_script(has_pending_script);
+        }
     }
 
-    fn movie(self) -> SwfMovie<'gc> {
-        self.0.movie()
+    /// AQW build: whether `enter_frame` has nothing to do for this clip and all its children
+    /// until something changes (see `display_object::settle`): every condition
+    /// `enter_frame_all` acts on must be false here.
+    fn can_idle(self) -> bool {
+        !self.0.playing()
+            && !self.base().should_skip_next_enter_frame()
+            && self.movie().is_action_script_3()
+            && self.0.queued_tags.borrow().is_empty()
+            && self.iter_render_list().all(|child| match child {
+                DisplayObject::MovieClip(clip) => clip.base().settled.is_idle(),
+                // Kinds without an `enter_frame` of their own.
+                DisplayObject::Graphic(_)
+                | DisplayObject::MorphShape(_)
+                | DisplayObject::Text(_)
+                | DisplayObject::EditText(_)
+                | DisplayObject::Video(_)
+                | DisplayObject::Bitmap(_) => true,
+                _ => false,
+            })
     }
 
-    fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+    /// AQW build: what the lean walks' check calls a clip in the log.
+    /// AQW build, for the log: this clip is being drawn while a script of its frame has yet
+    /// to run (see `frame_lifecycle::early_scripts`): what it is (the AS3 classes of it and
+    /// of what it sits in; no instance names), and what could have kept the script from
+    /// running: an ancestor the script walk skips, not being on the stage (drawn into a
+    /// bitmap), a script on the stack, or the mark not having been set.
+    fn log_drawn_waiting(self) {
+        use crate::avm2::object::TObject as _;
+        let mut classes = Vec::new();
+        let (mut settled_ancestor, mut on_stage, mut hidden) = (false, false, false);
+        let mut node: Option<DisplayObject<'gc>> = Some(self.into());
+        let mut first = true;
+        while let Some(object) = node {
+            if classes.len() < 7 {
+                classes.push(match object.object2() {
+                    Some(o) => o.instance_class().name().local_name().to_string(),
+                    None => "(no object)".to_string(),
+                });
+            }
+            if !first && object.is_settled() {
+                settled_ancestor = true;
+            }
+            if !object.visible() {
+                hidden = true;
+            }
+            if object.as_stage().is_some() {
+                on_stage = true;
+            }
+            first = false;
+            node = object.parent();
+        }
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "drawn before its frame script: {} (frame {} of {}, {}; on the stage: {on_stage}; hidden: {hidden}; an ancestor settled: {settled_ancestor}; settled itself: {}; a script running: {}; the mark set: {})",
+            classes.join(" < "),
+            self.current_frame(),
+            self.header_frames(),
+            if self.playing() { "playing" } else { "stopped" },
+            self.is_settled(),
+            self.is_executing_avm2_frame_script(),
+            crate::frame_lifecycle::early_scripts::marked()
+        );
+    }
+
+    fn describe(self) -> String {
+        format!(
+            "clip {} {:?} (frame {} of {}, {})",
+            self.id(),
+            self.name().map(|n| n.to_string()).unwrap_or_default(),
+            self.current_frame(),
+            self.header_frames(),
+            if self.playing() { "playing" } else { "stopped" },
+        )
+    }
+
+    /// `enter_frame` for this clip and everything below it.
+    fn enter_frame_all(self, context: &mut UpdateContext<'gc>) {
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
@@ -2565,17 +2896,21 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             let is_playing = self.playing();
 
             if is_playing {
+                settle::work();
                 self.run_frame_internal(context, true, true, true);
             }
 
             // PlaceObject tags execute at this time.
             // Note that this is NOT when constructors run; that happens later
             // after tags have executed.
-            let data = self.0.shared.get().swf_data.clone();
             let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
-
-            for (_, tag) in place_actions {
-                let mut reader = data.read_from(tag.tag_start);
+            if place_actions.is_empty() {
+                return;
+            }
+            let shared = Gc::as_ref(self.0.shared.get());
+            for tag in place_actions {
+                settle::work();
+                let mut reader = shared.swf_data.read_from(tag.tag_start);
                 let version = match tag.tag_type {
                     QueuedTagAction::Place(v) => v,
                     _ => unreachable!(),
@@ -2588,8 +2923,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         }
     }
 
-    /// Construct objects placed on this frame.
-    fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+
+    /// `construct_frame` for this clip (known not to be settled) and everything below it.
+    fn construct_frame_all(self, context: &mut UpdateContext<'gc>) {
         // AVM1 code expects to execute in line with timeline instructions, so
         // it's exempted from frame construction.
         if self.movie().is_action_script_3()
@@ -2597,12 +2933,16 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         {
             let is_load_frame = !self.0.initialized();
             let needs_construction = if self.0.object2.get().is_none() {
+                settle::work();
                 self.allocate_as_avm2_object(context, self.into());
                 true
             } else {
                 false
             };
 
+            if self.0.loop_queued() {
+                settle::work();
+            }
             self.0.unset_loop_queued();
 
             if needs_construction {
@@ -2619,7 +2959,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 let running_construct_frame = self
                     .0
                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
-                for child in self.iter_render_list() {
+                for child in settle::walk_children(self.iter_render_list(), settle::CONSTRUCT) {
                     // Under some conditions, we won't run `construct_frame` on
                     // a not-yet-constructed child
                     if child.object2().is_none() {
@@ -2652,18 +2992,115 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             self.check_has_pending_script();
         }
     }
+}
 
-    fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
-        self.run_local_frame_scripts(context);
+impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+    fn base(self) -> Gc<'gc, DisplayObjectBase<'gc>> {
+        HasPrefixField::as_prefix_gc(self.raw_interactive())
+    }
 
-        for child in self.iter_render_list() {
-            child.run_frame_scripts(context);
+    fn id(self) -> CharacterId {
+        self.0.id()
+    }
+
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.movie()
+    }
+
+    fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        // AQW build: nothing to do here or below (see `display_object::settle`).
+        if !settle::tracks_idle() {
+            return self.enter_frame_all(context);
+        }
+        let base = self.base();
+        let checked = if base.settled.is_idle() && !base.should_skip_next_enter_frame() {
+            if !settle::lean_verify() {
+                settle::skipped(settle::ENTER);
+                return;
+            }
+            // The check: walk it all the same, and see that there was nothing to do.
+            if !self.can_idle() {
+                settle::violation("enter_frame", "it is not idle any more", self.describe());
+            }
+            Some(settle::work_count())
+        } else {
+            None
+        };
+        settle::visited(settle::ENTER);
+        self.enter_frame_all(context);
+        if let Some(before) = checked
+            && settle::work_count() != before
+        {
+            settle::violation("enter_frame", "the walk did work in it", self.describe());
+        }
+        if self.can_idle() {
+            base.settled.set_idle();
         }
     }
 
+    /// Construct objects placed on this frame.
+    fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+        // AQW build: nothing to construct here or below (see `display_object::settle`).
+        match self.base().settled.walk(settle::CONSTRUCT) {
+            settle::Walk::Skip => return,
+            settle::Walk::Run => return self.construct_frame_all(context),
+            settle::Walk::Verify => {}
+        }
+        if self.settle_block(&mut false).is_some() {
+            settle::violation("construct_frame", "it is not settled any more", self.describe());
+        }
+        let before = settle::work_count();
+        self.construct_frame_all(context);
+        if settle::work_count() != before {
+            settle::violation("construct_frame", "the walk did work in it", self.describe());
+        }
+    }
+
+    fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        // AQW build: no frame script to run here or below (see `display_object::settle`).
+        let checked = match self.base().settled.walk(settle::SCRIPTS) {
+            settle::Walk::Skip => return,
+            settle::Walk::Run => None,
+            settle::Walk::Verify => {
+                if self.settle_block(&mut false).is_some() {
+                    settle::violation("run_frame_scripts", "it is not settled any more", self.describe());
+                }
+                Some(settle::work_count())
+            }
+        };
+        self.run_local_frame_scripts(context);
+
+        for child in settle::walk_children(self.iter_render_list(), settle::SCRIPTS) {
+            child.run_frame_scripts(context);
+        }
+
+        if let Some(before) = checked
+            && settle::work_count() != before
+        {
+            settle::violation("run_frame_scripts", "the walk did work in it", self.describe());
+        }
+        self.mark_if_settled();
+    }
+
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        // AQW build, for the log: drawn while a frame script of this frame has yet to run
+        // (see `frame_lifecycle::early_scripts`).
+        if self.0.has_pending_script.get() && self.0.object2.get().is_some() {
+            let frame_id = self.0.queued_script_frame.get();
+            if self.last_queued_script_frame() != Some(frame_id)
+                && self.frame_script(frame_id).is_some()
+                && crate::frame_lifecycle::early_scripts::applies_to(self.movie().url())
+                && crate::frame_lifecycle::early_scripts::drawn_waiting()
+            {
+                self.log_drawn_waiting();
+            }
+        }
         if let Some(drawing) = self.drawing() {
             drawing.render(context);
+            // AQW build: recorded for frame interpolation's next pictures (see `replay`).
+            if let Some(recorder) = context.recorder.as_deref_mut() {
+                recorder.drawing(&context.commands, self.into());
+            }
         }
         self.render_children(context);
     }
@@ -2873,6 +3310,13 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
+        // AQW build: its children change (see `display_object::settle`).
+        self.unsettle();
+        self.wake();
+        // (And `display_object::pick_notes`.)
+        super::pick_notes::mark_from(Some((*self).into()));
+        // (And lean render: see `display_object::replay`.)
+        super::replay::mark_dirty(&(*self).base());
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }
@@ -3189,6 +3633,11 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                 .rev()
                 .filter(|child| child.as_interactive().is_none());
 
+            // AQW build: plain branches the pointer is outside of are not entered (see
+            // `display_object::pick_notes`; off unless `RUFFLE_PICK_BOUNDS` is set).
+            let skip_outside = super::pick_notes::enabled();
+            let mut to_global = None;
+
             for child in interactive.into_iter().chain(non_interactive) {
                 // Mask children are not clickable
                 if child.clip_depth() > 0 || child.maskee().is_some() {
@@ -3197,7 +3646,28 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
 
                 let mut res = if let Some(child) = child.as_interactive() {
                     if child.as_displayobject().movie().is_action_script_3() {
-                        child.mouse_pick_avm2(context, point, require_button_mode)
+                        if skip_outside
+                            && super::pick_notes::misses(
+                                child.as_displayobject(),
+                                self.into(),
+                                to_global.get_or_insert_with(|| self.local_to_global_matrix()),
+                                point,
+                            )
+                        {
+                            if super::pick_notes::verify() != super::pick_notes::Verify::Off {
+                                // (Testing: the full pick must agree.)
+                                let full =
+                                    child.mouse_pick_avm2(context, point, require_button_mode);
+                                if !matches!(full, Avm2MousePick::Miss) {
+                                    super::pick_notes::mismatch(child.as_displayobject());
+                                }
+                                full
+                            } else {
+                                Avm2MousePick::Miss
+                            }
+                        } else {
+                            child.mouse_pick_avm2(context, point, require_button_mode)
+                        }
                     } else {
                         let avm1_result =
                             child.mouse_pick_avm1(context, point, require_button_mode);
@@ -3259,8 +3729,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
             }
 
             // Check drawing, because this selects the current clip, it must have mouse enabled
-            if self.world_bounds(BoundsMode::Engine).contains(point)
-                && let Some(drawing) = self.drawing()
+            // AQW build: look for a drawing before computing the world bounds (of the whole
+            // subtree, for every clip the pick visits); most clips have no drawing.
+            if let Some(drawing) = self.drawing()
+                && self.world_bounds(BoundsMode::Engine).contains(point)
                 && drawing.hit_test(local_matrix * point, &local_matrix)
             {
                 return if self.mouse_enabled() {
@@ -3495,14 +3967,14 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let define_bits_lossless = reader.read_define_bits_lossless(version)?;
         let bitmap = Gc::new(
             context.gc(),
-            BitmapCharacter::new(CompressedBitmap::Lossless(DefineBitsLossless {
+            BitmapCharacter::new(CompressedBitmap::Lossless {
                 id: define_bits_lossless.id,
                 format: define_bits_lossless.format,
                 width: define_bits_lossless.width,
                 height: define_bits_lossless.height,
                 version: define_bits_lossless.version,
-                data: Cow::Owned(define_bits_lossless.data.into_owned()),
-            })),
+                data: BitmapBytes::from_tag(&self.swf_data, define_bits_lossless.data),
+            }),
         );
         self.library_mut(context)
             .register_character(define_bits_lossless.id, Character::Bitmap(bitmap));
@@ -3518,8 +3990,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let id = reader.read_u16()?;
         let rect = reader.read_rectangle()?;
         if let Some(character) = self.library_mut(context).character_by_id(id) {
-            if let Character::MovieClip(clip) = character {
-                clip.set_scaling_grid(rect);
+            if let Character::Sprite(sprite) = character {
+                // (There are no instances yet, and only one such tag for each sprite.)
+                let _ = sprite.0.scaling_grid.set(Box::new(rect));
             } else {
                 tracing::warn!("DefineScalingGrid for invalid ID {}", id);
             }
@@ -3549,9 +4022,18 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
     ) -> Result<(), Error> {
-        let swf_shape = reader.read_define_shape(version)?;
+        // AQW build: an identical shape tag parsed before is shared (see `shared_shapes`).
+        let bytes = reader.get_ref();
+        let movie = self.movie();
+        let swf_shape = crate::display_object::graphic::shared_shapes::parsed(
+            bytes,
+            version,
+            reader.version(),
+            || SwfSlice::from(movie).to_subslice(bytes),
+            || reader.read_define_shape(version),
+        )?;
         let id = swf_shape.id;
-        let graphic = Graphic::from_swf_tag(context, swf_shape, self.movie());
+        let graphic = GraphicSymbol::from_swf_tag(context, swf_shape, self.movie());
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())
@@ -3620,14 +4102,13 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let library = self.library_mut(context);
         let (id, jpeg_data) = reader.read_define_bits()?;
         let jpeg_tables = library.jpeg_tables();
-        let jpeg_data =
-            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables).into_owned();
+        let jpeg_data = ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables);
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&jpeg_data)?;
         let bitmap = Character::Bitmap(Gc::new(
             mc,
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg_data,
-                alpha: None,
+                data: BitmapBytes::from_tag(&self.swf_data, jpeg_data),
+                alpha_offset: None,
                 width,
                 height,
             }),
@@ -3647,8 +4128,8 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg_data.to_owned(),
-                alpha: None,
+                data: BitmapBytes::from_tag(&self.swf_data, Cow::Borrowed(jpeg_data)),
+                alpha_offset: None,
                 width,
                 height,
             }),
@@ -3664,14 +4145,18 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
     ) -> Result<(), Error> {
+        let tag = reader.get_ref();
         let jpeg = reader.read_define_bits_jpeg_3(version)?;
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg.data)?;
 
+        // The reader returns two adjacent slices ending at the tag boundary.
+        // Keep one range, excluding the header and JPEG4 deblocking field.
+        let start = tag.len() - jpeg.data.len() - jpeg.alpha_data.len();
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg.data.to_owned(),
-                alpha: Some(jpeg.alpha_data.to_owned()),
+                data: BitmapBytes::from_tag(&self.swf_data, Cow::Borrowed(&tag[start..])),
+                alpha_offset: Some(jpeg.data.len()),
                 width,
                 height,
             }),
@@ -3956,7 +4441,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let id = reader.read_character_id()?;
         let num_frames = reader.read_u16()?;
 
-        let movie_clip = MovieClip::new_with_data(
+        let sprite = SpriteSymbol::new(
             context.gc(),
             id,
             self.movie(),
@@ -3966,7 +4451,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
 
         if self
             .library_mut(context)
-            .register_character(id, Character::MovieClip(movie_clip))
+            .register_character(id, Character::Sprite(sprite))
         {
             self.preload_progress.cur_preload_symbol.set(Some(id));
         } else {
@@ -3980,7 +4465,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
             return Ok(ControlFlow::Exit);
         }
 
-        if movie_clip.preload(context, chunk_limit) {
+        if sprite.preload(context, chunk_limit) {
             self.preload_progress.cur_preload_symbol.set(None);
 
             Ok(ControlFlow::Continue)
@@ -4066,8 +4551,13 @@ impl<'gc, 'a> MovieClipShared<'gc> {
 
         // TODO: do other types of Character need to know their exported name?
         if let Some(character) = library.character_by_id(id) {
-            if let Character::MovieClip(clip) = character {
-                let data = Gc::write(mc, clip.0.shared.get());
+            let shared = match character {
+                Character::Sprite(sprite) => Some(sprite.0),
+                Character::MovieClip(clip) => Some(clip.0.shared.get()),
+                _ => None,
+            };
+            if let Some(shared) = shared {
+                let data = Gc::write(mc, shared);
                 unlock!(data, MovieClipShared, exported_name).set(Some(name));
             } else {
                 // This is fairly common, don't log anything here
@@ -4378,6 +4868,9 @@ impl<'gc, 'a> MovieClip<'gc> {
                             }
                             Some(Character::Graphic(graphic)) => {
                                 graphic.set_avm2_class(activation.gc(), class_object)
+                            }
+                            Some(Character::Sprite(sprite)) => {
+                                sprite.set_avm2_class(activation.gc(), class_object)
                             }
                             Some(Character::MovieClip(mc)) => {
                                 mc.set_avm2_class(activation.gc(), Some(class_object))
@@ -4706,6 +5199,9 @@ struct MovieClipShared<'gc> {
     /// Used for looking up constructors registered with `Object.registerClass`.
     exported_name: Lock<Option<AvmString<'gc>>>,
     avm2_class: Lock<Option<Avm2ClassObject<'gc>>>,
+    /// The sprite's `DefineScalingGrid`, given to each new instance (see `SpriteSymbol`).
+    #[collect(require_static)]
+    scaling_grid: OnceCell<Box<Rectangle<Twips>>>,
     /// Only set if this MovieClip is the root movie in an SWF
     /// (either the root SWF initially loaded by the player,
     /// or an SWF dynamically loaded by `Loader`)
@@ -4786,6 +5282,7 @@ impl<'gc> MovieClipShared<'gc> {
             preload_progress: Default::default(),
             exported_name: Lock::new(None),
             avm2_class: Lock::new(None),
+            scaling_grid: OnceCell::new(),
             loader_info,
             importer_movie,
         }
@@ -4811,6 +5308,57 @@ impl<'gc> MovieClipShared<'gc> {
             write.eager_tags = HashMap::new();
         }
         tags
+    }
+}
+
+/// Only removal candidates and morphs need a lookup. Build the index
+/// on the first such child, and keep short command lists allocation-free.
+struct RewindPlacements<'a, 'swf> {
+    commands: &'a [GotoPlaceObject<'swf>],
+    by_depth: std::cell::OnceCell<HashMap<Depth, &'a GotoPlaceObject<'swf>>>,
+}
+
+impl<'a, 'swf> RewindPlacements<'a, 'swf> {
+    fn new(commands: &'a [GotoPlaceObject<'swf>]) -> Self {
+        Self {
+            commands,
+            by_depth: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self, depth: Depth) -> Option<&'a GotoPlaceObject<'swf>> {
+        if self.commands.len() <= 4 {
+            // Match HashMap::collect if a depth ever appears more than once.
+            return self.commands.iter().rev().find(|cmd| cmd.depth() == depth);
+        }
+        self.by_depth
+            .get_or_init(|| self.commands.iter().map(|cmd| (cmd.depth(), cmd)).collect())
+            .get(&depth)
+            .copied()
+    }
+}
+
+#[test]
+fn rewind_lookups_match_the_eager_depth_map() {
+    let depths = [9, 2, 9, 7, 3, 2, 5, 10, 7, 9];
+    let commands: Vec<_> = depths
+        .into_iter()
+        .enumerate()
+        .map(|(index, depth)| {
+            let mut place = SwfStream::new(&[1, 0, 1, 0, 0], 10).read_place_object().unwrap();
+            place.depth = depth;
+            GotoPlaceObject::new(1, place, false, index, 0, 1)
+        })
+        .collect();
+    for n in 0..=commands.len() {
+        let slice = &commands[..n];
+        let expected: HashMap<_, _> = slice.iter().map(|cmd| (cmd.depth(), cmd.index)).collect();
+        let actual = RewindPlacements::new(slice);
+        assert!(actual.by_depth.get().is_none());
+        for depth in 0..=12 {
+            assert_eq!(actual.get(depth).map(|cmd| cmd.index), expected.get(&depth).copied());
+        }
+        assert_eq!(actual.by_depth.get().is_some(), n > 4);
     }
 }
 
@@ -5015,6 +5563,54 @@ impl QueuedTagList {
 pub struct QueuedTag {
     pub tag_type: QueuedTagAction,
     pub tag_start: u64,
+}
+
+#[test]
+fn canceled_placements_leave_no_work_and_replacements_keep_order() {
+    gc_arena::arena::rootless_mutate(|mc| {
+        let movie = SwfMovie::new(mc, crate::tag_utils::SwfMovieData::empty(10, None));
+        let clip = MovieClip::new(movie, mc);
+        let place = |tag_start| QueuedTag { tag_type: QueuedTagAction::Place(2), tag_start };
+        let remove = QueuedTag { tag_type: QueuedTagAction::Remove(2), tag_start: 4 };
+        let mut queue = clip.0.queued_tags.borrow_mut();
+        let canceled = queue.entry(1).or_default();
+        canceled.queue_add(place(1));
+        canceled.queue_remove(remove);
+        queue.insert(2, QueuedTagList::RemoveThenAdd(remove, place(10)));
+        queue.insert(3, QueuedTagList::Add(place(6)));
+        drop(queue);
+
+        let removals = clip.unqueue_filtered(QueuedTagList::unqueue_remove);
+        assert!(!removals.spilled());
+        assert_eq!(removals.as_slice(), &[remove]);
+        assert_eq!(clip.0.queued_tags.borrow().len(), 2);
+        let placements = clip.unqueue_filtered(QueuedTagList::unqueue_add);
+        assert!(!placements.spilled());
+        assert_eq!(placements.as_slice(), &[place(6), place(10)]);
+        assert!(clip.0.queued_tags.borrow().is_empty());
+
+        // More than two replacements must spill and keep tag order in both
+        // phases, independently of the depth map's iteration order.
+        for depth in 1..=9 {
+            let offset = (10 - depth) as u64;
+            let removed = QueuedTag { tag_start: offset * 2, ..remove };
+            clip.0.queued_tags.borrow_mut().insert(
+                depth,
+                QueuedTagList::RemoveThenAdd(removed, place(offset * 2 + 1)),
+            );
+        }
+        let removals = clip.unqueue_filtered(QueuedTagList::unqueue_remove);
+        let placements = clip.unqueue_filtered(QueuedTagList::unqueue_add);
+        assert!(removals.spilled() && placements.spilled());
+        assert_eq!(removals.len(), 9);
+        assert_eq!(placements.len(), 9);
+        for i in 0..9 {
+            let offset = (i as u64 + 1) * 2;
+            assert_eq!(removals[i], QueuedTag { tag_start: offset, ..remove });
+            assert_eq!(placements[i], place(offset + 1));
+        }
+        assert!(clip.0.queued_tags.borrow().is_empty());
+    });
 }
 
 /// The type of queued tag.

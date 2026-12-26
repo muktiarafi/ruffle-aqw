@@ -7,6 +7,7 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
+use crate::avm2::hidden_lists::Role;
 use crate::avm2::object::ClassObject;
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, abc_default_value};
@@ -17,6 +18,7 @@ use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::OnceLock;
 use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::rc::Rc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, MethodBody as AbcMethodBody,
@@ -139,6 +141,10 @@ struct MethodData<'gc> {
     /// This is true when the method is a free-standing function and none of the
     /// declared arguments have a type or a default value.
     is_unchecked: bool,
+
+    /// AQW build: see `hidden_lists`.
+    #[collect(require_static)]
+    list_role: Cell<Role>,
 }
 
 impl PartialEq for Method<'_> {
@@ -156,6 +162,12 @@ impl core::fmt::Debug for Method<'_> {
 }
 
 impl<'gc> Method<'gc> {
+    /// For the shop benchmark (see `aqw_bench::as3_time`).
+    #[cfg(test)]
+    pub(crate) fn aqw_address(self) -> usize {
+        Gc::as_ptr(self.0) as usize
+    }
+
     /// Construct a `Method` from an `AbcFile` and method index.
     pub fn from_method_index(
         txunit: TranslationUnit<'gc>,
@@ -233,8 +245,19 @@ impl<'gc> Method<'gc> {
                 association: OnceLock::new(),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
+                list_role: Default::default(),
             },
         )))
+    }
+
+    /// AQW build: see `hidden_lists`.
+    #[inline(always)]
+    pub fn list_role(self) -> Role {
+        self.0.list_role.get()
+    }
+
+    pub fn set_list_role(self, role: Role) {
+        self.0.list_role.set(role);
     }
 
     /// Get the underlying ABC file.

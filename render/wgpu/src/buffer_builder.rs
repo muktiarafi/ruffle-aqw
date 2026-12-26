@@ -59,6 +59,64 @@ impl BufferBuilder {
         Ok((start_pos as wgpu::BufferAddress)..(self.inner.len() as wgpu::BufferAddress))
     }
 
+    /// AQW build: `add`, starting at a multiple of the element size (vertices: see
+    /// `CommandRenderer::render_shape`).
+    pub fn add_strided<T: NoUninit + AnyBitPattern>(
+        &mut self,
+        value: &[T],
+    ) -> Result<Range<wgpu::BufferAddress>, BufferFull> {
+        let start = self.start_strided(size_of::<T>(), value.len())?;
+        self.inner.extend_from_slice(bytemuck::cast_slice(value));
+        Ok(start..self.inner.len() as BufferAddress)
+    }
+
+    /// Write converted vertices or indices straight into the upload buffer. Fixed-size
+    /// arrays give Vec::extend an exact byte count to reserve. This also avoids forming
+    /// typed references into a possibly unaligned byte buffer.
+    pub fn add_strided_bytes<const STRIDE: usize>(
+        &mut self,
+        values: impl ExactSizeIterator<Item = [u8; STRIDE]>,
+    ) -> Result<Range<BufferAddress>, BufferFull> {
+        let start = self.start_strided(STRIDE, values.len())?;
+        self.inner.extend(values.flatten());
+        Ok(start..self.inner.len() as BufferAddress)
+    }
+
+    #[inline]
+    fn start_strided(&mut self, stride: usize, count: usize) -> Result<BufferAddress, BufferFull> {
+        let start = self
+            .inner
+            .len()
+            .checked_next_multiple_of(stride.max(1))
+            .ok_or(BufferFull)?;
+        let bytes = count.checked_mul(stride).ok_or(BufferFull)?;
+        let end = start.checked_add(bytes).ok_or(BufferFull)?;
+        if end as u64 > self.limit || end > isize::MAX as usize {
+            return Err(BufferFull);
+        }
+        if start > self.inner.len() {
+            // Grow once for the padding and the data that follows.
+            self.inner.reserve(end - self.inner.len());
+            self.inner.resize(start, 0);
+        }
+        Ok(start as BufferAddress)
+    }
+
+    /// Discard the previous shape's data. Never pin a large room's CPU-side
+    /// upload buffers just to pack subsequent small shapes.
+    pub(crate) fn clear_scratch(&mut self, max_capacity: usize) {
+        if self.inner.capacity() > max_capacity {
+            self.inner = Vec::new();
+        } else {
+            self.inner.clear();
+        }
+    }
+
+    /// AQW build: the bytes added so far (see `crate::arena`).
+    pub fn bytes(&self) -> &[u8] {
+        &self.inner
+    }
+
     pub fn finish(
         self,
         device: &wgpu::Device,
@@ -73,7 +131,7 @@ impl BufferBuilder {
     }
 
     pub fn copy_to(
-        self,
+        &self,
         staging_belt: &mut wgpu::util::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
         buffer: &wgpu::Buffer,
@@ -84,8 +142,18 @@ impl BufferBuilder {
             view.copy_from_slice(&self.inner);
         }
     }
+}
 
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
+#[test]
+fn shape_scratch_keeps_only_small_empty_buffers() {
+    let mut buffer = BufferBuilder::new(&wgpu::Limits::default(), 0);
+    buffer.add_strided(&[1u8; 16]).unwrap();
+    let capacity = buffer.inner.capacity();
+    buffer.clear_scratch(capacity);
+    assert!(buffer.bytes().is_empty());
+    assert_eq!(buffer.inner.capacity(), capacity);
+    assert_eq!(buffer.add_strided(&[2u8; 8]).unwrap(), 0..8);
+    assert_eq!(buffer.bytes(), &[2; 8]);
+    buffer.clear_scratch(capacity - 1);
+    assert_eq!(buffer.inner.capacity(), 0);
 }

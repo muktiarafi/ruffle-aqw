@@ -305,9 +305,8 @@ pub fn start<'gc>(
         // Perform both a GPU->CPU and CPU->GPU sync before writing to it.
         // FIXME - are both necessary?
         let mut target_bitmap_data = target_bitmap.borrow_mut(activation.gc());
-        target_bitmap_data.update_dirty_texture(activation.context.renderer);
-
-        PixelBenderTarget::Bitmap(target_bitmap_data.bitmap_handle(activation.context.renderer))
+        let handle = target_bitmap_data.update_dirty_texture(activation.context.renderer);
+        PixelBenderTarget::Bitmap(handle)
     } else {
         PixelBenderTarget::Bytes {
             width: output_width,

@@ -978,6 +978,10 @@ pub fn draw<'gc>(
             quality,
         ) {
             Ok(()) => {}
+            // (`aqw_bench` opens the client's windows without a renderer.)
+            #[cfg(test)]
+            Err(BitmapDataDrawError::Unimplemented)
+                if std::env::var_os("AQW_GAME").is_some() => {}
             Err(BitmapDataDrawError::Unimplemented) => {
                 return Err("Render backend does not support BitmapData.draw".into());
             }
@@ -1054,6 +1058,10 @@ pub fn draw_with_quality<'gc>(
             quality,
         ) {
             Ok(()) => {}
+            // (`aqw_bench` opens the client's windows without a renderer.)
+            #[cfg(test)]
+            Err(BitmapDataDrawError::Unimplemented)
+                if std::env::var_os("AQW_GAME").is_some() => {}
             Err(BitmapDataDrawError::Unimplemented) => {
                 return Err("Render backend does not support BitmapData.draw".into());
             }

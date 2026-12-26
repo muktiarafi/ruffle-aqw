@@ -99,6 +99,8 @@ impl Filter {
             Filter::DropShadowFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::BevelFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::DisplacementMapFilter(filter) => filter.calculate_dest_rect(source_rect),
+            // AQW build: drawn since by the wgpu renderer (it was skipped, so had no growth).
+            Filter::GradientGlowFilter(filter) => filter.calculate_dest_rect(source_rect),
             _ => source_rect,
         }
     }

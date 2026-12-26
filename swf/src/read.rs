@@ -53,6 +53,53 @@ pub fn extract_swz(input: &[u8]) -> Result<Vec<u8>> {
     Err(Error::invalid_data("Invalid ASN1 blob"))
 }
 
+/// Decode a complete in-memory SWF. Large CWS files arrive here in one
+/// piece, so flate2 can write into the final buffer in one call instead of
+/// copying input through a 32 KiB reader and preserving a sliding window
+/// between reads. Keep the streaming reader for all other inputs.
+pub fn decompress_swf_slice(input: &[u8]) -> Result<SwfBuf> {
+    #[cfg(feature = "flate2")]
+    if let Some((data, version, uncompressed_len)) = inflate_large_cws(input) {
+        return parse_swf_body(data, Compression::Zlib, version, uncompressed_len);
+    }
+    decompress_swf(input)
+}
+
+#[cfg(feature = "flate2")]
+fn inflate_large_cws(input: &[u8]) -> Option<(Vec<u8>, u8, u32)> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    // Bound both the speculative allocation and the cost of retrying a
+    // malformed stream. Keep the old version warnings on the regular path.
+    const LIMIT: usize = 32 * 1024 * 1024;
+    if !(256 * 1024..=LIMIT).contains(&input.len()) || !input.starts_with(b"CWS") {
+        return None;
+    }
+    let version = input[3];
+    let uncompressed_len = u32::from_le_bytes(input[4..8].try_into().ok()?);
+    let body_len = uncompressed_len.checked_sub(8)? as usize;
+    if version < 6 || body_len == 0 || body_len > LIMIT {
+        return None;
+    }
+
+    let compressed = &input[8..];
+    let mut data = vec![0; body_len];
+    let mut decoder = Decompress::new(true);
+    let status = decoder
+        .decompress(compressed, &mut data, FlushDecompress::Finish)
+        .ok()?;
+    // StreamEnd includes the zlib checksum. On truncation, trailing data,
+    // corruption or a wrong SWF length drop the trial buffer before the
+    // normal reader retries with Flash's partial-data semantics.
+    if status != Status::StreamEnd
+        || decoder.total_in() != compressed.len() as u64
+        || decoder.total_out() != body_len as u64
+    {
+        return None;
+    }
+    Some((data, version, uncompressed_len))
+}
+
 /// Parses an SWF header and returns a `Reader` that can be used
 /// to read the SWF tags inside the SWF file.
 ///
@@ -132,6 +179,15 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
         log::warn!("SWF length doesn't match header, may be corrupt");
     }
 
+    parse_swf_body(data, compression, version, uncompressed_len)
+}
+
+fn parse_swf_body(
+    mut data: Vec<u8>,
+    compression: Compression,
+    version: u8,
+    uncompressed_len: u32,
+) -> Result<SwfBuf> {
     let mut reader = Reader::new(&data, version);
     let stage_size = reader.read_rectangle()?;
     let frame_rate = reader.read_fixed8()?;
@@ -149,30 +205,7 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
     // but that's a nontrivial API change, probably not worth the effort.
     data.drain(..offset);
     let mut reader = Reader::new(&data, version);
-
-    // Parse the first two tags, searching for the FileAttributes and SetBackgroundColor tags.
-    // This metadata is useful, so we want to return it along with the header.
-    // In SWF8+, FileAttributes should be the first tag in the SWF.
-    // FileAttributes anywhere else in the SWF are ignored.
-    let mut tag = reader.read_tag();
-    let file_attributes = if let Ok(Tag::FileAttributes(attributes)) = tag {
-        tag = reader.read_tag();
-        attributes
-    } else {
-        FileAttributes::default()
-    };
-
-    // In most SWFs, SetBackgroundColor will be the second or third tag after FileAttributes + Metadata.
-    // It's possible for the SetBackgroundColor tag to be missing or appear later in wacky SWFs, so let's
-    // return `None` in this case.
-    let mut background_color = None;
-    for _ in 0..2 {
-        if let Ok(Tag::SetBackgroundColor(color)) = tag {
-            background_color = Some(color);
-            break;
-        };
-        tag = reader.read_tag();
-    }
+    let (file_attributes, background_color) = reader.read_header_metadata();
 
     Ok(SwfBuf {
         header: HeaderExt {
@@ -300,6 +333,14 @@ impl<'a, 'b> BitReader<'a, 'b> {
         }
     }
 
+    /// Every shape record starts with six bits, including the end marker.
+    /// The edge bit selects the meaning of the remaining five.
+    #[inline]
+    fn read_shape_header(&mut self) -> io::Result<(bool, u8)> {
+        let header = self.read_ubits_ct::<6>()? as u8;
+        Ok((header & 0x20 != 0, header & 0x1f))
+    }
+
     #[inline]
     fn read_sbits_fixed8(&mut self, num_bits: u32) -> io::Result<Fixed8> {
         self.read_sbits(num_bits)
@@ -338,6 +379,62 @@ impl<'a> ReadSwfExt<'a> for Reader<'a> {
     fn as_slice(&self) -> &'a [u8] {
         self.input
     }
+}
+
+/// AQW build: what `Reader::scan_define_shape` keeps of a DefineShape tag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShapeSummary {
+    pub id: CharacterId,
+    pub shape_bounds: Rectangle<Twips>,
+    pub edge_bounds: Rectangle<Twips>,
+    /// How many records the shape has.
+    pub records: usize,
+    /// The ids of the bitmaps its fills and lines use, each once, in order of first use.
+    pub bitmap_ids: Vec<CharacterId>,
+}
+
+// Decode the same fields and consume the same bytes in both modes. The
+// scanner needs each record boundary but never builds a boxed style change.
+// Static dispatch keeps the scan out of the ordinary shape and glyph paths.
+trait ShapeReadMode {
+    type Record;
+    const KEEP_STYLES: bool;
+
+    fn bitmap(&mut self, id: CharacterId);
+    fn record(make: impl FnOnce() -> ShapeRecord) -> Self::Record;
+}
+
+struct FullShape;
+
+impl ShapeReadMode for FullShape {
+    type Record = ShapeRecord;
+    const KEEP_STYLES: bool = true;
+
+    fn bitmap(&mut self, _: CharacterId) {}
+
+    #[inline]
+    fn record(make: impl FnOnce() -> ShapeRecord) -> ShapeRecord {
+        make()
+    }
+}
+
+#[derive(Default)]
+struct ShapeScan {
+    bitmap_ids: Vec<CharacterId>,
+}
+
+impl ShapeReadMode for ShapeScan {
+    type Record = ();
+    const KEEP_STYLES: bool = false;
+
+    fn bitmap(&mut self, id: CharacterId) {
+        if !self.bitmap_ids.contains(&id) {
+            self.bitmap_ids.push(id);
+        }
+    }
+
+    #[inline]
+    fn record(_: impl FnOnce() -> ShapeRecord) {}
 }
 
 impl<'a> Reader<'a> {
@@ -386,6 +483,36 @@ impl<'a> Reader<'a> {
     #[inline]
     fn read_fixed16(&mut self) -> Result<Fixed16> {
         Ok(Fixed16::from_bits(self.read_i32()?))
+    }
+
+    /// FileAttributes is honored only in first position. Check the next
+    /// two tags for a background color, or the first two if attributes are
+    /// absent. Leave unrelated tags for the actual movie load.
+    fn read_header_metadata(&mut self) -> (FileAttributes, Option<Color>) {
+        let mut next = || {
+            let (code, len) = self.read_tag_code_and_length().ok()?;
+            match TagCode::from_u16(code) {
+                Some(tag @ (TagCode::FileAttributes | TagCode::SetBackgroundColor)) => {
+                    self.read_tag_with_code(tag, len).ok()
+                }
+                _ => {
+                    self.read_slice(len).ok()?;
+                    None
+                }
+            }
+        };
+        let (attributes, first) = match next() {
+            Some(Tag::FileAttributes(flags)) => (flags, next()),
+            other => (FileAttributes::default(), other),
+        };
+        let color = match first {
+            Some(Tag::SetBackgroundColor(color)) => Some(color),
+            _ => match next() {
+                Some(Tag::SetBackgroundColor(color)) => Some(color),
+                _ => None,
+            },
+        };
+        (attributes, color)
     }
 
     /// Reads the next SWF tag from the stream.
@@ -1482,6 +1609,16 @@ impl<'a> Reader<'a> {
     }
 
     pub fn read_define_shape(&mut self, version: u8) -> Result<Shape> {
+        self.read_define_shape_with_capacity(version, 0)
+    }
+
+    /// AQW build: reuse the record count from a previous scan of this tag.
+    /// The count is only an allocation hint. The end record still terminates decoding.
+    pub fn read_define_shape_with_capacity(
+        &mut self,
+        version: u8,
+        record_count: usize,
+    ) -> Result<Shape> {
         let id = self.read_u16()?;
         let shape_bounds = self.read_rectangle()?;
         let (edge_bounds, flags) = if version >= 4 {
@@ -1493,8 +1630,14 @@ impl<'a> Reader<'a> {
             (shape_bounds, ShapeFlag::HAS_NON_SCALING_STROKES)
         };
 
-        let (styles, num_fill_bits, num_line_bits) = self.read_shape_styles(version)?;
-        let mut records = Vec::new();
+        let (styles, num_fill_bits, num_line_bits) =
+            self.read_shape_styles(version, &mut FullShape)?;
+        // Even the shortest record takes at least six bits. Bound speculative
+        // allocation for callers without a reliable count and let Vec grow as needed.
+        let capacity = record_count
+            .min(self.input.len().saturating_mul(2))
+            .min(1 << 18);
+        let mut records = Vec::with_capacity(capacity);
         let mut shape_context = ShapeContext {
             swf_version: self.version,
             shape_version: version,
@@ -1514,6 +1657,43 @@ impl<'a> Reader<'a> {
             flags,
             styles,
             shape: records,
+        })
+    }
+
+    /// AQW build: reads a DefineShape tag as `read_define_shape` does, but keeps only what a
+    /// player needs of a shape it isn't drawing yet (see `ruffle_core`'s `LazyShape`): the
+    /// records are counted, not collected.
+    pub fn scan_define_shape(&mut self, version: u8) -> Result<ShapeSummary> {
+        let id = self.read_u16()?;
+        let shape_bounds = self.read_rectangle()?;
+        let edge_bounds = if version >= 4 {
+            let edge_bounds = self.read_rectangle()?;
+            self.read_u8()?;
+            edge_bounds
+        } else {
+            shape_bounds.clone()
+        };
+
+        let mut scan = ShapeScan::default();
+        let (_, num_fill_bits, num_line_bits) = self.read_shape_styles(version, &mut scan)?;
+        let mut records = 0;
+        let mut shape_context = ShapeContext {
+            swf_version: self.version,
+            shape_version: version,
+            num_fill_bits,
+            num_line_bits,
+        };
+        let mut bits = self.bits();
+        while Self::decode_shape_record(&mut bits, &mut shape_context, &mut scan)?.is_some() {
+            records += 1;
+        }
+
+        Ok(ShapeSummary {
+            id,
+            shape_bounds,
+            edge_bounds,
+            records,
+            bitmap_ids: scan.bitmap_ids,
         })
     }
 
@@ -1552,14 +1732,21 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_shape_styles(&mut self, shape_version: u8) -> Result<(ShapeStyles, u8, u8)> {
+    fn read_shape_styles<M: ShapeReadMode>(
+        &mut self,
+        shape_version: u8,
+        mode: &mut M,
+    ) -> Result<(ShapeStyles, u8, u8)> {
         let num_fill_styles = match self.read_u8()? {
             0xff if shape_version >= 2 => self.read_u16()? as usize,
             n => n as usize,
         };
-        let mut fill_styles = Vec::with_capacity(num_fill_styles);
+        let mut fill_styles = Vec::with_capacity(if M::KEEP_STYLES { num_fill_styles } else { 0 });
         for _ in 0..num_fill_styles {
-            fill_styles.push(self.read_fill_style(shape_version)?);
+            let fill = self.read_fill_style(shape_version, mode)?;
+            if M::KEEP_STYLES {
+                fill_styles.push(fill);
+            }
         }
 
         let num_line_styles = match self.read_u8()? {
@@ -1567,9 +1754,12 @@ impl<'a> Reader<'a> {
             0xff if shape_version >= 2 => self.read_u16()? as usize,
             n => n as usize,
         };
-        let mut line_styles = Vec::with_capacity(num_line_styles);
+        let mut line_styles = Vec::with_capacity(if M::KEEP_STYLES { num_line_styles } else { 0 });
         for _ in 0..num_line_styles {
-            line_styles.push(self.read_line_style(shape_version)?);
+            let line = self.read_line_style(shape_version, mode)?;
+            if M::KEEP_STYLES {
+                line_styles.push(line);
+            }
         }
 
         let num_bits = self.read_u8()?;
@@ -1583,7 +1773,11 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn read_fill_style(&mut self, shape_version: u8) -> Result<FillStyle> {
+    fn read_fill_style<M: ShapeReadMode>(
+        &mut self,
+        shape_version: u8,
+        mode: &mut M,
+    ) -> Result<FillStyle> {
         let fill_style_type = self.read_u8()?;
         let fill_style = match fill_style_type {
             0x00 => {
@@ -1596,7 +1790,7 @@ impl<'a> Reader<'a> {
             }
 
             0x10 => {
-                if let Some(gradient) = self.read_gradient(shape_version)? {
+                if let Some(gradient) = self.read_gradient::<M>(shape_version)? {
                     FillStyle::LinearGradient(gradient)
                 } else {
                     FillStyle::Color(Color::BLACK)
@@ -1604,7 +1798,7 @@ impl<'a> Reader<'a> {
             }
 
             0x12 => {
-                if let Some(gradient) = self.read_gradient(shape_version)? {
+                if let Some(gradient) = self.read_gradient::<M>(shape_version)? {
                     FillStyle::RadialGradient(gradient)
                 } else {
                     FillStyle::Color(Color::BLACK)
@@ -1614,7 +1808,7 @@ impl<'a> Reader<'a> {
             0x13 => {
                 // SWF19 says focal gradients are only allowed in SWFv8+ and DefineShape4,
                 // but it works even in earlier tags (#2730).
-                let gradient = self.read_gradient(shape_version)?;
+                let gradient = self.read_gradient::<M>(shape_version)?;
                 let focal_point = self.read_fixed8()?;
                 if let Some(gradient) = gradient {
                     FillStyle::FocalGradient {
@@ -1626,20 +1820,30 @@ impl<'a> Reader<'a> {
                 }
             }
 
-            0x40..=0x43 => FillStyle::Bitmap {
-                id: self.read_u16()?,
-                matrix: self.read_matrix()?,
-                // Bitmap smoothing only occurs in SWF version 8+.
-                is_smoothed: self.version >= 8 && (fill_style_type & 0b10) == 0,
-                is_repeating: (fill_style_type & 0b01) == 0,
-            },
+            0x40..=0x43 => {
+                let id = self.read_u16()?;
+                let matrix = self.read_matrix()?;
+                // Includes bitmap fills inside DefineShape4 line styles.
+                mode.bitmap(id);
+                FillStyle::Bitmap {
+                    id,
+                    matrix,
+                    // Bitmap smoothing only occurs in SWF version 8+.
+                    is_smoothed: self.version >= 8 && (fill_style_type & 0b10) == 0,
+                    is_repeating: (fill_style_type & 0b01) == 0,
+                }
+            }
 
             _ => return Err(Error::invalid_data("Invalid fill style.")),
         };
         Ok(fill_style)
     }
 
-    fn read_line_style(&mut self, shape_version: u8) -> Result<LineStyle> {
+    fn read_line_style<M: ShapeReadMode>(
+        &mut self,
+        shape_version: u8,
+        mode: &mut M,
+    ) -> Result<LineStyle> {
         let width = Twips::new(self.read_u16()?.into());
         if shape_version < 4 {
             // LineStyle1
@@ -1672,7 +1876,7 @@ impl<'a> Reader<'a> {
             };
 
             let fill_style = if flags.contains(LineStyleFlag::HAS_FILL) {
-                self.read_fill_style(shape_version)?
+                self.read_fill_style(shape_version, mode)?
             } else {
                 FillStyle::Color(self.read_rgba()?)
             };
@@ -1685,7 +1889,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_gradient(&mut self, shape_version: u8) -> Result<Option<Gradient>> {
+    fn read_gradient<M: ShapeReadMode>(&mut self, shape_version: u8) -> Result<Option<Gradient>> {
         let matrix = self.read_matrix()?;
         let (num_records, spread, interpolation) = self.read_gradient_flags()?;
 
@@ -1694,18 +1898,33 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
 
-        let mut records = Vec::with_capacity(num_records);
+        // A stop is one ratio byte plus RGB or RGBA. All byte values are legal.
+        // Keep the field-by-field reads for short input so the error and the
+        // number of bytes consumed stay identical to the full decoder.
+        if !M::KEEP_STYLES {
+            let bytes = num_records * if shape_version >= 3 { 5 } else { 4 };
+            if self.input.len() >= bytes {
+                self.read_slice(bytes)?;
+                return Ok(None);
+            }
+        }
+
+        let mut records = Vec::with_capacity(if M::KEEP_STYLES { num_records } else { 0 });
         for _ in 0..num_records {
-            records.push(GradientRecord {
+            let record = GradientRecord {
                 ratio: self.read_u8()?,
                 color: if shape_version >= 3 {
                     self.read_rgba()?
                 } else {
                     self.read_rgb()?
                 },
-            });
+            };
+            if M::KEEP_STYLES {
+                records.push(record);
+            }
         }
-        Ok(Some(Gradient {
+        // The scan has validated the gradient. Its caller discards the fill.
+        Ok(M::KEEP_STYLES.then_some(Gradient {
             matrix,
             spread,
             interpolation,
@@ -1723,14 +1942,23 @@ impl<'a> Reader<'a> {
         Ok((num_records, spread, interpolation))
     }
 
+    #[inline]
     fn read_shape_record(
         bits: &mut BitReader<'_, '_>,
         context: &mut ShapeContext,
     ) -> Result<Option<ShapeRecord>> {
-        let is_edge_record = bits.read_bit()?;
+        Self::decode_shape_record(bits, context, &mut FullShape)
+    }
+
+    fn decode_shape_record<M: ShapeReadMode>(
+        bits: &mut BitReader<'_, '_>,
+        context: &mut ShapeContext,
+        mode: &mut M,
+    ) -> Result<Option<M::Record>> {
+        let (is_edge_record, fields) = bits.read_shape_header()?;
         let shape_record = if is_edge_record {
-            let is_straight_edge = bits.read_bit()?;
-            let num_bits = bits.read_ubits_ct::<4>()? + 2;
+            let is_straight_edge = fields & 0x10 != 0;
+            let num_bits = u32::from(fields & 0x0f) + 2;
             if is_straight_edge {
                 // StraightEdge
                 let is_axis_aligned = !bits.read_bit()?;
@@ -1745,22 +1973,22 @@ impl<'a> Reader<'a> {
                 } else {
                     Twips::ZERO
                 };
-                Some(ShapeRecord::StraightEdge {
+                Some(M::record(|| ShapeRecord::StraightEdge {
                     delta: PointDelta::new(delta_x, delta_y),
-                })
+                }))
             } else {
                 // CurvedEdge
                 let control_delta_x = bits.read_sbits_twips(num_bits)?;
                 let control_delta_y = bits.read_sbits_twips(num_bits)?;
                 let anchor_delta_x = bits.read_sbits_twips(num_bits)?;
                 let anchor_delta_y = bits.read_sbits_twips(num_bits)?;
-                Some(ShapeRecord::CurvedEdge {
+                Some(M::record(|| ShapeRecord::CurvedEdge {
                     control_delta: PointDelta::new(control_delta_x, control_delta_y),
                     anchor_delta: PointDelta::new(anchor_delta_x, anchor_delta_y),
-                })
+                }))
             }
         } else {
-            let flags = ShapeRecordFlag::from_bits_truncate(bits.read_ubits_ct::<5>()? as u8);
+            let flags = ShapeRecordFlag::from_bits_truncate(fields);
             if !flags.is_empty() {
                 // StyleChange
                 let num_fill_bits = context.num_fill_bits as u32;
@@ -1794,7 +2022,7 @@ impl<'a> Reader<'a> {
                 let new_styles = if flags.contains(ShapeRecordFlag::NEW_STYLES) {
                     let mut reader = Reader::new(bits.reader(), context.swf_version);
                     let (new_styles, num_fill_bits, num_line_bits) =
-                        reader.read_shape_styles(context.shape_version)?;
+                        reader.read_shape_styles(context.shape_version, mode)?;
                     *bits.reader() = reader.input;
                     context.num_fill_bits = num_fill_bits;
                     context.num_line_bits = num_line_bits;
@@ -1802,13 +2030,15 @@ impl<'a> Reader<'a> {
                 } else {
                     None
                 };
-                Some(ShapeRecord::StyleChange(Box::new(StyleChangeData {
-                    move_to,
-                    fill_style_0,
-                    fill_style_1,
-                    line_style,
-                    new_styles,
-                })))
+                Some(M::record(|| {
+                    ShapeRecord::StyleChange(Box::new(StyleChangeData {
+                        move_to,
+                        fill_style_0,
+                        fill_style_1,
+                        line_style,
+                        new_styles,
+                    }))
+                }))
             } else {
                 // EndShapeRecord
                 None
@@ -2599,6 +2829,108 @@ pub mod tests {
     use super::*;
     use crate::test_data;
 
+    #[cfg(feature = "flate2")]
+    mod large_cws {
+        use super::*;
+        use std::io::Write;
+
+        fn fixture() -> Vec<u8> {
+            // One frame, AS3, background colour, end tag, then padding. Use
+            // stored blocks so even the compressed fixture exceeds the gate.
+            let mut body = vec![
+                0x08, 0, 0, 30, 1, 0, 0x44, 0x11, 8, 0, 0, 0, 0x43, 0x02, 1, 2, 3, 0, 0,
+            ];
+            body.resize(300 * 1024, 0);
+            let mut bytes = b"CWS\x0f".to_vec();
+            bytes.extend_from_slice(&(body.len() as u32 + 8).to_le_bytes());
+            let mut encoder = flate2::write::ZlibEncoder::new(bytes, flate2::Compression::none());
+            encoder.write_all(&body).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        fn compare(input: &[u8]) {
+            match (decompress_swf(input), decompress_swf_slice(input)) {
+                (Ok(old), Ok(new)) => {
+                    assert_eq!(old.header.swf_header(), new.header.swf_header());
+                    assert_eq!(old.header.file_attributes, new.header.file_attributes);
+                    assert_eq!(old.header.background_color(), new.header.background_color());
+                    assert_eq!(old.header.uncompressed_len(), new.header.uncompressed_len());
+                    assert_eq!(old.data, new.data);
+                }
+                (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
+                _ => panic!("SWF acceptance changed"),
+            }
+        }
+
+        #[test]
+        fn large_cws_exact_body_and_metadata() {
+            let bytes = fixture();
+            assert!(inflate_large_cws(&bytes).is_some());
+            let movie = decompress_swf_slice(&bytes).unwrap();
+            assert_eq!(movie.header.compression(), Compression::Zlib);
+            assert!(movie.header.is_action_script_3());
+            assert_eq!(movie.header.background_color(), Some(Color::from_rgb(0x010203, 255)));
+            compare(&bytes);
+        }
+
+        #[test]
+        fn large_cws_preserves_streaming_recovery() {
+            let original = fixture();
+            for length in [0u32, 7, 8, 300 * 1024 + 7, 300 * 1024 + 9] {
+                let mut bytes = original.clone();
+                bytes[4..8].copy_from_slice(&length.to_le_bytes());
+                assert!(inflate_large_cws(&bytes).is_none());
+                compare(&bytes);
+            }
+            let mut oversized = original.clone();
+            oversized[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(inflate_large_cws(&oversized).is_none());
+            let mut bad_checksum = original.clone();
+            *bad_checksum.last_mut().unwrap() ^= 1;
+            let mut trailing = original.clone();
+            trailing.push(0);
+            let mut old_version = original.clone();
+            old_version[3] = 5;
+            for bytes in [
+                &bad_checksum[..],
+                &trailing,
+                &old_version,
+                &original[..original.len() - 3],
+                &original[..original.len() - 4096],
+                &original[..8],
+                &original[..3],
+            ] {
+                assert!(inflate_large_cws(bytes).is_none());
+                compare(bytes);
+            }
+        }
+
+        #[test]
+        #[ignore = "set AQW_CWS_FILE to a large local CWS fixture and use release mode"]
+        fn bench_large_cws() {
+            use std::time::Instant;
+
+            let bytes = std::fs::read(std::env::var_os("AQW_CWS_FILE").unwrap()).unwrap();
+            assert!(inflate_large_cws(&bytes).is_some(), "fixture took the fallback");
+            compare(&bytes);
+            let mut samples = [Vec::new(), Vec::new()];
+            for pair in 0..12 {
+                for index in [pair % 2, 1 - pair % 2] {
+                    let start = Instant::now();
+                    let movie = if index == 0 {
+                        decompress_swf(bytes.as_slice())
+                    } else {
+                        decompress_swf_slice(&bytes)
+                    }
+                    .unwrap();
+                    std::hint::black_box(&movie);
+                    samples[index].push(start.elapsed().as_micros());
+                }
+            }
+            println!("{} bytes, alternating pairs in us, stream / slice: {samples:?}", bytes.len());
+        }
+    }
+
     fn reader(data: &[u8]) -> Reader<'_> {
         let default_version = 13;
         Reader::new(data, default_version)
@@ -2664,6 +2996,28 @@ pub mod tests {
 
     pub fn read_tag_bytes_from_file(path: &str, tag_code: TagCode) -> Vec<u8> {
         read_tag_bytes_from_file_with_index(path, tag_code, 0)
+    }
+
+    #[test]
+    fn header_only_checks_the_first_two_tags_after_optional_attributes() {
+        let attributes = [0x44, 0x11, 8, 0, 0, 0];
+        let color = [0x43, 0x02, 0x11, 0x22, 0x33];
+        // An unrelated DefineShape with a long tag header and no valid outline.
+        let other = [0xbf, 0, 1, 0, 0, 0, 0];
+        let expected = Some(Color::from_rgb(0x112233, 255));
+        let tags = [&attributes[..], &other, &color].concat();
+        let (flags, background) = reader(&tags).read_header_metadata();
+        assert_eq!(flags, FileAttributes::IS_ACTION_SCRIPT_3);
+        assert_eq!(background, expected);
+
+        let tags = [&other[..], &color].concat();
+        assert_eq!(reader(&tags).read_header_metadata().1, expected);
+        let tags = [&other[..], &attributes, &color].concat();
+        let mut input = reader(&tags);
+        let (flags, background) = input.read_header_metadata();
+        assert_eq!(flags, FileAttributes::default());
+        assert_eq!(background, None);
+        assert_eq!(input.get_ref(), &color);
     }
 
     #[test]
@@ -2953,7 +3307,9 @@ pub mod tests {
 
     #[test]
     fn read_fill_style() {
-        let read = |buf: &[u8], shape_version| reader(buf).read_fill_style(shape_version).unwrap();
+        let read = |buf: &[u8], shape_version| {
+            reader(buf).read_fill_style(shape_version, &mut FullShape).unwrap()
+        };
 
         let fill_style = FillStyle::Color(Color {
             r: 255,
@@ -3004,13 +3360,13 @@ pub mod tests {
             .with_width(Twips::ZERO)
             .with_color(Color::from_rgba(0xffff0000));
         assert_eq!(
-            reader(&[0, 0, 255, 0, 0]).read_line_style(2).unwrap(),
+            reader(&[0, 0, 255, 0, 0]).read_line_style(2, &mut FullShape).unwrap(),
             line_style
         );
 
         // DefineShape3 and 4 read RGBA colors.
         // let line_style = LineStyle { width: 3, color: Color { r: 1, g: 2, b: 3, a: 10 } };
-        //assert_eq!(reader(&[3, 0, 1, 2, 3, 10]).read_line_style(3).unwrap(), line_style);
+        //assert_eq!(reader(&[3, 0, 1, 2, 3, 10]).read_line_style(3, &mut FullShape).unwrap(), line_style);
 
         // TODO: Read LineStyle2 from DefineShape4.
     }
@@ -3018,6 +3374,52 @@ pub mod tests {
     #[test]
     fn read_gradient() {
         // TODO
+    }
+
+    #[test]
+    fn packed_shape_headers_match_separate_fields_at_every_offset() {
+        fn separate(bits: &mut BitReader<'_, '_>) -> io::Result<(bool, u8)> {
+            if bits.read_bit()? {
+                let straight = bits.read_bit()?;
+                let width = bits.read_ubits_ct::<4>()? as u8;
+                Ok((true, (u8::from(straight) << 4) | width))
+            } else {
+                Ok((false, bits.read_ubits_ct::<5>()? as u8))
+            }
+        }
+
+        for offset in 0..8 {
+            for header in 0..64u32 {
+                let shift = 32 - offset - 6;
+                let data = ((0xa55a_a55au32 & !(63u32 << shift)) | (header << shift)).to_be_bytes();
+                for end in 0..=data.len() {
+                    if end == 0 && offset != 0 {
+                        continue;
+                    }
+                    let mut a = &data[..end];
+                    let mut b = a;
+                    let mut packed = BitReader::new(&mut a);
+                    let mut old = BitReader::new(&mut b);
+                    packed.read_ubits(offset).unwrap();
+                    old.read_ubits(offset).unwrap();
+                    match (packed.read_shape_header(), separate(&mut old)) {
+                        (Ok(x), Ok(y)) => {
+                            assert_eq!(x, y);
+                            // Include the unaligned part of the following record.
+                            for _ in (offset + 6)..(end as u32 * 8) {
+                                assert_eq!(packed.read_bit().unwrap(), old.read_bit().unwrap());
+                            }
+                        }
+                        (Err(x), Err(y)) => {
+                            assert_eq!(x.kind(), y.kind());
+                            assert_eq!(x.to_string(), y.to_string());
+                        }
+                        pair => panic!("header {header}, offset {offset}, length {end}: {pair:?}"),
+                    }
+                    assert_eq!(a, b);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3053,6 +3455,132 @@ pub mod tests {
             delta: PointDelta::from_pixels(-1.5, 0.0),
         };
         assert_eq!(read(&[0b11_0100_0_0, 0b100010_00]), shape_record);
+    }
+
+    #[test]
+    fn shape_scan_keeps_bitmap_order_and_record_boundaries() {
+        let shape4 = [
+            1, 0, 0, 0, 0, // ID, bounds, edge bounds, flags
+            2, 0x40, 7, 0, 0, // two fills, first a bitmap
+            0x10, 0, 0xf1, 0, 1, 2, 3, 4, // one-stop gradient with reserved flags
+            1, 1, 0, 8, 0, 0x41, 9, 0, 0, // one line with a bitmap fill
+            0x21, 0x40, // widths, then a byte-aligned new style table
+            2, 0x42, 7, 0, 0, 0x43, 5, 0, 0, // duplicate and new ID
+            0, 0x20, 0x09, 0, // no lines, fill width 2, select fill 1, end
+        ];
+        // Some version 1 tags use new styles despite the specification.
+        let shape1 = [1, 0, 0, 0, 0, 0, 0x40, 1, 0x40, 6, 0, 0, 0, 0x10, 0x0a, 0];
+        for (version, body, ids) in [
+            (4, &shape4[..], &[7u16, 9, 5][..]),
+            (1, &shape1[..], &[6][..]),
+        ] {
+            let summary = reader(body).scan_define_shape(version).unwrap();
+            assert_eq!(summary.bitmap_ids.as_slice(), ids);
+            assert_eq!(summary.records, 2);
+
+            for end in 0..=body.len() {
+                let mut scan = reader(&body[..end]);
+                let mut full = reader(&body[..end]);
+                let summary = scan.scan_define_shape(version);
+                let shape = full.read_define_shape(version);
+                assert_eq!(scan.get_ref(), full.get_ref());
+                match (summary, shape) {
+                    (Ok(summary), Ok(shape)) => {
+                        assert_eq!(end, body.len());
+                        assert_eq!(summary.records, shape.shape.len());
+                        assert!(matches!(&shape.shape[1], ShapeRecord::StyleChange(change)
+                            if change.fill_style_0 == Some(1)));
+                    }
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                    results => panic!("scan and full read disagree at {end}: {results:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_scan_matches_full_read_at_every_byte_boundary() {
+        for version in 1..=4 {
+            for kind in [0x10, 0x12, 0x13] {
+                for count in [0, 1, 15] {
+                    let mut body = vec![1, 0, 0]; // ID and bounds
+                    if version == 4 {
+                        body.extend_from_slice(&[0, 0]); // edge bounds and flags
+                    }
+                    body.extend_from_slice(&[1, kind, 0, count]); // fill, matrix, flags
+                    for ratio in 0..count {
+                        body.extend_from_slice(&[ratio, 0xff, 0, 0x80]);
+                        if version >= 3 {
+                            body.push(0x42);
+                        }
+                    }
+                    if kind == 0x13 {
+                        body.extend_from_slice(&[0x33, 0]); // focal point
+                    }
+                    body.extend_from_slice(&[0, 0, 0]); // no lines, zero widths, end
+
+                    for end in 0..=body.len() {
+                        let mut scan = reader(&body[..end]);
+                        let mut full = reader(&body[..end]);
+                        let summary = scan.scan_define_shape(version);
+                        let shape = full.read_define_shape(version);
+                        assert_eq!(scan.get_ref(), full.get_ref());
+                        assert_eq!(summary.is_ok(), end == body.len());
+                        match (summary, shape) {
+                            (Ok(a), Ok(b)) => assert_eq!(a.records, b.shape.len()),
+                            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                            _ => panic!("gradient {kind:#x}, shape {version}, {count} stops, {end}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shape_scan_rejects_unknown_fill_type() {
+        let body = [1, 0, 0, 1, 0x7f];
+        for version in 1..=3 {
+            let scan = reader(&body).scan_define_shape(version).unwrap_err();
+            let full = reader(&body).read_define_shape(version).unwrap_err();
+            assert!(matches!(&scan, Error::InvalidData(_)));
+            assert_eq!(scan.to_string(), full.to_string());
+        }
+    }
+
+    #[test]
+    fn shape_capacity_is_only_a_hint() {
+        for (file, code, version) in [
+            ("tests/swfs/DefineShape.swf", TagCode::DefineShape, 1),
+            ("tests/swfs/DefineShape3.swf", TagCode::DefineShape3, 3),
+            ("tests/swfs/DefineShape4.swf", TagCode::DefineShape4, 4),
+            ("tests/swfs/BitmapLineStyle.swf", TagCode::DefineShape4, 4),
+        ] {
+            let tag = read_tag_bytes_from_file(file, code);
+            let mut header = reader(&tag);
+            let (_, len) = header.read_tag_code_and_length().unwrap();
+            let body = &header.get_ref()[..len];
+            let mut scan = reader(body);
+            let summary = scan.scan_define_shape(version).unwrap();
+            let mut reference = reader(body);
+            let expected = reference.read_define_shape(version).unwrap();
+            assert_eq!(scan.get_ref(), reference.get_ref());
+            assert_eq!(summary.id, expected.id);
+            assert_eq!(summary.shape_bounds, expected.shape_bounds);
+            assert_eq!(summary.edge_bounds, expected.edge_bounds);
+            assert_eq!(summary.records, expected.shape.len());
+            for hint in [1, summary.records, usize::MAX] {
+                let actual = reader(body)
+                    .read_define_shape_with_capacity(version, hint)
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+            let consumed = body.len() - reference.get_ref().len();
+            let truncated = &body[..consumed - 1];
+            assert!(reader(truncated)
+                .read_define_shape_with_capacity(version, summary.records)
+                .is_err());
+        }
     }
 
     #[test]

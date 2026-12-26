@@ -285,6 +285,11 @@ impl<'gc> BitmapData<'gc> {
         self.0.overwrite_cpu_pixels_from_gpu(mc)
     }
 
+    /// AQW build: see `BitmapRawData::sharp_scale`.
+    pub fn sharp_scale(&self, view: &ruffle_render::matrix::Matrix) -> Option<(f32, f32)> {
+        self.0.sharp_scale(view)
+    }
+
     pub fn read_area(
         &self,
         read_area: PixelRegion,
@@ -398,6 +403,10 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     dirty_state: DirtyState,
 
+    /// AQW build: this bitmap's sharp copy, if it has one (see `Sharp`).
+    #[collect(require_static)]
+    sharp: Sharp,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
@@ -417,6 +426,71 @@ pub enum DirtyState {
     GpuModified(Box<dyn SyncHandle>, PixelRegion),
 }
 
+/// AQW build: the sharp copy of a small bitmap made by `BitmapData.draw`.
+///
+/// AQW shows a skill on cooldown as a darkened picture of its icon: `new BitmapData(50, 50)`,
+/// `draw(icon, null, a darkening colour transform)`, shown as a `Bitmap` behind the sweep. The
+/// window is two or three times the stage's size, so those 50 x 50 pixels are stretched to 110
+/// or 150: blocky, in Flash too, next to the icon itself, which is drawn from its shapes at
+/// the window's size. The aura icons are made the same way.
+///
+/// Such a bitmap gets a second texture, as much larger as the window is than the stage (4
+/// times at most), which is given every draw the bitmap is given, at that scale. A `Bitmap`
+/// shown enlarged on the stage draws from it (`BitmapRawDataWrapper::render`). The bitmap's
+/// own pixels and texture stay what they were: `getPixel`, `copyPixels`, filters, bitmap
+/// fills, a draw into another bitmap all see the 50 x 50 picture. And anything but a draw of
+/// a display object written to the bitmap ends the copy (`drop_sharp`): it could not follow.
+///
+/// Only for bitmaps of 8 to 128 pixels a side (a larger one drawn every frame would cost a
+/// second draw of that size each time), and only with `RUFFLE_SHARP_SNAPSHOTS` set.
+#[derive(Clone, Debug, Default)]
+pub enum Sharp {
+    /// No copy, and none can be made any more.
+    #[default]
+    None,
+    /// Every pixel still has the colour the bitmap was made with: a copy can start from it.
+    Blank(Color),
+    /// The copy and its size.
+    Copy {
+        handle: BitmapHandle,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl Sharp {
+    /// The largest side a bitmap with a sharp copy may have, the smallest, and how many times
+    /// larger than the bitmap the copy may be.
+    const LARGEST: u32 = 128;
+    const SMALLEST: u32 = 8;
+    const MOST: f32 = 4.0;
+    /// A window less than this much larger than the stage gets no copies: little to gain.
+    const LEAST: f32 = 1.25;
+
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUFFLE_SHARP_SNAPSHOTS").is_some())
+    }
+
+    fn for_new(width: u32, height: u32, fill: Color) -> Self {
+        let sides = Self::SMALLEST..=Self::LARGEST;
+        if Self::enabled() && sides.contains(&width) && sides.contains(&height) {
+            Sharp::Blank(fill)
+        } else {
+            Sharp::None
+        }
+    }
+
+    /// Copies made and draws given to copies since the start, for the log.
+    pub fn stats() -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (SHARP_COPIES.load(Relaxed), SHARP_DRAWS.load(Relaxed))
+    }
+}
+
+static SHARP_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHARP_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 mod wrapper {
     use crate::avm2::object::BitmapDataObject;
     use crate::context::RenderContext;
@@ -429,7 +503,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
+    use super::{BitmapRawData, DirtyState, Sharp, copy_pixels_to_bitmapdata};
 
     /// A wrapper type that ensures that we always wait for a pending
     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
@@ -485,6 +559,7 @@ mod wrapper {
                     avm2_object: None,
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
+                    sharp: Sharp::None,
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
                 }
@@ -509,6 +584,7 @@ mod wrapper {
                 display_objects: vec![],
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
+                sharp: Sharp::None,
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
             }
@@ -526,6 +602,11 @@ mod wrapper {
                 .borrow_mut();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
+                    // AQW build: (a draw that is held is made now.)
+                    let sync_handle = crate::display_object::graphic::deferred_shapes::drawn(
+                        sync_handle,
+                        renderer,
+                    );
                     renderer
                         .resolve_sync_handle(
                             sync_handle,
@@ -555,8 +636,7 @@ mod wrapper {
             renderer: &mut dyn RenderBackend,
         ) -> BitmapHandle {
             let mut bitmap_data = self.0.borrow_mut(gc_context);
-            bitmap_data.update_dirty_texture(renderer);
-            bitmap_data.bitmap_handle(renderer)
+            bitmap_data.update_dirty_texture(renderer)
         }
 
         /// Provides access to the underlying `BitmapData`.
@@ -636,11 +716,25 @@ mod wrapper {
         }
 
         pub fn dispose(&self, mc: &Mutation<'gc>) {
-            self.0.borrow_mut(mc).dispose();
+            let mut data = self.0.borrow_mut(mc);
+            data.dispose();
+            // AQW build: the bitmaps showing it draw nothing from now on (see
+            // `replay::lean_render`; nothing else tells them).
+            use crate::display_object::TDisplayObject as _;
+            for object in &data.display_objects {
+                if let Some(object) = object.upgrade(mc) {
+                    crate::display_object::replay::mark_dirty(&object.base());
+                }
+            }
         }
 
         pub fn init_object2(&self, mc: &Mutation<'gc>, object: BitmapDataObject<'gc>) {
             self.0.borrow_mut(mc).avm2_object = Some(object);
+        }
+
+        /// AQW build: see `BitmapRawData::sharp_scale`.
+        pub fn sharp_scale(&self, view: &ruffle_render::matrix::Matrix) -> Option<(f32, f32)> {
+            self.0.borrow().sharp_scale(view)
         }
 
         pub fn remove_display_object(&self, mc: &Mutation<'gc>, callback: DisplayObjectWeak<'gc>) {
@@ -669,12 +763,46 @@ mod wrapper {
 
             // Note - we do a CPU -> GPU sync, but we do *not* do a GPU -> CPU sync
             // (rendering is done on the GPU, so the CPU pixels don't need to be up-to-date).
-            inner_bitmap_data.update_dirty_texture(context.renderer);
-            let handle = inner_bitmap_data.bitmap_handle(context.renderer);
+            let handle = inner_bitmap_data.update_dirty_texture(context.renderer);
 
+            // AQW build: enlarged on the stage, a bitmap with a sharp copy is drawn from the
+            // copy, shrunk to the bitmap's size (see `Sharp`). At its own size or smaller,
+            // and into another bitmap, its own pixels are what is drawn, as always.
+            if !context.is_offscreen
+                && let Sharp::Copy {
+                    handle: sharp,
+                    width,
+                    height,
+                } = &inner_bitmap_data.sharp
+            {
+                let mut transform = context.transform_stack.transform();
+                let matrix = transform.matrix;
+                let enlarged = matrix.a.hypot(matrix.b).max(matrix.c.hypot(matrix.d)) > 1.05;
+                if enlarged {
+                    transform.matrix = matrix
+                        * ruffle_render::matrix::Matrix::scale(
+                            inner_bitmap_data.width as f32 / *width as f32,
+                            inner_bitmap_data.height as f32 / *height as f32,
+                        );
+                    context.commands.render_bitmap(
+                        sharp.clone(),
+                        transform,
+                        true,
+                        PixelSnapping::Never,
+                        PixelRegion::for_whole_size(*width, *height),
+                    );
+                    return;
+                }
+            }
+
+            let mut transform = context.transform_stack.transform();
+            crate::display_object::visible_part::snap_bitmap(
+                &mut transform.matrix,
+                pixel_snapping,
+            );
             context.commands.render_bitmap(
                 handle,
-                context.transform_stack.transform(),
+                transform,
                 smoothing,
                 pixel_snapping,
                 inner_bitmap_data.full_region(),
@@ -731,11 +859,9 @@ impl std::fmt::Debug for BitmapRawData<'_> {
 
 impl<'gc> BitmapRawData<'gc> {
     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
+        let fill = Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
         Self {
-            pixels: vec![
-                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
-                width as usize * height as usize
-            ],
+            pixels: vec![fill; width as usize * height as usize],
             width,
             height,
             transparency,
@@ -744,6 +870,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
+            sharp: Sharp::for_new(width, height, fill),
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -764,6 +891,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
+            sharp: Sharp::None,
             display_objects: vec![],
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -781,6 +909,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.bitmap_handle = None;
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
+        self.sharp = Sharp::None;
         self.disposed = true;
     }
 
@@ -825,8 +954,91 @@ impl<'gc> BitmapRawData<'gc> {
         sync_handle: Box<dyn SyncHandle>,
         region: PixelRegion,
     ) {
+        // AQW build: (`operations::draw` takes the sharp copy out before this and gives it
+        // the same draw; anything else that writes on the GPU ends it.)
+        self.drop_sharp(gc_context);
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
+    }
+
+    /// AQW build: the bitmap is written to by something its sharp copy cannot follow.
+    fn drop_sharp(&mut self, gc_context: &Mutation<'gc>) {
+        if matches!(self.sharp, Sharp::Copy { .. }) {
+            // The bitmaps showing it draw from the bitmap itself again.
+            self.mark_replay_dirty(gc_context);
+        }
+        self.sharp = Sharp::None;
+    }
+
+    /// AQW build: what the bitmaps showing this one draw has changed (see
+    /// `display_object::replay`; a change of the pixels alone needs no telling).
+    fn mark_replay_dirty(&self, gc_context: &Mutation<'gc>) {
+        for object in &self.display_objects {
+            if let Some(object) = object.upgrade(gc_context) {
+                crate::display_object::replay::mark_dirty(&object.base());
+            }
+        }
+    }
+
+    /// AQW build: how many times as wide and as high as the bitmap its sharp copy is, or is
+    /// to be in a window that draws the stage with `view`; `None` when it has and gets none.
+    pub fn sharp_scale(&self, view: &ruffle_render::matrix::Matrix) -> Option<(f32, f32)> {
+        let (width, height) = match self.sharp {
+            Sharp::None => return None,
+            Sharp::Copy { width, height, .. } => (width, height),
+            Sharp::Blank(_) => {
+                let scale = (view.a.hypot(view.b)).max(view.c.hypot(view.d)).min(Sharp::MOST);
+                if !(scale >= Sharp::LEAST) {
+                    return None;
+                }
+                (
+                    (self.width as f32 * scale).ceil() as u32,
+                    (self.height as f32 * scale).ceil() as u32,
+                )
+            }
+        };
+        Some((width as f32 / self.width as f32, height as f32 / self.height as f32))
+    }
+
+    /// AQW build: the sharp copy as it is, leaving none (for `operations::draw`, which puts
+    /// it back with `set_sharp`).
+    pub fn take_sharp(&mut self) -> Sharp {
+        std::mem::take(&mut self.sharp)
+    }
+
+    /// AQW build: the sharp copy a draw into the bitmap is given as well, `scale` times larger
+    /// than the bitmap: `was`, or a new one if the bitmap was blank (`true`). To be put back
+    /// with `set_sharp`.
+    pub fn sharp_for_draw(
+        &self,
+        renderer: &mut dyn RenderBackend,
+        was: Sharp,
+        scale: (f32, f32),
+    ) -> Option<(Sharp, bool)> {
+        match was {
+            Sharp::None => None,
+            Sharp::Copy { .. } => Some((was, false)),
+            Sharp::Blank(fill) => {
+                let width = (self.width as f32 * scale.0).round() as u32;
+                let height = (self.height as f32 * scale.1).round() as u32;
+                let pixels = vec![fill; width as usize * height as usize];
+                let bitmap =
+                    Bitmap::new(width, height, BitmapFormat::Rgba, Color::slice_as_rgba(&pixels));
+                let handle = renderer.register_bitmap(bitmap).ok()?;
+                Some((Sharp::Copy { handle, width, height }, true))
+            }
+        }
+    }
+
+    /// AQW build: the bitmap and its sharp copy were given the same draw.
+    pub fn set_sharp(&mut self, gc_context: &Mutation<'gc>, copy: Sharp, new: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.sharp = copy;
+        SHARP_DRAWS.fetch_add(1, Relaxed);
+        if new {
+            SHARP_COPIES.fetch_add(1, Relaxed);
+            self.mark_replay_dirty(gc_context);
+        }
     }
 
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
@@ -835,6 +1047,9 @@ impl<'gc> BitmapRawData<'gc> {
 
         #[cfg(feature = "egui")]
         self.egui_texture.borrow_mut().take();
+
+        // AQW build: (see `Sharp`.)
+        self.drop_sharp(gc_context);
 
         let inform_changes = match &mut self.dirty_state {
             DirtyState::CpuModified(old_region) => {
@@ -908,9 +1123,9 @@ impl<'gc> BitmapRawData<'gc> {
         &self.pixels
     }
 
-    // Updates the data stored with our `BitmapHandle` if this `BitmapRawData`
-    // is dirty
-    pub fn update_dirty_texture(&mut self, renderer: &mut dyn RenderBackend) {
+    /// Return the handle used for the upload so callers can keep it for drawing.
+    /// Registering a new bitmap already uploads all pixels and clears the dirty state.
+    pub fn update_dirty_texture(&mut self, renderer: &mut dyn RenderBackend) -> BitmapHandle {
         let handle = self.bitmap_handle(renderer);
         match &self.dirty_state {
             DirtyState::CpuModified(region) => {
@@ -930,14 +1145,18 @@ impl<'gc> BitmapRawData<'gc> {
             }
             DirtyState::Clean | DirtyState::GpuModified(_, _) => {}
         }
+        handle
     }
 
-    fn inform_display_objects(&self, gc_context: &Mutation<'gc>) {
-        for object in &self.display_objects {
-            if let Some(object) = object.upgrade(gc_context) {
-                object.invalidate_cached_bitmap();
-            }
-        }
+    fn inform_display_objects(&mut self, gc_context: &Mutation<'gc>) {
+        // Prune dead observers during the notification walk. Keep live ones in order.
+        self.display_objects.retain(|weak| {
+            let Some(object) = weak.upgrade(gc_context) else {
+                return false;
+            };
+            object.invalidate_cached_bitmap();
+            true
+        });
     }
 
     pub fn object2(&self) -> Option<BitmapDataObject<'gc>> {
@@ -947,6 +1166,69 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn init_object2(&mut self, object: BitmapDataObject<'gc>) {
         self.avm2_object = Some(object);
     }
+}
+
+#[test]
+fn texture_updates_keep_the_registered_handle_and_pending_readback() {
+    use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+
+    #[derive(Debug)]
+    struct PendingRead;
+    impl SyncHandle for PendingRead {}
+
+    let mut renderer = NullRenderer::new(ViewportDimensions {
+        width: 2,
+        height: 1,
+        scale_factor: 1.0,
+    });
+    let mut bitmap = BitmapRawData::new(2, 1, true, 0);
+    let region = PixelRegion::for_pixel(1, 0);
+    bitmap.dirty_state = DirtyState::CpuModified(region);
+    let handle = bitmap.update_dirty_texture(&mut renderer);
+    assert!(matches!(bitmap.dirty_state(), DirtyState::Clean));
+    assert_eq!(bitmap.update_dirty_texture(&mut renderer), handle);
+
+    bitmap.dirty_state = DirtyState::CpuModified(region);
+    assert_eq!(bitmap.update_dirty_texture(&mut renderer), handle);
+    assert!(matches!(bitmap.dirty_state(), DirtyState::Clean));
+
+    bitmap.dirty_state = DirtyState::GpuModified(Box::new(PendingRead), region);
+    assert_eq!(bitmap.update_dirty_texture(&mut renderer), handle);
+    assert!(matches!(bitmap.dirty_state(), DirtyState::GpuModified(_, area) if *area == region));
+}
+
+#[test]
+fn bitmap_library_registers_the_displayed_instance() {
+    use crate::character::{BitmapBytes, BitmapCharacter, Character, CompressedBitmap};
+    use crate::library::MovieLibrary;
+    use crate::tag_utils::{SwfMovie, SwfMovieData};
+
+    gc_arena::arena::rootless_mutate(|mc| {
+        let mut library = MovieLibrary::new(SwfMovie::new(mc, SwfMovieData::empty(10, None)));
+        let pixel = CompressedBitmap::Lossless {
+            // Zlib stored block containing a single transparent ARGB pixel.
+            data: BitmapBytes::Owned(vec![
+                0x78, 1, 1, 4, 0, 0xfb, 0xff, 0, 0, 0, 0, 0, 4, 0, 1,
+            ]),
+            version: 2,
+            id: 1,
+            width: 1,
+            height: 1,
+            format: swf::BitmapFormat::Rgb32,
+        };
+        let symbol = Gc::new(mc, BitmapCharacter::new(pixel));
+        assert!(library.register_character(1, Character::Bitmap(symbol)));
+        let first = library.instantiate_by_id(1, mc).unwrap();
+        let second = library.instantiate_by_id(1, mc).unwrap();
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        for instance in [first, second] {
+            let bitmap = instance.as_bitmap().unwrap();
+            let (raw, _) = bitmap.bitmap_data().overwrite_cpu_pixels_from_gpu(mc);
+            let data = raw.borrow();
+            assert_eq!(data.display_objects.len(), 1);
+            assert_eq!(data.display_objects[0].as_ptr(), instance.as_ptr());
+        }
+    });
 }
 
 pub enum IBitmapDrawable<'gc> {

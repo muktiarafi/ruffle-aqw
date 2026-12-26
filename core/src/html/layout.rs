@@ -25,6 +25,86 @@ pub struct LayoutParams<'gc> {
     pub font_type: FontType,
 }
 
+/// Keep the font diagnostic keyed by both names and styles. The resolved font
+/// can change after a movie finishes loading even when the request is identical.
+#[derive(Eq, PartialEq, Hash)]
+struct FontSelection<S> {
+    face: S,
+    name: S,
+    requested: (FontType, bool, bool),
+    resolved: (FontType, bool, bool),
+}
+
+impl indexmap::Equivalent<FontSelection<String>> for FontSelection<&str> {
+    fn equivalent(&self, stored: &FontSelection<String>) -> bool {
+        self.face == stored.face
+            && self.name == stored.name
+            && self.requested == stored.requested
+            && self.resolved == stored.resolved
+    }
+}
+
+impl FontSelection<&str> {
+    fn record(&self, logged: &mut indexmap::IndexSet<FontSelection<String>>) -> bool {
+        if logged.contains(self) {
+            return false;
+        }
+        logged.insert(FontSelection {
+            face: self.face.to_owned(),
+            name: self.name.to_owned(),
+            requested: self.requested,
+            resolved: self.resolved,
+        })
+    }
+}
+
+// Preserve the first untrimmed name for fallback. Flash only trims names in lists.
+fn device_font_names(name: &str) -> (&str, impl Iterator<Item = &str>) {
+    let mut names = name.split(',');
+    let first = names.next().unwrap_or_default();
+    let list = first.len() != name.len();
+    let choices = std::iter::once(first)
+        .chain(names)
+        .map(move |face| if list { face.trim() } else { face });
+    (first, choices)
+}
+
+#[test]
+fn device_font_lists_preserve_fallback_and_empty_entries() {
+    for (input, fallback, expected) in [
+        ("", "", vec![""]),
+        (" Arial ", " Arial ", vec![" Arial "]),
+        (" Arial , ,明朝,", " Arial ", vec!["Arial", "", "明朝", ""]),
+        (",Tahoma", "", vec!["", "Tahoma"]),
+    ] {
+        let (first, choices) = device_font_names(input);
+        assert_eq!(first, fallback);
+        assert_eq!(choices.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn font_log_distinguishes_fallbacks_and_styles() {
+    let mut logged = indexmap::IndexSet::new();
+    let mut selection = FontSelection {
+        face: "Body",
+        name: "Arial",
+        requested: (FontType::Embedded, false, false),
+        resolved: (FontType::Device, false, false),
+    };
+    assert!(selection.record(&mut logged));
+    assert!(!selection.record(&mut logged));
+    selection.name = "Body";
+    assert!(selection.record(&mut logged));
+    selection.resolved.0 = FontType::Embedded;
+    assert!(selection.record(&mut logged));
+    selection.requested.1 = true;
+    assert!(selection.record(&mut logged));
+    selection.resolved.2 = true;
+    assert!(selection.record(&mut logged));
+    assert!(!selection.record(&mut logged));
+}
+
 /// Accumulates state while incrementally laying out a run of text.
 pub struct LayoutBuilder<'a, 'gc> {
     context: &'a mut dyn LayoutContext<'gc>,
@@ -508,7 +588,38 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         }
     }
 
+    /// AQW build: `resolve_font_inner`, logging once per distinct request which font it got
+    /// (target `ruffle_aqw_perf`), to track down text drawn in the wrong font.
     fn resolve_font(&mut self, span: &TextSpan) -> FontSet<'gc> {
+        let face = span.font.face.to_utf8_lossy();
+        let font_set = self.resolve_font_inner(span, &face);
+        if !tracing::enabled!(target: "ruffle_aqw_perf", tracing::Level::INFO) {
+            return font_set;
+        }
+        thread_local! {
+            static LOGGED: std::cell::RefCell<indexmap::IndexSet<FontSelection<String>>> =
+                std::cell::RefCell::new(indexmap::IndexSet::new());
+        }
+        let font = font_set.main_font();
+        let descriptor = font.descriptor();
+        let selection = FontSelection {
+            face: face.as_ref(),
+            name: descriptor.name(),
+            requested: (self.font_type, span.style.bold, span.style.italic),
+            resolved: (font.font_type(), descriptor.bold(), descriptor.italic()),
+        };
+        if LOGGED.with_borrow_mut(|logged| selection.record(logged)) {
+            tracing::info!(
+                target: "ruffle_aqw_perf",
+                "font \"{}\" bold {} italic {} ({:?} text) -> {:?} font \"{}\" bold {} italic {}",
+                face, span.style.bold, span.style.italic, self.font_type,
+                font.font_type(), descriptor.name(), descriptor.bold(), descriptor.italic()
+            );
+        }
+        font_set
+    }
+
+    fn resolve_font_inner(&mut self, span: &TextSpan, font_name: &str) -> FontSet<'gc> {
         fn new_empty_font<'gc>(
             context: &mut dyn LayoutContext<'gc>,
             span: &TextSpan,
@@ -535,15 +646,13 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
             )
         }
 
-        let font_name = span.font.face.to_utf8_lossy();
-
         // Note that the SWF can still contain a DefineFont tag with no glyphs/layout info in this case (see #451).
         // In an ideal world, device fonts would search for a matching font on the system and render it in some way.
         if self.font_type.is_embedded()
             && let Some(font) = self
                 .context
                 .get_embedded_font_by_name(
-                    &font_name,
+                    font_name,
                     self.font_type,
                     span.style.bold,
                     span.style.italic,
@@ -559,17 +668,8 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         // return new_empty_font(self.context, span, self.font_type);
 
         // Specifying multiple font names is supported only for device fonts.
-        let font_names: Vec<&str> = font_name.split(",").collect();
-        let is_font_list = font_names.len() > 1;
-        for font_name in &font_names {
-            // Flash only trims whitespace around commas in a font-family list; a
-            // single font name is looked up as-is, so we must not trim it.
-            let font_name = if is_font_list {
-                font_name.trim()
-            } else {
-                *font_name
-            };
-
+        let (fallback, font_names) = device_font_names(font_name);
+        for font_name in font_names {
             // Check if the font name is one of the known default fonts.
             if let Some(default_font) = DefaultFont::from_name(font_name) {
                 let fonts =
@@ -599,7 +699,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         // TODO We fall back to the default font based on the first font in the list.
         //   This is mainly to preserve old behavior, that might change when we
         //   implement a proper fallback.
-        let font_name = font_names.first().copied().unwrap_or("");
+        let font_name = fallback;
 
         // TODO: handle multiple fonts for a definition, each covering different sets of glyphs
 

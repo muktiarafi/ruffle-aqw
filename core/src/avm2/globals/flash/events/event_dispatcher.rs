@@ -38,12 +38,18 @@ pub fn add_event_listener<'gc>(
     let listener = args.get_function(activation, 1, "listener")?;
     let use_capture = args.get_bool(2);
     let priority = args.get_i32(3);
+    let use_weak_reference = args.get_bool(4);
 
-    //TODO: If we ever get weak GC references, we should respect `useWeakReference`.
     dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .add_event_listener(event_type, priority, listener, use_capture);
+        .add_event_listener(
+            event_type,
+            priority,
+            listener,
+            use_capture,
+            use_weak_reference,
+        );
 
     Avm2::register_broadcast_listener(activation.context, this, event_type);
 
@@ -58,10 +64,13 @@ pub fn remove_event_listener<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
+    // Even a missing list must still reject a null listener.
     let event_type = args.get_string(activation, 0);
     let listener = args.get_function(activation, 1, "listener")?;
     let use_capture = args.get_bool(2);
+    let Some(dispatch_list) = this.get_slot(slots::DISPATCH_LIST).as_object() else {
+        return Ok(Value::Undefined);
+    };
 
     dispatch_list
         .as_dispatch_mut(activation.gc())
@@ -69,6 +78,16 @@ pub fn remove_event_listener<'gc>(
         .remove_event_listener(event_type, listener, use_capture);
 
     Ok(Value::Undefined)
+}
+
+// The list is a private native slot. Looking for a listener should not create it.
+fn has_listener<'gc>(this: Object<'gc>, event_type: crate::string::AvmString<'gc>) -> bool {
+    let Some(list) = this.get_slot(slots::DISPATCH_LIST).as_object() else {
+        return false;
+    };
+    list.as_dispatch()
+        .expect("Internal properties should have what I put in them")
+        .has_event_listener(event_type)
 }
 
 /// Implements `EventDispatcher.hasEventListener`.
@@ -79,16 +98,8 @@ pub fn has_event_listener<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
     let event_type = args.get_string(activation, 0);
-
-    let does_have = dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
-        .into();
-
-    Ok(does_have)
+    Ok(has_listener(this, event_type).into())
 }
 
 /// Implements `EventDispatcher.willTrigger`.
@@ -99,14 +110,9 @@ pub fn will_trigger<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
     let event_type = args.get_string(activation, 0);
 
-    if dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
-    {
+    if has_listener(this, event_type) {
         return Ok(true.into());
     }
 

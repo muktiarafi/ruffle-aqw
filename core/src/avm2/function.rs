@@ -1,6 +1,7 @@
 use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, make_error_1001};
+use crate::avm2::hidden_lists::{self, Role};
 use crate::avm2::method::{Method, MethodKind, ParamConfig};
 use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::scope::ScopeChain;
@@ -39,6 +40,11 @@ pub struct BoundMethod<'gc> {
 }
 
 impl<'gc> BoundMethod<'gc> {
+    /// Whether this is a method closure bound to a receiver (`obj.method`).
+    pub fn is_bound(&self) -> bool {
+        self.bound_receiver.is_some()
+    }
+
     pub fn from_method(
         method: Method<'gc>,
         scope: ScopeChain<'gc>,
@@ -240,6 +246,13 @@ pub fn exec<'gc>(
     activation: &mut Activation<'_, 'gc>,
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    #[cfg(test)]
+    let _timed = crate::aqw_bench::as3_time::enter(method.aqw_address(), || {
+        let mut name = WString::new();
+        display_function(&mut name, method);
+        name.to_utf8_lossy().into_owned()
+    });
+
     let mc = activation.gc();
 
     let caller_dxns = activation.default_xml_namespace();
@@ -312,6 +325,13 @@ pub fn exec<'gc>(
             result
         }
         MethodKind::Bytecode { .. } => {
+            // AQW build: a list that can't be seen is told later (see `hidden_lists`).
+            if method.list_role() != Role::None
+                && hidden_lists::before_call(activation, method, receiver, user_arguments)?
+            {
+                return Ok(Value::Undefined);
+            }
+
             if method.body().is_none() {
                 return Err(make_error_1001(activation, method));
             }

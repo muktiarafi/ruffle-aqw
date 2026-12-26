@@ -110,6 +110,8 @@ impl From<&GlobalPreferences> for LaunchOptions {
     }
 }
 
+// AQW build: the window is named after the launcher (see below), so only the tests call this.
+#[cfg_attr(not(test), allow(dead_code))]
 fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
     let name = custom_title
         .filter(|name| !name.trim().is_empty())
@@ -287,6 +289,13 @@ impl ActivePlayer {
             .map_err(|e| anyhow!(e.to_string()))
             .expect("Couldn't create wgpu rendering backend");
         RENDER_INFO.with(|i| *i.borrow_mut() = Some(renderer.debug_info().to_string()));
+        // AQW build: with the render thread on, pictures are recorded there (see
+        // `ruffle_render_wgpu::render_thread`).
+        let renderer: Box<dyn RenderBackend> = if ruffle_render_wgpu::render_thread::enabled() {
+            Box::new(ruffle_render_wgpu::render_thread::ThreadedBackend::new(renderer))
+        } else {
+            Box::new(renderer)
+        };
 
         if opt.player.dummy_external_interface.unwrap_or_default() {
             builder = builder.with_external_interface(Box::new(DesktopExternalInterfaceProvider {
@@ -313,7 +322,7 @@ impl ActivePlayer {
 
         builder = builder
             .with_navigator(navigator)
-            .with_renderer(renderer)
+            .with_boxed_renderer(renderer)
             .with_storage(preferences.storage_backend().create_backend(&opt))
             .with_notification_sender(notification_sender)
             .with_fs_commands(Box::new(DesktopFSCommandProvider {
@@ -352,7 +361,7 @@ impl ActivePlayer {
             .with_avm2_dse_enabled(opt.avm2_dse_enabled);
         let player = builder.build();
 
-        window.set_title(&window_title(&readable_name, opt.custom_title.as_deref()));
+        window.set_title(&crate::window_title()); // AQW build: name the window after the launcher, not the SWF.
 
         SWF_INFO.with(|i| *i.borrow_mut() = Some(readable_name));
 
@@ -365,6 +374,10 @@ impl ActivePlayer {
             CALLSTACK.with(|callstack| {
                 *callstack.borrow_mut() = Some(player_lock.callstack());
             });
+            // AQW build: garbage is collected after a frame's picture, not before it.
+            if std::env::var_os("RUFFLE_GARBAGE_AT_ONCE").is_none() {
+                player_lock.postpone_garbage();
+            }
             player_lock.fetch_root_movie(
                 movie_url.to_string(),
                 opt.player.parameters.to_owned(),
@@ -508,7 +521,9 @@ impl PlayerController {
         if let Some(mut player) = self.get()
             && player.is_playing()
         {
-            return player.handle_event(event);
+            // AQW build: timed (see `outside_frames`): a click's script runs here, not in a frame.
+            let kind = crate::outside_frames::kind_of(&event);
+            return crate::outside_frames::timed(kind, || player.handle_event(event));
         }
 
         false
@@ -521,7 +536,8 @@ impl PlayerController {
         if let Some(player) = &self.player
             && *task.0.metadata() == player.id
         {
-            task.0.run();
+            // AQW build: timed too: a finished download's file is set up in one of these.
+            crate::outside_frames::timed(crate::outside_frames::Kind::Task, || task.0.run());
         }
     }
 }

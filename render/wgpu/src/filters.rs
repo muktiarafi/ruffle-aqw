@@ -1,9 +1,12 @@
 mod bevel;
+pub mod batch;
 mod blur;
+mod blur_sums;
 mod color_matrix;
 mod displacement_map;
 mod drop_shadow;
 mod glow;
+mod gradient_glow;
 mod shader;
 
 use std::collections::HashSet;
@@ -17,6 +20,7 @@ use crate::filters::color_matrix::ColorMatrixFilter;
 use crate::filters::displacement_map::DisplacementMapFilter;
 use crate::filters::drop_shadow::DropShadowFilter;
 use crate::filters::glow::GlowFilter;
+use crate::filters::gradient_glow::GradientGlowFilter;
 use crate::filters::shader::ShaderFilter;
 use crate::surface::target::CommandTarget;
 use bytemuck::{Pod, Zeroable};
@@ -185,24 +189,89 @@ impl<'a> FilterSource<'a> {
     }
 }
 
+/// AQW build: counts a filter application in the perf log (also for batched ones).
+pub fn count_filter(filter: &Filter) {
+        crate::perf_counters::inc(match filter {
+            Filter::GlowFilter(_) | Filter::GradientGlowFilter(_) => {
+                crate::perf_counters::FILTER_GLOW
+            }
+            Filter::BlurFilter(_) => crate::perf_counters::FILTER_BLUR,
+            Filter::DropShadowFilter(_) => crate::perf_counters::FILTER_SHADOW,
+            _ => crate::perf_counters::FILTER_OTHER,
+        });
+        // AQW build: what the filters look like (see `perf_counters::GLOW_Q1`).
+        {
+            use crate::perf_counters::{self as pc, inc};
+            let blur_size = |x: f32, y: f32| {
+                inc(match x.max(y) {
+                    s if s <= 8.0 => pc::BLUR_SMALL,
+                    s if s <= 24.0 => pc::BLUR_MID,
+                    _ => pc::BLUR_BIG,
+                })
+            };
+            let glow = |passes: u8, inner_or_knockout: bool| {
+                inc(match passes {
+                    0 | 1 => pc::GLOW_Q1,
+                    2 => pc::GLOW_Q2,
+                    _ => pc::GLOW_Q3,
+                });
+                if inner_or_knockout {
+                    inc(pc::GLOW_INNER_KNOCKOUT);
+                }
+            };
+            match filter {
+                Filter::GlowFilter(f) => {
+                    glow(f.num_passes(), f.is_inner() || f.is_knockout());
+                    blur_size(f.blur_x.to_f32(), f.blur_y.to_f32());
+                }
+                Filter::DropShadowFilter(f) => {
+                    glow(f.num_passes(), f.is_inner() || f.is_knockout());
+                    blur_size(f.blur_x.to_f32(), f.blur_y.to_f32());
+                }
+                Filter::BlurFilter(f) => blur_size(f.blur_x.to_f32(), f.blur_y.to_f32()),
+                _ => {}
+            }
+        }
+}
+
 pub struct Filters {
     pub blur: BlurFilter,
     pub color_matrix: ColorMatrixFilter,
     pub shader: ShaderFilter,
     pub glow: GlowFilter,
     pub bevel: BevelFilter,
+    /// AQW build: see `filters::gradient_glow`.
+    pub gradient_glow: GradientGlowFilter,
     pub displacement_map: DisplacementMapFilter,
+    /// AQW build: batched blur/glow (see `filters::batch`).
+    pub batch: batch::FilterBatch,
 }
 
 impl Filters {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Self {
         Self {
             blur: BlurFilter::new(device),
             color_matrix: ColorMatrixFilter::new(device),
             shader: ShaderFilter::new(),
             glow: GlowFilter::new(device),
             bevel: BevelFilter::new(device),
+            gradient_glow: GradientGlowFilter::new(device),
             displacement_map: DisplacementMapFilter::new(device),
+            batch: batch::FilterBatch::new(device, adapter),
+        }
+    }
+
+    /// AQW build: builds the filter pipelines ahead of time (see `Descriptors::warm_up`).
+    pub fn warm_up(&self, descriptors: &Descriptors, msaa_sample_count: u32) {
+        self.blur.pipeline(descriptors, msaa_sample_count);
+        self.glow.pipeline(descriptors, msaa_sample_count);
+        self.bevel.pipeline(descriptors, msaa_sample_count);
+        self.gradient_glow.pipeline(descriptors, msaa_sample_count);
+        self.color_matrix.pipeline(descriptors, msaa_sample_count);
+        self.displacement_map
+            .pipeline(descriptors, msaa_sample_count);
+        if msaa_sample_count == 1 {
+            self.batch.warm_up(descriptors);
         }
     }
 
@@ -215,6 +284,7 @@ impl Filters {
         source: FilterSource,
         filter: Filter,
     ) -> CommandTarget {
+        count_filter(&filter);
         let target = match filter {
             Filter::ColorMatrixFilter(filter) => Some(descriptors.filters.color_matrix.apply(
                 descriptors,
@@ -268,6 +338,15 @@ impl Filters {
                 &filter,
                 &self.blur,
             )),
+            Filter::GradientGlowFilter(filter) => Some(descriptors.filters.gradient_glow.apply(
+                descriptors,
+                texture_pool,
+                draw_encoder,
+                staging_belt,
+                &source,
+                &filter,
+                &self.blur,
+            )),
             Filter::DisplacementMapFilter(filter) => descriptors.filters.displacement_map.apply(
                 descriptors,
                 texture_pool,
@@ -281,12 +360,12 @@ impl Filters {
                     LazyLock::new(Default::default);
 
                 let name = match filter {
-                    Filter::GradientGlowFilter(_) => "GradientGlowFilter",
                     Filter::GradientBevelFilter(_) => "GradientBevelFilter",
                     Filter::ConvolutionFilter(_) => "ConvolutionFilter",
                     Filter::ColorMatrixFilter(_)
                     | Filter::BlurFilter(_)
                     | Filter::GlowFilter(_)
+                    | Filter::GradientGlowFilter(_)
                     | Filter::DropShadowFilter(_)
                     | Filter::BevelFilter(_)
                     | Filter::DisplacementMapFilter(_)

@@ -18,6 +18,10 @@ use std::rc::Rc;
 #[collect(no_drop)]
 pub struct OrphanManager<'gc> {
     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
+    // The last cleanup kept only live, parentless, script-placed objects.
+    // Registration, attachment, movie replacement or a failed weak upgrade
+    // invalidates that fact.
+    needs_cleanup: bool,
 }
 
 impl<'gc> OrphanManager<'gc> {
@@ -31,6 +35,8 @@ impl<'gc> OrphanManager<'gc> {
     /// behavior. This should not be called manually - `movie_clip` will
     /// call it when necessary.
     pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
+        // Even a duplicate may have changed parent or placement status.
+        self.needs_cleanup = true;
         // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
         // so the pointers can't overlap by accident.
         if self
@@ -55,7 +61,33 @@ impl<'gc> OrphanManager<'gc> {
         for orphan in orphan_objs.iter() {
             if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
                 f(dobj, context);
+            } else {
+                // A weak reference can die between updates. Nested frames always
+                // visit the list before cleanup, including during reentrant gotos.
+                context.orphan_manager.needs_cleanup = true;
             }
+        }
+    }
+
+    pub fn note_eligibility_change(&mut self) {
+        self.needs_cleanup = true;
+    }
+
+    /// A nested goto can revisit the same list many times in one game tick.
+    /// Keep both visits and the ordinary end-of-frame cleanup unconditional.
+    pub fn cleanup_after_goto(&mut self, mc: &Mutation<'gc>) {
+        let skip = !self.needs_cleanup && crate::display_object::settle::can_skip_orphan_cleanup();
+        if skip && !crate::display_object::settle::lean_verify() {
+            return;
+        }
+        let before = self.orphans.len();
+        self.cleanup_dead_orphans(mc);
+        if skip && self.orphans.len() != before {
+            crate::display_object::settle::violation(
+                "nested orphan cleanup",
+                "the list still needed pruning",
+                format!("{} of {before} entries removed", before - self.orphans.len()),
+            );
         }
     }
 
@@ -90,6 +122,7 @@ impl<'gc> OrphanManager<'gc> {
                 false
             }
         });
+        self.needs_cleanup = false;
     }
 }
 
@@ -97,6 +130,7 @@ impl<'gc> Default for OrphanManager<'gc> {
     fn default() -> Self {
         Self {
             orphans: Rc::new(Vec::new()),
+            needs_cleanup: false,
         }
     }
 }
@@ -109,4 +143,62 @@ fn valid_orphan<'gc>(
     mc: &Mutation<'gc>,
 ) -> Option<DisplayObject<'gc>> {
     dobj.upgrade(mc).filter(|dobj| dobj.parent().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display_object::MovieClip;
+    use crate::player::PlayerBuilder;
+    use ruffle_common::duration::FloatDuration;
+
+    #[test]
+    fn nested_cleanup_keeps_script_orphans_in_registration_order() {
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        player.mutate_with_update_context(|context| {
+            let parent = context.stage.root_clip().unwrap();
+            let movie = parent.movie();
+            let first = MovieClip::new(movie, context.gc());
+            let second = MovieClip::new(movie, context.gc());
+            let timeline = MovieClip::new(movie, context.gc());
+            first.set_placed_by_avm2_script(true);
+            second.set_placed_by_avm2_script(true);
+            let mc = context.gc();
+            let manager = &mut *context.orphan_manager;
+            manager.cleanup_dead_orphans(mc);
+            let base = manager.orphans.len();
+            manager.add_orphan_obj(first.into());
+            manager.add_orphan_obj(second.into());
+            manager.add_orphan_obj(timeline.into());
+            manager.cleanup_after_goto(mc);
+            assert_eq!(manager.orphans.len(), base + 2);
+            manager.cleanup_after_goto(mc);
+            manager.add_orphan_obj(first.into());
+            assert!(manager.needs_cleanup);
+            manager.cleanup_after_goto(mc);
+            assert_eq!(manager.orphans.len(), base + 2);
+
+            // A reattachment followed by cleanup and removal must put first
+            // *after* second, even when the two gotos happen in the same tick.
+            first.set_parent(context, Some(parent));
+            context.orphan_manager.cleanup_after_goto(mc);
+            assert_eq!(context.orphan_manager.orphans.len(), base + 1);
+            first.set_parent(context, None);
+            context.orphan_manager.cleanup_after_goto(mc);
+            let remaining = &context.orphan_manager.orphans[base..];
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining[0].as_ptr(), second.as_ptr());
+            assert_eq!(remaining[1].as_ptr(), first.as_ptr());
+
+            first.replace_with_movie(context, None, false, None);
+            context.orphan_manager.cleanup_after_goto(mc);
+            assert_eq!(context.orphan_manager.orphans.len(), base + 1);
+            assert_eq!(context.orphan_manager.orphans[base].as_ptr(), second.as_ptr());
+        });
+    }
 }

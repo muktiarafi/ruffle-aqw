@@ -92,6 +92,8 @@ default_compatibility_rules = []
 egui = ["dep:egui", "dep:egui_extras", "png"]
 jpegxr = ["dep:jpegxr", "ruffle_render/jpegxr", "lzma"]
 default_font = []
+# (AQW build, for tests: see aqw_shop.rs)
+aqw_shop = []
 serde = ["serde/derive"]
 
 [build-dependencies]

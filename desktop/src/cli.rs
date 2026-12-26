@@ -16,6 +16,9 @@ use std::time::Duration;
 use url::Url;
 
 fn get_default_save_directory() -> std::path::PathBuf {
+    if let Some(dir) = crate::mugetsu::test_data_dir() {
+        return dir.join("SharedObjects");
+    }
     dirs::data_local_dir()
         .expect("Couldn't find a valid data_local dir")
         .join("ruffle")
@@ -23,12 +26,18 @@ fn get_default_save_directory() -> std::path::PathBuf {
 }
 
 fn get_default_config_directory() -> std::path::PathBuf {
+    if let Some(dir) = crate::mugetsu::test_data_dir() {
+        return dir;
+    }
     dirs::config_local_dir()
         .expect("Couldn't find a valid config_local dir")
         .join("ruffle")
 }
 
 fn get_default_cache_directory() -> std::path::PathBuf {
+    if let Some(dir) = crate::mugetsu::test_data_dir() {
+        return dir.join(if crate::mugetsu::boss_control() { "Control" } else { "Optimized" });
+    }
     dirs::cache_dir()
         .expect("Couldn't find a valid cache dir")
         .join("ruffle")

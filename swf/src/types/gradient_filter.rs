@@ -1,4 +1,4 @@
-use crate::{BlurFilter, BlurFilterFlags, Fixed8, Fixed16, GradientRecord};
+use crate::{BlurFilter, BlurFilterFlags, Fixed8, Fixed16, GradientRecord, Rectangle, Twips};
 use bitflags::bitflags;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,6 +37,27 @@ impl GradientFilter {
         self.blur_x = BlurFilter::scale_blur(self.blur_x, x);
         self.blur_y = BlurFilter::scale_blur(self.blur_y, y);
         self.distance *= Fixed16::from_f32(y);
+    }
+
+    /// The area a gradient glow draws into: its blur's, moved like a drop shadow's (as
+    /// `DropShadowFilter::calculate_dest_rect`).
+    pub fn calculate_dest_rect(&self, source_rect: Rectangle<Twips>) -> Rectangle<Twips> {
+        let mut result = self.inner_blur_filter().calculate_dest_rect(source_rect);
+        let distance = self.distance.to_f64();
+        let angle = self.angle.to_f64();
+        let x = Twips::from_pixels(angle.cos() * distance);
+        let y = Twips::from_pixels(angle.sin() * distance);
+        if x < Twips::ZERO {
+            result.x_min += x;
+        } else {
+            result.x_max += x;
+        }
+        if y < Twips::ZERO {
+            result.y_min += y;
+        } else {
+            result.y_max += y;
+        }
+        result
     }
 
     pub fn inner_blur_filter(&self) -> BlurFilter {

@@ -6,6 +6,7 @@ pub mod bitmap;
 pub mod blend;
 pub mod error;
 pub mod filters;
+pub mod held;
 pub mod lines;
 pub mod matrix;
 pub mod matrix3d;

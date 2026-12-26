@@ -39,6 +39,12 @@ pub struct TextData<'gc> {
 }
 
 impl<'gc> Text<'gc> {
+    /// AQW build: the shared data that every instance of this library symbol points to, used
+    /// to tell whether the symbol (and so its movie's library) is still in use.
+    pub fn aqw_shared(self) -> Gc<'gc, ()> {
+        Gc::erase(self.0.shared.get())
+    }
+
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
         swf: SwfMovie<'gc>,
@@ -135,7 +141,7 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
         if !context.is_offscreen
             && !self
                 .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
+                .intersects(&crate::display_object::interp::cull_bounds(context.stage.view_bounds()))
         {
             // Off-screen; culled
             return;

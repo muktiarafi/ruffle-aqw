@@ -21,6 +21,9 @@ pub fn get_timer<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    if let Some(ms) = crate::frame_interpolation::test_clock() {
+        return Ok(ms.into());
+    }
     Ok((Instant::now()
         .duration_since(activation.context.start_time)
         .as_millis() as u32)

@@ -244,6 +244,12 @@ impl EditTextData<'_> {
 }
 
 impl<'gc> EditText<'gc> {
+    /// AQW build: the shared data that every instance of this library symbol points to, used
+    /// to tell whether the symbol (and so its movie's library) is still in use.
+    pub fn aqw_shared(self) -> Gc<'gc, ()> {
+        Gc::erase(self.0.shared)
+    }
+
     const ANY_NEWLINE: [char; 2] = ['\n', '\r'];
 
     // This seems to be OS-independent
@@ -442,7 +448,7 @@ impl<'gc> EditText<'gc> {
     pub fn set_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
         let force_update = self.take_force_next_text_update();
 
-        if self.text() == text && !force_update {
+        if !force_update && self.0.text_spans.borrow().text() == text {
             // Note: this check not only prevents text relayout,
             // but it also has observable effects, because text
             // format is not being reset to the default format.
@@ -478,22 +484,28 @@ impl<'gc> EditText<'gc> {
     pub fn set_html_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
         let force_update = self.take_force_next_text_update();
 
-        if self.html_text() == text && !force_update {
-            // Note: this check not only prevents text relayout,
-            // but it also has observable effects, because not
-            // every set of spans is representable as HTML.
-            //
-            // For instance, a paragraph may not end with a newline,
-            // but its HTML representation will always infer one.
-            return;
+        if !self.is_effectively_html() {
+            // As before, this setter consumes its own force flag before delegating.
+            return self.set_text(text, context);
         }
 
-        if self.is_effectively_html() {
-            self.0.parse_html(text);
-            self.relayout(context);
-        } else {
-            self.set_text(text, context);
+        if !force_update {
+            // Compare the same representation as html_text(). Keep the original
+            // CSS markup borrowed only until the comparison has finished.
+            let same = if let Some(html) = self.0.original_html_text.borrow().as_deref() {
+                html == text
+            } else {
+                self.0.text_spans.borrow().to_html(self.swf_version()) == text
+            };
+            // Not every set of spans is representable as HTML. For instance, a
+            // paragraph may have no final newline, but HTML always infers one.
+            if same {
+                return;
+            }
         }
+
+        self.0.parse_html(text);
+        self.relayout(context);
     }
 
     pub fn text_length(self) -> usize {
@@ -1517,6 +1529,66 @@ impl<'gc> EditText<'gc> {
         }
 
         if old_selection != self.0.selection.get() {
+            self.invalidate_cached_bitmap();
+        }
+        self.scroll_caret_into_view();
+    }
+
+    /// AQW build: like Flash, scroll a non-wrapping text field sideways so the caret stays
+    /// visible while typing, moving the cursor or drag-selecting (Ruffle never scrolled, so
+    /// text typed past the end of AQW's chat box was hidden). Each text change resets the
+    /// scroll to 0 (`relayout`), so this runs after every selection update.
+    fn scroll_caret_into_view(self) {
+        if self.0.flags.get().contains(EditTextFlag::WORD_WRAP) {
+            return;
+        }
+        let Some(selection) = self.0.selection.get() else {
+            return;
+        };
+        let position = selection.to;
+        let caret_x = {
+            let layout = self.0.layout.borrow();
+            let line_of = |pos: usize| {
+                layout
+                    .find_line_index_by_position(pos)
+                    .and_then(|index| layout.lines().get(index))
+            };
+            // The caret sits at the left edge of the character after it, or at the right
+            // edge of the last character when it's at the end of the line.
+            line_of(position)
+                .and_then(|line| line.char_x_bounds(position))
+                .map(|(start, _)| start)
+                .or_else(|| {
+                    let before = position.checked_sub(1)?;
+                    line_of(before)?.char_x_bounds(before).map(|(_, end)| end)
+                })
+        };
+        let Some(caret_x) = caret_x else {
+            self.0.hscroll.set(0.0);
+            return;
+        };
+        let scale = if self.font_type() == FontType::Device {
+            self.device_font_scale_x() as f64
+        } else {
+            1.0
+        };
+        let caret = caret_x.to_pixels() * scale;
+        let window = (self.0.bounds.get().width() - Self::GUTTER * 2)
+            .max(Twips::ZERO)
+            .to_pixels();
+        let hscroll = self.0.hscroll.get();
+        // Scroll just far enough that the caret sits at the edge it went past, so the text
+        // slides along one character at a time while typing.
+        let new_hscroll = if caret > hscroll + window {
+            caret - window
+        } else if caret < hscroll {
+            caret
+        } else {
+            return;
+        };
+        let new_hscroll = new_hscroll.clamp(0.0, self.maxhscroll().max(0.0)).round();
+        if new_hscroll != hscroll {
+            self.0.hscroll.set(new_hscroll);
             self.invalidate_cached_bitmap();
         }
     }
@@ -2696,7 +2768,7 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         if !context.is_offscreen
             && !self
                 .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
+                .intersects(&crate::display_object::interp::cull_bounds(context.stage.view_bounds()))
         {
             // Off-screen; culled
             return;
@@ -3613,6 +3685,11 @@ impl EditTextPixelSnapping {
     }
 
     pub fn apply(&self, matrix: &mut Matrix) {
+        // AQW build: where it would be in the whole picture (see `visible_part`).
+        super::visible_part::snapped(matrix, Default::default(), |matrix| self.snap(matrix));
+    }
+
+    fn snap(&self, matrix: &mut Matrix) {
         match self.quality {
             StageQuality::Low => {
                 // We are snapping x and y in order to match the expected positions.

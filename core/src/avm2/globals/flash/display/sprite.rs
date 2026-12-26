@@ -228,6 +228,7 @@ pub fn start_drag<'gc>(
             last_mouse_position: *activation.context.mouse_position,
             lock_center,
             constraint,
+            placed: None,
         };
         *activation.context.drag_object = Some(drag_object);
     }

@@ -765,6 +765,132 @@ impl AudioMixerProxy {
     }
 }
 
+/// AQW build: plays an `AudioMixer` on a device of another sample rate or number of channels
+/// than it was made for. (Sounds that are playing are converted to the mixer's rate when they
+/// start, so the mixer keeps it when the output moves to another device.)
+pub struct AudioConverter {
+    /// The mixer's sample frames for each one of the device's.
+    step: f64,
+    mixer_channels: usize,
+    device_channels: usize,
+    /// The mixer's samples from `position` on.
+    pending: Vec<f32>,
+    /// Where the next frame is, in frames from the start of `pending`.
+    position: f64,
+}
+
+impl AudioConverter {
+    /// `mixer` and `device`: the number of channels and the sample rate.
+    pub fn new(mixer: (u16, u32), device: (u16, u32)) -> Self {
+        Self {
+            step: f64::from(mixer.1) / f64::from(device.1),
+            mixer_channels: usize::from(mixer.0.max(1)),
+            device_channels: usize::from(device.0.max(1)),
+            pending: Vec::new(),
+            position: 0.0,
+        }
+    }
+
+    /// Fills `output` with what `mix` makes, which is asked for as many whole frames as needed.
+    pub fn fill<T: dasp::sample::FromSample<f32>>(
+        &mut self,
+        output: &mut [T],
+        mix: impl FnOnce(&mut [f32]),
+    ) {
+        let channels = self.mixer_channels;
+        let frames = output.len() / self.device_channels;
+        if frames == 0 {
+            return;
+        }
+        // (Between a frame and the one after it.)
+        let last = self.position + self.step * (frames - 1) as f64;
+        let needed = (last as usize + 2) * channels;
+        let had = self.pending.len();
+        if needed > had {
+            self.pending.resize(needed, 0.0);
+            mix(&mut self.pending[had..]);
+        }
+        for (n, frame) in output.chunks_exact_mut(self.device_channels).enumerate() {
+            let at = self.position + self.step * n as f64;
+            let (index, part) = (at as usize * channels, at.fract() as f32);
+            let sample = |channel: usize| {
+                let channel = channel.min(channels - 1);
+                let from = self.pending[index + channel];
+                from + (self.pending[index + channels + channel] - from) * part
+            };
+            let (left, right) = (sample(0), sample(1));
+            if let [mono] = frame {
+                *mono = T::from_sample_((left + right) / 2.0);
+            } else {
+                for (channel, out) in frame.iter_mut().enumerate() {
+                    *out = T::from_sample_([left, right].get(channel).copied().unwrap_or(0.0));
+                }
+            }
+        }
+        self.position += self.step * frames as f64;
+        let used = (self.position as usize).min(self.pending.len() / channels);
+        self.pending.drain(..used * channels);
+        self.position -= used as f64;
+    }
+}
+
+#[cfg(test)]
+mod converter_tests {
+    use super::AudioConverter;
+
+    /// A tone keeps its pitch and its size at every pair of rates, in pieces of any length.
+    #[test]
+    fn a_tone_stays_the_same_tone() {
+        for (from, to) in [(48000u32, 44100u32), (44100, 48000), (48000, 192000), (48000, 16000)] {
+            let mut converter = AudioConverter::new((2, from), (2, to));
+            let tone = |rate: u32, n: usize| {
+                (n as f64 * 440.0 * std::f64::consts::TAU / f64::from(rate)).sin() as f32 * 0.5
+            };
+            let (mut asked, mut made) = (0, 0);
+            for length in [480usize, 1, 7, 441, 1024, 3, 4800, 4800] {
+                let mut out = vec![0f32; length * 2];
+                converter.fill(&mut out, |buffer| {
+                    for frame in buffer.chunks_exact_mut(2) {
+                        frame[0] = tone(from, asked);
+                        frame[1] = -frame[0];
+                        asked += 1;
+                    }
+                });
+                for frame in out.chunks_exact(2) {
+                    assert!((frame[0] - tone(to, made)).abs() < 0.002, "{from} to {to} at {made}");
+                    assert_eq!(frame[1], -frame[0]);
+                    made += 1;
+                }
+            }
+            let expected = made as f64 * f64::from(from) / f64::from(to);
+            assert!((asked as f64 - expected).abs() <= 3.0 + f64::from(from) / f64::from(to));
+        }
+    }
+
+    #[test]
+    fn channels_are_mapped() {
+        let run = |mixer: u16, device: u16| {
+            let mut converter = AudioConverter::new((mixer, 48000), (device, 48000));
+            let mut out = vec![9f32; usize::from(device) * 4];
+            converter.fill(&mut out, |buffer| {
+                for frame in buffer.chunks_exact_mut(usize::from(mixer)) {
+                    frame.fill(0.0);
+                    frame[0] = 0.5;
+                    if let Some(right) = frame.get_mut(1) {
+                        *right = 0.25;
+                    }
+                }
+            });
+            out[..usize::from(device)].to_vec()
+        };
+        assert_eq!(run(2, 2), [0.5, 0.25]);
+        assert_eq!(run(2, 1), [0.375]);
+        assert_eq!(run(2, 6), [0.5, 0.25, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(run(8, 2), [0.5, 0.25]);
+        assert_eq!(run(1, 2), [0.5, 0.5]);
+    }
+}
+
 /// A dummy wrapper struct to implement `AsRef<[u8]>` for `Arc<Vec<u8>>`.
 /// Not having this trait causes problems when trying to use `Cursor<Vec<u8>>`.
 struct ArcAsRef(Arc<[u8]>);

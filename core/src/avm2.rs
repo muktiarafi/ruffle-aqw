@@ -45,10 +45,13 @@ mod e4x;
 pub mod error;
 pub mod error_messages;
 mod events;
+pub use events::{WEAK_ANON_LISTENERS, WEAK_LISTENERS};
 mod filters;
 mod flv;
 mod function;
 pub mod globals;
+pub(crate) mod hand_drags;
+mod hidden_lists;
 mod index;
 mod metadata;
 mod method;
@@ -172,7 +175,25 @@ pub struct Avm2<'gc> {
     /// Certain types of events are "broadcast events" that are emitted on all
     /// constructed objects in order of their creation, whether or not they are
     /// currently present on the display list. This list keeps track of that.
-    broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
+    /// Index by the four allowed names once per event, even when listeners
+    /// mutate the list during dispatch.
+    broadcast_list: [Vec<WeakObject<'gc>>; BROADCAST_WHITELIST.len()],
+    /// Immutable type names only. A listener may retain or redispatch the Event itself.
+    broadcast_names: [Option<AvmString<'gc>>; BROADCAST_WHITELIST.len()],
+
+    /// AQW build: every weak-keyed `Dictionary`, for the ephemeron step after marking.
+    weak_dictionaries: Vec<object::DictionaryObjectWeak<'gc>>,
+
+    /// AQW build: see `hidden_lists`.
+    hidden_lists: hidden_lists::HiddenLists<'gc>,
+
+    /// AQW build: see `hand_drags`.
+    pub(crate) hand_drags: hand_drags::HandDrags<'gc>,
+
+    /// AQW build: every `LoaderInfo` and every loaded ABC block, weakly. While one is alive, the
+    /// library of its movie stays in use (see `Library::finalize_movie_libraries`).
+    loader_infos: Vec<object::LoaderInfoObjectWeak<'gc>>,
+    code_anchors: Vec<crate::library::MovieAnchor<'gc>>,
 
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
@@ -194,7 +215,92 @@ pub struct Avm2<'gc> {
     pub optimizer_settings: OptimizerSettings,
 }
 
+#[cfg(test)]
+mod broadcast_name_tests {
+    use super::{Avm2, AvmString, BROADCAST_WHITELIST, Gc};
+
+    #[test]
+    fn repeated_broadcasts_share_names_but_not_event_state() {
+        let player = crate::player::PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|ctx| {
+            for (slot, &name) in BROADCAST_WHITELIST.iter().enumerate() {
+                let first = Avm2::new_broadcast_event(ctx, slot);
+                let cached = ctx.avm2.broadcast_names[slot].expect("first dispatch caches the name");
+                first.event_mut(ctx.gc()).set_cancelable(true);
+                first.event_mut(ctx.gc()).cancel();
+                let second = Avm2::new_broadcast_event(ctx, slot);
+                assert!(!Gc::ptr_eq(first.0, second.0));
+                let a = first.event().event_type();
+                let b = second.event().event_type();
+                assert!(name == &a);
+                assert!(AvmString::ptr_eq(&a, &cached));
+                assert!(AvmString::ptr_eq(&a, &b));
+                assert!(first.event().is_cancelled());
+                assert!(!second.event().is_cancelled());
+                assert!(!second.event().is_cancelable());
+                assert!(!second.event().is_bubbling());
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod loader_anchor_tests {
+    use super::{Activation, Gc, LoaderInfoObject};
+    use gc_arena::{DynamicRoot, Rootable};
+
+    #[test]
+    fn loader_registration_preserves_reachable_anchors_until_their_last_root_is_gone() {
+        let player = crate::player::PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.free_unused_libraries_now();
+        let baseline = player.mutate_with_update_context(|ctx| ctx.avm2.loader_infos.len());
+        let root: DynamicRoot<Rootable![LoaderInfoObject<'_>]> =
+            player.mutate_with_update_context(|ctx| {
+                let movie = *ctx.root_swf;
+                let domain = ctx.avm2.stage_domain();
+                let mut activation = Activation::from_domain(ctx, domain);
+                let keep = LoaderInfoObject::not_yet_loaded(
+                    &mut activation, movie, None, None, true,
+                ).unwrap();
+                for _ in 0..32 {
+                    LoaderInfoObject::not_yet_loaded(
+                        &mut activation, movie, None, None, true,
+                    ).unwrap();
+                }
+                let ctx = &mut *activation.context;
+                assert_eq!(ctx.avm2.loader_infos.len(), baseline + 33);
+                ctx.dynamic_root.stash(ctx.gc(), Gc::new(ctx.gc(), keep))
+            });
+
+        player.free_unused_libraries_now();
+        player.mutate_with_update_context(|ctx| {
+            assert_eq!(ctx.avm2.loader_infos.len(), baseline + 1);
+            let keep = *ctx.dynamic_root.fetch(&root);
+            assert!(ctx.avm2.loader_infos.iter().any(|info| {
+                info.0.upgrade(ctx.gc()).is_some_and(|obj| Gc::ptr_eq(obj, keep.0))
+            }));
+        });
+        drop(root);
+        player.free_unused_libraries_now();
+        player.mutate_with_update_context(|ctx| {
+            assert_eq!(ctx.avm2.loader_infos.len(), baseline);
+        });
+    }
+}
+
 impl<'gc> Avm2<'gc> {
+    /// For the shop benchmark: how many lists have yet to get an event (see `hidden_lists`).
+    #[cfg(test)]
+    pub(crate) fn hidden_lists_waiting(&self) -> usize {
+        self.hidden_lists.waiting()
+    }
+
     /// Construct a new AVM interpreter.
     pub fn new(
         context: &mut StringContext<'gc>,
@@ -230,6 +336,12 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
+            broadcast_names: Default::default(),
+            weak_dictionaries: Vec::new(),
+            hidden_lists: Default::default(),
+            hand_drags: Default::default(),
+            loader_infos: Vec::new(),
+            code_anchors: Vec::new(),
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -377,25 +489,85 @@ impl<'gc> Avm2<'gc> {
         events::dispatch_event(&mut activation, target, event, simulate_dispatch)
     }
 
-    /// Add an object to the broadcast list.
-    ///
-    /// Each broadcastable event contains its own broadcast list. You must
-    /// register all objects that have event handlers with that event's
-    /// broadcast list by calling this function. Attempting to register a
-    /// broadcast listener for a non-broadcast event will do nothing.
-    ///
-    /// Attempts to register the same listener for the same event will also do
-    /// nothing.
+    /// AQW build: tracks a weak-keyed `Dictionary` for the ephemeron step.
+    pub fn register_weak_dictionary(&mut self, dictionary: object::DictionaryObject<'gc>) {
+        self.weak_dictionaries.retain(|d| !d.0.is_dropped());
+        self.weak_dictionaries.push(dictionary.downgrade());
+    }
+
+    /// Each LoaderInfo registers once. The last round of finalization prunes
+    /// unreachable anchors before sweeping, including on explicit collection.
+    /// Scanning the growing vector again here made a burst of loads quadratic.
+    pub fn register_loader_info(&mut self, loader_info: object::LoaderInfoObject<'gc>) {
+        self.loader_infos
+            .push(object::LoaderInfoObjectWeak(Gc::downgrade(loader_info.0)));
+    }
+
+    /// AQW build: inserts the movies (as `Arc::as_ptr` addresses) whose `LoaderInfo` or code is
+    /// still reachable. Only valid during finalization.
+    pub fn movie_anchors(
+        &self,
+        fc: &gc_arena::Finalization<'gc>,
+        anchored: &mut fnv::FnvHashSet<usize>,
+    ) {
+        for weak in &self.loader_infos {
+            if !weak.0.is_dead(fc)
+                && let Some(loader_info) = weak.0.upgrade(fc)
+            {
+                let loader_info = object::LoaderInfoObject(loader_info);
+                anchored.insert(crate::library::Library::movie_addr(loader_info.loader_stream().movie()));
+            }
+        }
+        for anchor in &self.code_anchors {
+            if !anchor.is_dead(fc) {
+                anchored.insert(anchor.movie_addr());
+            }
+        }
+    }
+
+    /// AQW build: forgets anchors that are about to be collected.
+    pub fn prune_movie_anchors(&mut self, fc: &gc_arena::Finalization<'gc>) {
+        self.loader_infos.retain(|w| !w.0.is_dead(fc));
+        self.code_anchors.retain(|a| !a.is_dead(fc));
+    }
+
+    /// Check live weak-keyed dictionaries after marking. Reviving a value
+    /// requires another marking round before any entries can be removed.
+    pub fn finalize_weak_dictionaries(
+        &self,
+        fc: &gc_arena::Finalization<'gc>,
+        allow_remove: bool,
+    ) -> bool {
+        let live = || {
+            self.weak_dictionaries
+                .iter()
+                .filter(|d| !d.0.is_dead(fc))
+                .filter_map(|d| d.0.upgrade(fc).map(object::DictionaryObject))
+        };
+        let mut revived = false;
+        for dictionary in live() {
+            revived |= dictionary.finalize_weak_keys(fc, false);
+        }
+        if !revived && allow_remove {
+            for dictionary in live() {
+                dictionary.finalize_weak_keys(fc, true);
+            }
+        }
+        revived
+    }
+
+    /// Each broadcast event has its own list. Ignore non-broadcast events
+    /// and duplicate registrations for the same object and event.
     pub fn register_broadcast_listener(
         context: &mut UpdateContext<'gc>,
         object: Object<'gc>,
         event_name: AvmString<'gc>,
     ) {
-        if !BROADCAST_WHITELIST.iter().any(|x| *x == &event_name) {
+        let Some(slot) = BROADCAST_WHITELIST.iter().position(|x| *x == &event_name) else {
             return;
-        }
+        };
 
-        let bucket = context.avm2.broadcast_list.entry(event_name).or_default();
+        let bucket = &mut context.avm2.broadcast_list[slot];
 
         for entry in bucket.iter() {
             // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
@@ -417,59 +589,48 @@ impl<'gc> Avm2<'gc> {
         }
     }
 
-    /// Dispatch an event on all objects in the current execution list.
-    ///
-    /// `on_type` specifies a class or interface constructor whose instances,
-    /// implementers, and/or subclasses define the set of objects that will
-    /// receive the event. You can broadcast to just display objects, or
-    /// specific interfaces, and so on.
-    ///
-    /// Attempts to broadcast a non-broadcast event will do nothing. To add a
-    /// new broadcast type, you must add it to the `BROADCAST_WHITELIST` first.
-    ///
-    /// Attempts to broadcast a non-event object will panic.
-    pub fn broadcast_event(
-        context: &mut UpdateContext<'gc>,
-        event: EventObject<'gc>,
-        on_type: ClassObject<'gc>,
-    ) {
-        let event_name = event.event().event_type();
+    fn new_broadcast_event(context: &mut UpdateContext<'gc>, slot: usize) -> EventObject<'gc> {
+        let mc = context.gc();
+        let name = *context.avm2.broadcast_names[slot]
+            .get_or_insert_with(|| AvmString::new_ascii_static(mc, BROADCAST_WHITELIST[slot]));
+        EventObject::bare_event_with_name(context, name, false, false)
+    }
 
-        if !BROADCAST_WHITELIST.iter().any(|x| *x == &event_name) {
+    /// Broadcast a built-in event to DisplayObjects. Nested timeline jumps
+    /// can do this dozens of times per frame, often with no listeners.
+    pub fn broadcast_display_event(context: &mut UpdateContext<'gc>, name: &'static str) {
+        let Some(slot) = BROADCAST_WHITELIST.iter().position(|x| *x == name.as_bytes()) else {
+            return;
+        };
+        let len = context.avm2.broadcast_list[slot].len();
+        if len == 0 {
             return;
         }
+        let event = Self::new_broadcast_event(context, slot);
+        let on_type = context.avm2.classes().display_object;
+        let mut prune = false;
 
-        let el_length = context
-            .avm2
-            .broadcast_list
-            .entry(event_name)
-            .or_default()
-            .len();
-
-        for i in 0..el_length {
-            let object = context
-                .avm2
-                .broadcast_list
-                .get(&event_name)
-                .unwrap()
-                .get(i)
-                .copied();
-
-            if let Some(object) = object.and_then(|obj| obj.upgrade(context.gc()))
-                && object.is_of_type(on_type.inner_class_definition())
-            {
+        // Snapshot the length only. Nested broadcasts can remove dead entries
+        // and callbacks can append listeners. Always re-read the current slot.
+        for i in 0..len {
+            let Some(weak) = context.avm2.broadcast_list[slot].get(i).copied() else {
+                break;
+            };
+            let Some(object) = weak.upgrade(context.gc()) else {
+                prune = true;
+                continue;
+            };
+            if object.is_of_type(on_type.inner_class_definition()) {
                 let mut activation = Activation::from_nothing(context);
-
                 events::broadcast_event(&mut activation, object, event);
             }
         }
-        // Once we're done iterating, remove dead weak references from the list.
-        context
-            .avm2
-            .broadcast_list
-            .entry(event_name)
-            .or_default()
-            .retain(|x| x.upgrade(context.gc_context).is_some());
+
+        // GC runs outside the mutation. With no dead entries in the original
+        // list, a second pass would only upgrade the same references again.
+        if prune {
+            context.avm2.broadcast_list[slot].retain(|x| x.upgrade(context.gc_context).is_some());
+        }
     }
 
     pub fn lookup_class_for_character(
@@ -497,6 +658,7 @@ impl<'gc> Avm2<'gc> {
                 character,
                 Character::EditText(_)
                     | Character::Graphic(_)
+                    | Character::Sprite(_)
                     | Character::MovieClip(_)
                     | Character::Avm2Button(_)
             ) {
@@ -555,6 +717,11 @@ impl<'gc> Avm2<'gc> {
 
         let num_scripts = abc.scripts.len();
         let tunit = TranslationUnit::from_abc(abc, domain, name, movie, activation.gc());
+        activation
+            .context
+            .avm2
+            .code_anchors
+            .push(crate::library::MovieAnchor::new(tunit.downgrade_erased(), tunit.movie()));
         tunit.load_classes(&mut activation)?;
         for i in 0..num_scripts {
             tunit.load_script(i as u32, &mut activation)?;

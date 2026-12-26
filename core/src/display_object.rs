@@ -21,7 +21,7 @@ use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
@@ -32,15 +32,21 @@ mod avm2_button;
 mod bitmap;
 mod container;
 mod edit_text;
-mod graphic;
+pub(crate) mod graphic;
 mod interactive;
+pub mod interp;
+pub mod replay;
 mod loader_display;
 mod morph_shape;
 mod movie_clip;
+mod scroll_window;
+pub mod pick_notes;
+pub mod self_check;
 mod stage;
 mod text;
 mod text_line;
 mod video;
+pub(crate) mod visible_part;
 
 use crate::avm1::Activation;
 use crate::display_object::bitmap::BitmapWeak;
@@ -54,11 +60,13 @@ pub use bitmap::{Bitmap, BitmapClass};
 #[allow(unused)]
 pub use edit_text::LayoutDebugBoxesFlag;
 pub use edit_text::{AutoSizeMode, EditText, TextSelection};
-pub use graphic::Graphic;
+pub use graphic::{Graphic, GraphicSymbol};
 pub use interactive::{Avm2MousePick, InteractiveObject, TInteractiveObject};
 pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
-pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
+pub use movie_clip::{
+    GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, SpriteSymbol, StopOrPlay,
+};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;
@@ -112,6 +120,34 @@ pub struct BitmapCache {
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
+
+    /// AQW build: sub-pixel phase (twips, 0..20) of the cache's top-left corner relative to the
+    /// object's origin, fixed when first drawn (see `stabilize_cache_bounds`).
+    aqw_phase: Option<(i32, i32)>,
+
+    /// AQW build: the SWF frame the contents last changed in. With frame interpolation the
+    /// contents move between frames, so the cache is redrawn on every draw of that frame.
+    aqw_changed_frame: u64,
+
+    /// AQW build: the SWF frame of the last draw of a picture that is in between two frames,
+    /// 0 if the last draw wasn't one: its filters, or something in its contents (a transform,
+    /// filters, a tween's ratio, those of the cached objects in them included), were drawn
+    /// blended part of the way from the previous frame's (see `interp::note_blend`). In that
+    /// frame its contents move: it's drawn in every picture. In a later frame it's drawn once
+    /// more, where they've got to: the frame's last picture isn't at the end of the way (at
+    /// 0.8 of it, the contents rested a fifth of their last step short), and a change made
+    /// after it is first drawn, blended, in the next frame's pictures (after a timer moved a
+    /// child at the end of a frame, the picture kept it a whole step short).
+    aqw_moved_frame: u64,
+
+    /// AQW build: what the picture was drawn from, for `RUFFLE_CACHE_VERIFY` (see
+    /// `self_check`; empty without it).
+    aqw_verify: self_check::Slot,
+
+    /// AQW build: the part of the object `bitmap` is a picture of (`None`: all of it), and what
+    /// is known of its last redraws (see `visible_part`).
+    aqw_part: Option<visible_part::Part>,
+    aqw_redraws: visible_part::History,
 }
 
 impl BitmapCache {
@@ -121,6 +157,7 @@ impl BitmapCache {
         // Setting the old transform to something invalid is a cheap way of making it invalid,
         // without reserving an extra field for.
         self.matrix_a = f32::NAN;
+        self.aqw_changed_frame = interp::frame();
     }
 
     fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
@@ -133,7 +170,8 @@ impl BitmapCache {
             || self.bitmap.is_none()
     }
 
-    /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
+    /// Clear dirtiness and resize as needed. A cache is fresh only when
+    /// its draw will use a different handle, not on an ordinary redraw.
     #[expect(clippy::too_many_arguments)]
     fn update(
         &mut self,
@@ -144,8 +182,8 @@ impl BitmapCache {
         actual_width: u32,
         actual_height: u32,
         draw_offset: Point<i32>,
-        swf_version: u8,
-    ) {
+        acceptable_size: bool,
+    ) -> bool {
         self.matrix_a = matrix.a;
         self.matrix_b = matrix.b;
         self.matrix_c = matrix.c;
@@ -153,33 +191,36 @@ impl BitmapCache {
         self.source_width = source_width;
         self.source_height = source_height;
         self.draw_offset = draw_offset;
-        if let Some(current) = &mut self.bitmap
+        if acceptable_size
+            && let Some(current) = &mut self.bitmap
             && current.width == actual_width
             && current.height == actual_height
         {
-            return; // No need to resize it
+            return false;
         }
-        let acceptable_size = if swf_version > 9 {
-            let total = actual_width * actual_height;
-            actual_width < 8191 && actual_height < 8191 && total < 16777215
-        } else {
-            actual_width < 2880 && actual_height < 2880
-        };
 
         if renderer.is_offscreen_supported()
             && let Some(actual_width) = NonZero::new(actual_width)
             && let Some(actual_height) = NonZero::new(actual_height)
             && acceptable_size
+            && let Ok(handle) = renderer.create_empty_texture(actual_width, actual_height)
         {
-            let handle = renderer.create_empty_texture(actual_width, actual_height);
-            self.bitmap = handle.ok().map(|handle| BitmapInfo {
+            return self.install(BitmapInfo {
                 width: actual_width.get(),
                 height: actual_height.get(),
                 handle,
             });
-        } else {
-            self.bitmap = None;
         }
+        self.bitmap = None;
+        false
+    }
+
+    fn install(&mut self, bitmap: BitmapInfo) -> bool {
+        // Compare while the old handle is still alive, without cloning it
+        // on every frame of a pulsing filter.
+        let fresh = self.bitmap.as_ref().is_none_or(|old| old.handle != bitmap.handle);
+        self.bitmap = Some(bitmap);
+        fresh
     }
 
     /// Explicitly clears the cached value and drops any resources.
@@ -193,6 +234,552 @@ impl BitmapCache {
         self.bitmap.clone()
     }
 }
+
+#[test]
+fn cached_bitmap_freshness_follows_handle_identity() {
+    use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl};
+
+    #[derive(Debug)]
+    struct Texture;
+    impl BitmapHandleImpl for Texture {}
+
+    let new_bitmap = || BitmapInfo {
+        width: 16,
+        height: 12,
+        handle: BitmapHandle(std::sync::Arc::new(Texture)),
+    };
+    let mut cache = BitmapCache::default();
+    let original = new_bitmap();
+    assert!(cache.install(original.clone()));
+    assert!(!cache.install(original));
+    assert!(cache.install(new_bitmap()));
+    cache.clear();
+    assert!(cache.install(new_bitmap()));
+}
+
+/// Flash's largest cacheAsBitmap / filter picture: 8191 pixels a side and 16,777,215 pixels in
+/// all from SWF 10 on (Flash Player 10), 2880 a side before. (Sizes in screen pixels.)
+fn cache_size_acceptable(width: u32, height: u32, swf_version: u8) -> bool {
+    if swf_version > 9 {
+        let total = u64::from(width) * u64::from(height);
+        width < 8191 && height < 8191 && total < 16777215
+    } else {
+        width < 2880 && height < 2880
+    }
+}
+
+/// AQW build: filters inside a draw into a bitmap (`BitmapData.draw`).
+///
+/// Flash draws the drawn object and the objects inside it with their filters (the drawn
+/// object's matrix and blend mode are left out, its filters are not: Ruffle's own test
+/// `avm2/bitmapdata_draw_filters` has Flash's picture). Ruffle walks such a draw with
+/// `use_bitmap_cache` off, and so without any filter. AQW takes such a picture of every wide
+/// part of a room's backdrop (`World.rebuildMapBMP`) unless the game's "Smooth Background"
+/// option is on: curtains that a color matrix turns red were blue, rooms had no shade
+/// (reported against 2.0.2 and 2.0.3; first taken for Flash's size limit).
+///
+/// With `RUFFLE_SNAPSHOT_FILTERS` (Mugetsu sets it when AQW is played; its `no-snapshot-filters`
+/// file turns it off), an object with filters met in such a walk is drawn into a texture of
+/// its own, which is given the filters and drawn in its place: what the stage does with a
+/// cached object, but for this draw only. Nothing is kept, and the objects' cached pictures
+/// on the stage aren't touched. The textures' draws are listed here in the order they have
+/// to be carried out (an object inside a filtered one first); `bitmap::operations::draw`
+/// carries them out before the bitmap's own.
+pub mod snapshot_filters {
+    use ruffle_render::bitmap::BitmapHandle;
+    use ruffle_render::commands::CommandList;
+    use ruffle_render::filters::Filter;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A filtered object's own picture: `commands` drawn into `handle`, then `filters`.
+    pub struct Entry {
+        pub handle: BitmapHandle,
+        pub width: u32,
+        pub height: u32,
+        pub commands: CommandList,
+        pub filters: Vec<Filter>,
+    }
+
+    thread_local! {
+        /// In such a walk: how much larger than the movie's pixels the bitmap's are (1, or a
+        /// sharp copy's scale). Filters are scaled by it, as by the stage's view matrix on
+        /// the stage.
+        static WALK: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+        static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+
+    static WALKS: AtomicU64 = AtomicU64::new(0);
+    static OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUFFLE_SNAPSHOT_FILTERS").is_some())
+    }
+
+    /// Before a display object is walked for a draw into a bitmap. `end` must follow.
+    pub fn begin(scale: (f32, f32)) {
+        if enabled() {
+            WALK.set(Some(scale));
+        }
+    }
+
+    /// After the walk: the pictures to draw first, in this order.
+    pub fn end() -> Vec<Entry> {
+        if WALK.take().is_none() {
+            return Vec::new();
+        }
+        let entries = ENTRIES.take();
+        if !entries.is_empty() {
+            WALKS.fetch_add(1, Ordering::Relaxed);
+            OBJECTS.fetch_add(entries.len() as u64, Ordering::Relaxed);
+        }
+        entries
+    }
+
+    /// The scale of filters, if this is such a walk.
+    pub(super) fn scale() -> Option<(f32, f32)> {
+        WALK.get()
+    }
+
+    pub(super) fn push(entry: Entry) {
+        ENTRIES.with_borrow_mut(|entries| entries.push(entry));
+    }
+
+    /// (Draws into bitmaps that had filtered objects inside, those objects), for the perf log.
+    pub fn counts() -> (u64, u64) {
+        (
+            WALKS.load(Ordering::Relaxed),
+            OBJECTS.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// AQW build, for tests (the exporter's `mugsweep --rasterize`): does to the movie on the
+/// stage what AQW's `World.rebuildMapBMP` and `rasterize` do to a room unless the game's
+/// "Smooth Background" option is on. Every child of the root that is a visible clip of 960
+/// px or more, with fewer than 15 frames, a name without "bmp", "cs" or "bounds" and no
+/// button directly inside, is drawn into a bitmap of the stage's size (`BitmapData.draw`,
+/// clipped to the stage), hidden, and the bitmap put right above it. (The game also skips
+/// clips with members named isSolid, isFloor, isWall, walk, btnSkip or noBmp: not looked for
+/// here.) Called again, it draws the same clips into the same bitmaps, 3 px to the
+/// right (so that it shows).
+/// Returns how many clips were drawn.
+pub fn aqw_test_rasterize<'gc>(context: &mut UpdateContext<'gc>) -> usize {
+    use crate::bitmap::bitmap_data::{BitmapData, IBitmapDrawable};
+    let Some(root) = context.stage.root_clip() else {
+        return 0;
+    };
+    let Some(mut container) = root.as_container() else {
+        return 0;
+    };
+    let (stage_width, stage_height) = context.stage.movie_size();
+    let children: Vec<DisplayObject<'gc>> = container.iter_render_list().collect();
+    let mut replaced = 0;
+    for child in children {
+        let Some(clip) = child.as_movie_clip() else {
+            continue;
+        };
+        let name = child
+            .name()
+            .map(|name| name.to_string().to_lowercase())
+            .unwrap_or_default();
+        let has_button = child.as_container().is_some_and(|inside| {
+            inside
+                .iter_render_list()
+                .any(|part| part.as_avm2_button().is_some())
+        });
+        // The bitmap an earlier call put above it.
+        let index = container
+            .iter_render_list()
+            .position(|other| DisplayObject::ptr_eq(other, child))
+            .unwrap_or(0);
+        let earlier = container
+            .iter_render_list()
+            .nth(index + 1)
+            .filter(|_| !child.visible())
+            .and_then(|above| above.as_bitmap())
+            .map(|bitmap| bitmap.bitmap_data())
+            .filter(|data| data.width() == stage_width && data.height() == stage_height);
+        if (!child.visible() && earlier.is_none())
+            || child.width() < 960.0
+            || clip.header_frames() >= 15
+            || ["bmp", "cs", "bounds"].iter().any(|part| name.contains(part))
+            || has_button
+        {
+            continue;
+        }
+        let Some(origin) = child.global_to_local(Point::ZERO) else {
+            continue;
+        };
+        let own = child.base().matrix();
+        let matrix = Matrix {
+            a: own.a,
+            b: 0.0,
+            c: 0.0,
+            d: own.d,
+            tx: Twips::from_pixels(
+                -origin.x.to_pixels() * f64::from(own.a) + if earlier.is_some() { 3.0 } else { 0.0 },
+            ),
+            ty: Twips::from_pixels(-origin.y.to_pixels() * f64::from(own.d)),
+        };
+        let transform = Transform {
+            matrix,
+            color_transform: child.base().color_transform(),
+            ..Default::default()
+        };
+        let clip_rect = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(f64::from(stage_width)),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(f64::from(stage_height)),
+        };
+        let bitmap_data = earlier.unwrap_or_else(|| {
+            BitmapData::new(context.gc(), stage_width, stage_height, true, 0x999999)
+        });
+        let quality = context.stage.quality();
+        if crate::bitmap::operations::draw(
+            context,
+            bitmap_data,
+            IBitmapDrawable::DisplayObject(child),
+            transform,
+            false,
+            swf::BlendMode::Normal,
+            Some(clip_rect),
+            quality,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        replaced += 1;
+        if earlier.is_some() {
+            continue;
+        }
+        let bitmap = bitmap::Bitmap::new_with_bitmap_data(
+            context.gc(),
+            0,
+            bitmap_data,
+            false,
+            child.movie(),
+        );
+        container.insert_at_index(context, bitmap.into(), index + 1);
+        child.set_visible(context, false);
+    }
+    replaced
+}
+
+/// AQW build, for tests (the exporter's `mugsweep --snapshot`): draws the movie on the stage
+/// into a bitmap of the stage's size (`BitmapData.drawWithQuality`, best quality) and shows
+/// that instead of it. Whether it could.
+pub fn aqw_test_snapshot<'gc>(context: &mut UpdateContext<'gc>) -> bool {
+    use crate::bitmap::bitmap_data::{BitmapData, IBitmapDrawable};
+    let Some(root) = context.stage.root_clip() else {
+        return false;
+    };
+    let Some(mut container) = root.as_container() else {
+        return false;
+    };
+    let (width, height) = context.stage.movie_size();
+    let bitmap_data = BitmapData::new(context.gc(), width, height, true, 0);
+    let source = IBitmapDrawable::DisplayObject(root);
+    let quality = ruffle_render::quality::StageQuality::Best;
+    let transform = Transform::default();
+    let blend = swf::BlendMode::Normal;
+    let drawn = crate::bitmap::operations::draw(
+        context, bitmap_data, source, transform, false, blend, None, quality,
+    );
+    if drawn.is_err() {
+        return false;
+    }
+    let children: Vec<DisplayObject<'gc>> = container.iter_render_list().collect();
+    for child in &children {
+        child.set_visible(context, false);
+    }
+    let bitmap =
+        bitmap::Bitmap::new_with_bitmap_data(context.gc(), 0, bitmap_data, false, root.movie());
+    container.insert_at_index(context, bitmap.into(), children.len());
+    true
+}
+
+/// AQW build, for tests (the exporter's `mugsweep --scroll`): moves the biggest list on the
+/// stage (the clip with the most children) by `y` pixels, as a script does, behind a window
+/// that is as wide as the stage and ends 50 px from its top and bottom. How many rows it has.
+pub fn aqw_test_scroll<'gc>(context: &mut UpdateContext<'gc>, y: f64) -> usize {
+    fn biggest<'gc>(of: DisplayObject<'gc>) -> (usize, Option<DisplayObject<'gc>>) {
+        let Some(container) = of.as_container() else {
+            return (0, None);
+        };
+        let rows = container.iter_render_list().count();
+        container
+            .iter_render_list()
+            .map(biggest)
+            .fold((rows, Some(of)), |best, it| if it.0 > best.0 { it } else { best })
+    }
+    let (rows, Some(list)) = biggest(context.stage.into()) else {
+        return 0;
+    };
+    let Some(parent) = list.parent().filter(|parent| parent.as_stage().is_none()) else {
+        return 0;
+    };
+    let (width, height) = context.stage.movie_size();
+    parent.set_y(Twips::from_pixels(50.0));
+    parent.set_next_scroll_rect(Rectangle {
+        x_min: Twips::ZERO,
+        x_max: Twips::from_pixels(f64::from(width)),
+        y_min: Twips::ZERO,
+        y_max: Twips::from_pixels(f64::from(height) - 100.0),
+    });
+    parent.set_has_scroll_rect(true);
+    list.set_y(list.y() + Twips::from_pixels(y));
+    rows
+}
+
+/// AQW build, for tests (the exporter's `mugsweep --load`): loads a movie as the game does
+/// (an AS3 `Loader` on the stage).
+pub fn aqw_test_load<'gc>(context: &mut UpdateContext<'gc>, bytes: Vec<u8>) -> bool {
+    use crate::avm2::object::ByteArrayObject;
+    use crate::avm2::{Activation, FunctionArgs, Value, bytearray::ByteArrayStorage};
+    use crate::string::AvmString;
+    let domain = context.avm2.stage_domain();
+    let mut activation = Activation::from_domain(context, domain);
+    let class = activation.avm2().classes().loader;
+    let Ok(loader) = class.construct(&mut activation, &[]) else {
+        return false;
+    };
+    let storage = ByteArrayStorage::from_vec(activation.context, bytes);
+    let bytes = ByteArrayObject::from_storage(activation.context, storage);
+    let load = AvmString::new_utf8(activation.gc(), "loadBytes");
+    let add = AvmString::new_utf8(activation.gc(), "addChild");
+    let Some(stage) = activation.context.stage.object2() else {
+        return false;
+    };
+    loader
+        .call_public_property(load, FunctionArgs::from_slice(&[bytes.into()]), &mut activation)
+        .and_then(|_| {
+            let args = [loader];
+            let args = FunctionArgs::from_slice(&args);
+            Value::from(stage).call_public_property(add, args, &mut activation)
+        })
+        .is_ok()
+}
+
+/// AQW build: `this`, met in a draw into a bitmap, drawn into a texture of its own for its
+/// filters (see `snapshot_filters`). `None`: it has none to draw, or its picture is too big
+/// for Flash's limits (it is then drawn without them, as on the stage).
+fn snapshot_cache_info<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    scale: (f32, f32),
+) -> Option<DrawCacheInfo> {
+    let mut filters: Vec<Filter> = this.filters().to_owned();
+    filters.retain(|f| !f.impotent());
+    if filters.is_empty() {
+        return None;
+    }
+    let base_transform = context.transform_stack.transform();
+    let view_matrix = Matrix::scale(scale.0, scale.1);
+    let bounds = this.render_bounds_with_transform(&base_transform.matrix, false, &view_matrix);
+    if !bounds.is_valid() {
+        return None;
+    }
+    let width = bounds.width().to_pixels().ceil().max(0.0);
+    let height = bounds.height().to_pixels().ceil().max(0.0);
+    if width > u16::MAX as f64 || height > u16::MAX as f64 {
+        return None;
+    }
+    let mut filter_rect = Rectangle {
+        x_min: Twips::ZERO,
+        x_max: Twips::from_pixels_i32(width as i32),
+        y_min: Twips::ZERO,
+        y_max: Twips::from_pixels_i32(height as i32),
+    };
+    for filter in &mut filters {
+        filter.scale(view_matrix.a, view_matrix.d);
+        filter_rect = filter.calculate_dest_rect(filter_rect);
+    }
+    let filter_rect = Rectangle {
+        x_min: filter_rect.x_min.to_pixels().floor() as i32,
+        x_max: filter_rect.x_max.to_pixels().ceil() as i32,
+        y_min: filter_rect.y_min.to_pixels().floor() as i32,
+        y_max: filter_rect.y_max.to_pixels().ceil() as i32,
+    };
+    let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
+    let texture_width = NonZero::new(filter_rect.width() as u32)?;
+    let texture_height = NonZero::new(filter_rect.height() as u32)?;
+    if !cache_size_acceptable(texture_width.get(), texture_height.get(), this.swf_version()) {
+        return None;
+    }
+    let handle = context
+        .renderer
+        .create_empty_texture(texture_width, texture_height)
+        .ok()?;
+    let bitmap = BitmapInfo {
+        width: texture_width.get(),
+        height: texture_height.get(),
+        handle,
+    };
+
+    // (As `render_base` draws a cached object's picture.)
+    let offset_x =
+        bounds.x_min - base_transform.matrix.tx + Twips::from_pixels_i32(draw_offset.x);
+    let offset_y =
+        bounds.y_min - base_transform.matrix.ty + Twips::from_pixels_i32(draw_offset.y);
+    let mut transform_stack = TransformStack::new();
+    transform_stack.push(&Transform {
+        color_transform: Default::default(),
+        matrix: Matrix {
+            tx: -offset_x,
+            ty: -offset_y,
+            ..base_transform.matrix
+        },
+        perspective_projection: base_transform.perspective_projection,
+        tz: Default::default(),
+    });
+    let mut offscreen_context = RenderContext {
+        layers: None,
+        recorder: None,
+        renderer: context.renderer,
+        commands: CommandList::new(),
+        cache_draws: context.cache_draws,
+        gc_context: context.gc_context,
+        library: context.library,
+        ui: context.ui,
+        transform_stack: &mut transform_stack,
+        is_offscreen: true,
+        use_bitmap_cache: false,
+        stage: context.stage,
+    };
+    this.render_self(&mut offscreen_context);
+    let commands = offscreen_context.commands;
+    snapshot_filters::push(snapshot_filters::Entry {
+        handle: bitmap.handle.clone(),
+        width: bitmap.width,
+        height: bitmap.height,
+        commands,
+        filters,
+    });
+    Some(DrawCacheInfo {
+        bitmap,
+        dirty: false,
+        fresh: false,
+        base_transform,
+        bounds,
+        draw_offset,
+        filters: Vec::new(),
+        scale: 1.0,
+        part: Point::new(0, 0),
+        snapshot: true,
+    })
+}
+
+thread_local! {
+    /// AQW build: the product of the reductions of the cached pictures being drawn into (see
+    /// `cache_reduction`): 1 outside them. Their contents are drawn this much smaller than on
+    /// screen, so the filters of cached objects inside them are scaled down by it too.
+    static CACHE_SCALE: Cell<f32> = const { Cell::new(1.0) };
+
+    /// AQW build: the size of the cached picture being drawn into (`None`: the window's; see
+    /// `visible_part`).
+    static CACHE_WINDOW: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+
+    // A clean cache hit doesn't send a filter list to the renderer. Keep
+    // only the empty allocation, never shaders, bitmaps or gradient stops.
+    static FILTER_SCRATCH: Cell<Vec<Filter>> = const { Cell::new(Vec::new()) };
+}
+
+fn copy_cache_filters(source: &[Filter]) -> Vec<Filter> {
+    if source.is_empty() || source.len() > 4 {
+        return source.to_vec();
+    }
+    let mut filters = FILTER_SCRATCH.take();
+    if filters.capacity() < source.len() {
+        return source.to_vec();
+    }
+    filters.extend_from_slice(source);
+    filters
+}
+
+fn recycle_cache_filters(mut filters: Vec<Filter>) {
+    if (1..=4).contains(&filters.capacity()) {
+        filters.clear();
+        FILTER_SCRATCH.set(filters);
+    }
+}
+
+#[test]
+fn replay_filter_scratch_is_empty_and_independent_of_nested_draws() {
+    let blur = Filter::BlurFilter(swf::BlurFilter {
+        blur_x: swf::Fixed16::from_f32(3.0),
+        blur_y: swf::Fixed16::from_f32(5.0),
+        flags: swf::BlurFilterFlags::from_passes(1),
+    });
+    let source = std::slice::from_ref(&blur);
+    let mut first = copy_cache_filters(source);
+    let address = first.as_ptr();
+    first[0].scale(2.0, 3.0);
+    recycle_cache_filters(first);
+    let outer = copy_cache_filters(source);
+    assert_eq!(outer.as_ptr(), address);
+    assert_eq!(outer.as_slice(), source);
+    let mut inner = copy_cache_filters(source);
+    inner[0].scale(3.0, 2.0);
+    recycle_cache_filters(inner);
+    assert_eq!(outer.as_slice(), source);
+    let spare = FILTER_SCRATCH.take();
+    assert!(spare.is_empty());
+    recycle_cache_filters(vec![blur; 5]);
+    assert_eq!(FILTER_SCRATCH.take().capacity(), 0);
+}
+
+/// AQW build: where the drawn part of an object's picture starts (see `visible_part`).
+fn part_offset(draw_offset: Point<i32>, part: Option<visible_part::Part>) -> Point<i32> {
+    let origin = visible_part::Part::origin(part);
+    Point::new(draw_offset.x + origin.x, draw_offset.y + origin.y)
+}
+
+/// AQW build: the matrix filters are scaled by (and filter growth is measured with): the
+/// stage's view matrix, times the reduction of the cached pictures being drawn into.
+fn filter_view_matrix(stage_matrix: Matrix) -> Matrix {
+    let scale = CACHE_SCALE.with(Cell::get);
+    if scale == 1.0 {
+        return stage_matrix;
+    }
+    Matrix {
+        a: stage_matrix.a * scale,
+        b: stage_matrix.b * scale,
+        c: stage_matrix.c * scale,
+        d: stage_matrix.d * scale,
+        ..stage_matrix
+    }
+}
+
+/// AQW build: whether a cached object too big for Flash's limits on a screen bigger than
+/// `REFERENCE_VIEW_SCALE` is drawn smaller instead of without its cache and filters (see
+/// `cache_reduction`). On with `RUFFLE_CACHE_REDUCTION` (Mugetsu sets it when AQW is played;
+/// the file `no-cache-reduction` next to its exe leaves it out).
+fn cache_reduction_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_CACHE_REDUCTION").is_some())
+}
+
+/// AQW build: the stage scale up to which Flash's limits are followed as they are: what AQW's
+/// 960x550 stage is drawn at on a 1920x1080 screen. Up to this size an object too big for the
+/// limits is drawn without its filters, as Flash draws it and as players know the room. Only on
+/// a bigger screen, and only an object that still has its filters at this size, is drawn
+/// smaller to keep them (see `cache_reduction`): a room then looks on a 1440p or 4K screen as it
+/// does on a 1080p one.
+///
+/// Mugetsu 2.0.2 had no such reference: it kept the filters of every object that could be
+/// drawn smaller, at any window size. /ultraalteon got a dark layer and /ultradrakath a black
+/// ground in windows that had never shown them (those shades are 8 million stage pixels and
+/// more: they fit Flash's limits at 960x550 only, and are gone from a stage scale of about
+/// 1.4 on).
+const REFERENCE_VIEW_SCALE: f32 = 2.0;
+
+/// AQW build: the smallest reduction used. A picture that would have to be drawn smaller than
+/// this is skipped as Flash does (such bounds are usually broken, not a real object).
+const MIN_CACHE_SCALE: f32 = 0.25;
 
 #[derive(Clone)]
 pub struct RenderOptions {
@@ -270,8 +857,10 @@ pub struct DisplayObjectBase<'gc> {
     // (Split into several fields for easier access)
     matrix: Cell<Matrix>,
     color_transform: Cell<ColorTransform>,
-    perspective_projection: Cell<Option<PerspectiveProjection>>,
-    tz: Cell<f64>,
+    // A typical flat sprite has none of these properties. Clones must have
+    // their own cells, so copy the box (when present) along with the base.
+    #[collect(require_static)]
+    extra: OnceCell<Box<DisplayExtras>>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
@@ -280,9 +869,6 @@ pub struct DisplayObjectBase<'gc> {
     scale_x: Cell<Percent>,
     scale_y: Cell<Percent>,
     skew: Cell<f64>,
-
-    /// The sound transform of sounds playing via this display object.
-    sound_transform: Cell<SoundTransform>,
 
     /// The display object that we are being masked by.
     masker: Lock<Option<DisplayObject<'gc>>>,
@@ -307,16 +893,32 @@ pub struct DisplayObjectBase<'gc> {
     /// Bit flags for various display object properties.
     flags: Cell<DisplayObjectFlags>,
 
-    /// The 'internal' scroll rect used for rendering and methods like 'localToGlobal'.
-    /// This is updated from 'pre_render'
+    /// AQW build: see `settle`.
+    #[collect(require_static)]
+    settled: settle::SettledMark,
+
+    /// AQW build: the previous frame's transform, for frame interpolation (see `interp`).
+    #[collect(require_static)]
+    interp: interp::Tracker,
+
+    /// AQW build: for lean render (see `replay::lean_render`).
+    #[collect(require_static)]
+    render_note: replay::Note,
+}
+
+/// Rare, non-GC display properties. Reads of an unset value must stay
+/// allocation-free, including during rendering and hit testing.
+#[derive(Clone, Default)]
+struct DisplayExtras {
+    perspective_projection: Cell<Option<PerspectiveProjection>>,
+    tz: Cell<f64>,
+    sound_transform: Cell<SoundTransform>,
+    /// Committed at pre_render, used for rendering and localToGlobal.
     scroll_rect: Cell<Option<Rectangle<Twips>>>,
-
-    /// The 'next' scroll rect, which we will copy to 'scroll_rect' from 'pre_render'.
-    /// This is used by the ActionScript 'DisplayObject.scrollRect' getter, which sees
-    /// changes immediately (without needing wait for a render)
+    /// Immediately visible to the ActionScript scrollRect getter.
     next_scroll_rect: Cell<Rectangle<Twips>>,
-
-    /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
+    /// AQW build: for frame interpolation.
+    window: scroll_window::Window,
     scaling_grid: Cell<Rectangle<Twips>>,
 }
 
@@ -328,7 +930,9 @@ struct DisplayObjectBaseMut {
 
     /// If this Display Object should cacheAsBitmap - and if so, the cache itself.
     /// None means not cached, Some means cached.
-    cache: Option<BitmapCache>,
+    // Most objects never use cacheAsBitmap or filters. Allocate the cache only
+    // when recheck_cache_as_bitmap enables it, keeping the common case small.
+    cache: Option<Box<BitmapCache>>,
 }
 
 impl Default for DisplayObjectBase<'_> {
@@ -347,8 +951,7 @@ impl Default for DisplayObjectBase<'_> {
             clip_depth: Default::default(),
             matrix: Default::default(),
             color_transform: Default::default(),
-            perspective_projection: Default::default(),
-            tz: Cell::new(0.0),
+            extra: OnceCell::new(),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
@@ -356,23 +959,27 @@ impl Default for DisplayObjectBase<'_> {
             masker: Lock::new(None),
             maskee: Lock::new(None),
             meta_data: Lock::new(None),
-            sound_transform: Default::default(),
             blend_mode: Default::default(),
             opaque_background: Default::default(),
             flags: Cell::new(DisplayObjectFlags::VISIBLE),
-            scroll_rect: Cell::new(None),
-            next_scroll_rect: Default::default(),
-            scaling_grid: Default::default(),
+            settled: Default::default(),
+            interp: Default::default(),
+            render_note: Default::default(),
         }
     }
 }
 
 impl<'gc> DisplayObjectBase<'gc> {
+    fn ensure_extras(&self) -> &DisplayExtras {
+        self.extra.get_or_init(Box::default)
+    }
+
     fn contains_flag(&self, flag: DisplayObjectFlags) -> bool {
         self.flags.get().contains(flag)
     }
 
     fn set_flag(&self, flag: DisplayObjectFlags, value: bool) {
+        replay::changed();
         let mut flags = self.flags.get();
         flags.set(flag, value);
         self.flags.set(flags);
@@ -389,6 +996,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_depth(&self, depth: Depth) {
+        replay::changed();
+        replay::mark_dirty(self);
         self.depth.set(depth);
     }
 
@@ -408,8 +1017,8 @@ impl<'gc> DisplayObjectBase<'gc> {
                 Matrix::IDENTITY
             },
             color_transform: self.color_transform.get(),
-            perspective_projection: self.perspective_projection.get(),
-            tz: self.tz.get(),
+            perspective_projection: self.perspective_projection(),
+            tz: self.z(),
         }
     }
 
@@ -417,9 +1026,24 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.matrix.get()
     }
 
+    pub(crate) fn interp_tracker(&self) -> &interp::Tracker {
+        &self.interp
+    }
+
     pub fn set_matrix(&self, matrix: Matrix) {
+        replay::changed();
+        replay::mark_moved(self);
         self.matrix.set(matrix);
         self.set_scale_rotation_cached(false);
+        self.pick_moved();
+    }
+
+    /// AQW build: this object moved inside its parent (see `pick_notes`: the parent's note
+    /// and those above it no longer hold; this object's own note is in its own space).
+    fn pick_moved(&self) {
+        if let Some(parent) = self.parent.get() {
+            pick_notes::mark_from(Some(parent));
+        }
     }
 
     pub fn color_transform(&self) -> ColorTransform {
@@ -427,56 +1051,79 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn set_color_transform(&self, color_transform: ColorTransform) {
+        replay::changed();
+        replay::mark_moved(self);
         self.color_transform.set(color_transform);
     }
 
     pub fn perspective_projection(&self) -> Option<PerspectiveProjection> {
-        self.perspective_projection.get()
+        self.extra.get().and_then(|e| e.perspective_projection.get())
     }
 
     pub fn set_perspective_projection(
         &self,
         perspective_projection: Option<PerspectiveProjection>,
     ) -> bool {
-        let old = self.perspective_projection.replace(perspective_projection);
-        perspective_projection != old
+        replay::changed();
+        replay::mark_dirty(self);
+        if perspective_projection.is_none() && self.extra.get().is_none() {
+            return false;
+        }
+        self.ensure_extras().perspective_projection.replace(perspective_projection)
+            != perspective_projection
     }
 
     fn x(&self) -> Twips {
         self.matrix.get().tx
     }
 
+    #[inline]
     fn set_x(&self, x: Twips) -> bool {
+        self.set_transformed_by_script(true);
         let mut matrix = self.matrix.get();
-        let changed = matrix.tx != x;
+        if matrix.tx == x {
+            return false;
+        }
+        replay::changed();
+        replay::mark_moved(self);
         matrix.tx = x;
         self.matrix.set(matrix);
-        self.set_transformed_by_script(true);
-        changed
+        self.pick_moved();
+        true
     }
 
     fn y(&self) -> Twips {
         self.matrix.get().ty
     }
 
+    #[inline]
     fn set_y(&self, y: Twips) -> bool {
+        self.set_transformed_by_script(true);
         let mut matrix = self.matrix.get();
-        let changed = matrix.ty != y;
+        if matrix.ty == y {
+            return false;
+        }
+        replay::changed();
+        replay::mark_moved(self);
         matrix.ty = y;
         self.matrix.set(matrix);
-        self.set_transformed_by_script(true);
-        changed
+        self.pick_moved();
+        true
     }
 
     fn z(&self) -> f64 {
-        self.tz.get()
+        self.extra.get().map_or(0.0, |e| e.tz.get())
     }
 
     fn set_z(&self, tz: f64) -> bool {
-        let changed = self.tz.get() != tz;
         self.set_transformed_by_script(true);
-        self.tz.set(tz);
-        changed
+        // A script can read back the sign of zero. Keep treating NaN as a change.
+        if !tz.is_nan() && self.z().to_bits() == tz.to_bits() {
+            return false;
+        }
+        replay::changed();
+        replay::mark_dirty(self);
+        self.ensure_extras().tz.replace(tz) != tz
     }
 
     /// Caches the scale and rotation factors for this display object, if necessary.
@@ -521,6 +1168,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_rotation(&self, degrees: Degrees) -> bool {
+        replay::changed();
+        replay::mark_moved(self);
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
         let changed = self.rotation.get() != degrees;
@@ -552,6 +1201,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
         self.matrix.set(matrix);
+        self.pick_moved();
 
         changed
     }
@@ -562,6 +1212,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_scale_x(&self, mut value: Percent) -> bool {
+        replay::changed();
+        replay::mark_moved(self);
         let changed = self.scale_x.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -587,6 +1239,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.a = (cos * value.unit()) as f32;
         matrix.b = (sin * value.unit()) as f32;
         self.matrix.set(matrix);
+        self.pick_moved();
 
         changed
     }
@@ -597,6 +1250,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_scale_y(&self, mut value: Percent) -> bool {
+        replay::changed();
+        replay::mark_moved(self);
         let changed = self.scale_y.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -623,6 +1278,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = (-sin * value.unit()) as f32;
         matrix.d = (cos * value.unit()) as f32;
         self.matrix.set(matrix);
+        self.pick_moved();
 
         changed
     }
@@ -642,8 +1298,17 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn set_filters(&self, filters: Box<[Filter]>) -> bool {
         let mut write = self.cell.borrow_mut();
         let changed = filters != write.filters;
+        // Preserve the exact value seen by getters even when equal (e.g.
+        // signed zero). Shader and displacement inputs may be mutable.
         write.filters = filters;
+        if !changed && !write.filters.iter().any(|filter| {
+            matches!(filter, Filter::ShaderFilter(_) | Filter::DisplacementMapFilter(_))
+        }) {
+            return false;
+        }
         drop(write);
+        replay::changed();
+        replay::mark_dirty(self);
         if changed {
             self.recheck_cache_as_bitmap();
         }
@@ -654,14 +1319,19 @@ impl<'gc> DisplayObjectBase<'gc> {
         f64::from(self.color_transform().a_multiply)
     }
 
+    #[inline]
     fn set_alpha(&self, value: f64) -> bool {
         self.set_transformed_by_script(true);
         let value = Fixed8::from_f64(value);
         let mut tf = self.color_transform.get();
-        let changed = tf.a_multiply != value;
+        if tf.a_multiply == value {
+            return false;
+        }
+        replay::changed();
+        replay::mark_moved(self);
         tf.a_multiply = value;
         self.color_transform.set(tf);
-        changed
+        true
     }
 
     fn clip_depth(&self) -> Depth {
@@ -669,6 +1339,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_clip_depth(&self, depth: Depth) {
+        replay::changed();
+        replay::mark_dirty(self);
         self.clip_depth.set(depth);
     }
 
@@ -679,6 +1351,16 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
+        replay::changed();
+        // AQW build: the branch it leaves and the one it joins change (see `pick_notes`).
+        pick_notes::mark_from(this.parent.get());
+        pick_notes::mark_from(parent);
+        // (And for lean render: itself, the ancestors it had and those it gets.)
+        replay::mark_dirty(this);
+        replay::mark_dirty_from(parent);
+        if parent.is_none() {
+            replay::hidden();
+        }
         unlock!(this, Self, parent).set(parent)
     }
 
@@ -703,6 +1385,10 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_avm1_pending_removal(&self, value: bool) {
+        if value {
+            // AQW build: from now on there may be something for `Avm1::remove_pending`.
+            settle::note_pending_removal();
+        }
         self.set_flag(DisplayObjectFlags::AVM1_PENDING_REMOVAL, value);
     }
 
@@ -720,21 +1406,31 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn sound_transform(&self) -> SoundTransform {
-        self.sound_transform.get()
+        self.extra.get().map(|e| e.sound_transform.get()).unwrap_or_default()
     }
 
     pub fn set_sound_transform(&self, sound_transform: SoundTransform) {
-        self.sound_transform.set(sound_transform);
+        if sound_transform != SoundTransform::default() || self.extra.get().is_some() {
+            self.ensure_extras().sound_transform.set(sound_transform);
+        }
     }
 
     fn visible(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::VISIBLE)
     }
 
+    #[inline]
     fn set_visible(&self, value: bool) -> bool {
-        let changed = self.visible() != value;
+        // Focus handling still runs in TDisplayObject::set_visible.
+        if self.visible() == value {
+            return false;
+        }
+        replay::mark_dirty(self);
+        if !value {
+            replay::hidden();
+        }
         self.set_flag(DisplayObjectFlags::VISIBLE, value);
-        changed
+        true
     }
 
     fn blend_mode(&self) -> ExtendedBlendMode {
@@ -742,7 +1438,12 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_blend_mode(&self, value: ExtendedBlendMode) -> bool {
-        self.blend_mode.replace(value) != value
+        if self.blend_mode.replace(value) == value {
+            return false;
+        }
+        replay::changed();
+        replay::mark_dirty(self);
+        true
     }
 
     fn blend_shader(&self) -> Option<PixelBenderShaderHandle> {
@@ -750,6 +1451,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_blend_shader(&self, value: Option<PixelBenderShaderHandle>) {
+        replay::changed();
+        replay::mark_dirty(self);
         self.cell.borrow_mut().blend_shader = value;
     }
 
@@ -768,9 +1471,12 @@ impl<'gc> DisplayObjectBase<'gc> {
             color.a = 255;
             color
         });
-        let changed = self.opaque_background.get() != value;
-        self.opaque_background.set(value);
-        changed
+        if self.opaque_background.replace(value) == value {
+            return false;
+        }
+        replay::changed();
+        replay::mark_dirty(self);
+        true
     }
 
     fn is_root(&self) -> bool {
@@ -794,7 +1500,11 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_transformed_by_script(&self, value: bool) {
-        self.set_flag(DisplayObjectFlags::TRANSFORMED_BY_SCRIPT, value);
+        // This flag only affects future timeline placements. Keep the write
+        // even for equal x/y/alpha, without invalidating the current picture.
+        let mut flags = self.flags.get();
+        flags.set(DisplayObjectFlags::TRANSFORMED_BY_SCRIPT, value);
+        self.flags.set(flags);
     }
 
     fn placed_by_avm1_script(&self) -> bool {
@@ -834,11 +1544,13 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_bitmap_cached_preference(&self, value: bool) {
+        replay::changed();
+        replay::mark_dirty(self);
         self.set_flag(DisplayObjectFlags::CACHE_AS_BITMAP, value);
         self.recheck_cache_as_bitmap();
     }
 
-    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<BitmapCache>> {
+    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<Box<BitmapCache>>> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
@@ -848,6 +1560,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Any subsequent calls will return false, indicating that you do not need to invalidate the ancestors.
     /// This is reset during rendering.
     fn invalidate_cached_bitmap(&self) -> bool {
+        replay::changed();
+        replay::mark_invalidated(self);
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
@@ -885,6 +1599,12 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_has_scroll_rect(&self, value: bool) {
+        replay::changed();
+        replay::mark_dirty(self);
+        // AVM1 can enable the rectangle before supplying its coordinates.
+        if value {
+            self.ensure_extras();
+        }
         self.set_flag(DisplayObjectFlags::HAS_SCROLL_RECT, value);
     }
 
@@ -901,6 +1621,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_masker(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
+        replay::changed();
+        replay::mark_dirty(this);
         unlock!(this, Self, masker).set(node);
     }
 
@@ -909,6 +1631,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_maskee(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
+        replay::changed();
+        replay::mark_dirty(this);
         unlock!(this, Self, maskee).set(node);
     }
 
@@ -959,10 +1683,20 @@ impl BoundsMode {
 struct DrawCacheInfo {
     bitmap: BitmapInfo,
     dirty: bool,
+    /// AQW build: `bitmap` was made for this draw (see `deferred_shapes`).
+    fresh: bool,
+    /// (With a reduced picture, its matrix is the object's matrix times the reduction.)
     base_transform: Transform,
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+    /// AQW build: how much smaller than on screen the picture is drawn (1: the same size).
+    scale: f32,
+    /// AQW build: where the part `bitmap` shows starts (see `visible_part`).
+    part: Point<i32>,
+    /// AQW build: a picture made for one draw into a bitmap (see `snapshot_filters`): the
+    /// object's cache on the stage has nothing to do with it.
+    snapshot: bool,
 }
 
 pub fn render_base<'gc>(
@@ -970,13 +1704,87 @@ pub fn render_base<'gc>(
     context: &mut RenderContext<'_, 'gc>,
     options: RenderOptions,
 ) {
+    // AQW build: lean render (see `replay::lean_render`).
+    let lean = context.recorder.as_deref().is_some_and(|r| r.is_lean());
+
     if options.skip_masks && this.maskee().is_some() {
         // Skip rendering masks (unless we are rendering one explicitly).
         return;
     }
 
+    // AQW build: with frame interpolation, the walk may be recorded for the next pictures (see
+    // `replay`): objects that depend on more than their transform are drawn again in each.
+    let island = match context.recorder.as_deref_mut() {
+        Some(recorder) => recorder.island_begin(
+            &context.commands,
+            this,
+            &options,
+            context.use_bitmap_cache && this.is_bitmap_cached(),
+        ),
+        None => false,
+    };
+    let mut recorded_node = false;
+    // (Until its contents are walked.)
+    let mut shifted = None;
+    // AQW build: taken out of a window and put in again, it's something else (see
+    // `scroll_window`).
+    let fresh = (scroll_window::in_window() && this.base().interp.take_removed())
+        .then(scroll_window::fresh);
     if options.apply_transform {
-        let transform = this.base().transform(options.apply_matrix);
+        let mut transform = this.base().transform(options.apply_matrix);
+        let real = context
+            .recorder
+            .as_deref()
+            .is_some_and(|r| r.recording())
+            .then(|| transform.clone());
+        let mut from = None;
+        let mut follows = false;
+        if options.apply_matrix {
+            if lean
+                && real.is_some()
+                && let Some(recorder) = context.recorder.as_deref()
+            {
+                // (It may have been drawn without being walked: see `replay`.)
+                recorder.catch_up(this);
+            }
+            // AQW build: frame interpolation (does nothing unless it's on).
+            let place = transform.matrix;
+            let scrolled = || is_scrolled_list(this, context.recorder.as_deref());
+            let ratio = this.base().ratio.get();
+            from = this.base().interp.blend(&mut transform, ratio, scrolled);
+            follows = interp::active() && this.base().interp.follows();
+            if follows {
+                shifted = Some(interp::widen_dragged());
+            } else if let Some((before, _)) = &from
+                && before.tx == place.tx
+                && (before.ty - place.ty).to_pixels().abs() >= interp::SHORT_SCROLL_PX
+                && this.transformed_by_script()
+                && scrolled()
+            {
+                let outer = || this.parent().map(|p| p.local_to_global_matrix()).unwrap_or_default();
+                shifted = interp::widen(outer, (Twips::ZERO, place.ty - before.ty));
+            }
+        }
+        if lean
+            && !follows
+            && let Some(real) = &real
+            && replay::reuse_branch(context, this, &options, real, from)
+        {
+            // AQW build: nothing in its branch changed; it was drawn from the last recording.
+            return;
+        }
+        if let (Some(real), Some(recorder)) = (real, context.recorder.as_deref_mut()) {
+            recorded_node = recorder.push_node(
+                &context.commands,
+                context.transform_stack,
+                real,
+                from,
+                &transform,
+                this,
+                options.skip_masks && options.apply_transform && options.apply_matrix,
+                follows,
+            );
+        }
         context.transform_stack.push(&transform);
     }
 
@@ -986,21 +1794,48 @@ pub fn render_base<'gc>(
     } else {
         None
     };
+    // (The list taken is the one drawn into so far.)
+    let nested = match (&original_commands, context.recorder.as_deref_mut()) {
+        (Some(taken), Some(recorder)) => recorder.nest_begin(taken),
+        _ => false,
+    };
 
     let cache_info = if context.use_bitmap_cache && this.is_bitmap_cached() {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
-        let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
-            &base_transform.matrix,
-            false, // we want to do the filter growth for this object ourselves, to know the offsets
-            &context.stage.view_matrix(),
-        );
+        // AQW build: times the reduction of the cached pictures this one is drawn into.
+        let view_matrix = filter_view_matrix(context.stage.view_matrix());
         let name = this.name();
-        let mut filters: Vec<Filter> = this.filters().to_owned();
+        let opaque_background = this.opaque_background();
+        let scrolled = this.scroll_rect().is_some();
+        let mut filters = copy_cache_filters(&this.filters());
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent());
+        // AQW build: with frame interpolation, a glow that pulses is drawn in between too.
+        let filters_blended = this.base().interp.blend_filters(&mut filters);
+        // AQW build: a picture too big for Flash's limits is drawn smaller (`scale` < 1) and
+        // stretched back, instead of the object losing its filters (see `cache_reduction`).
+        // `cache_matrix` is the object's matrix times the reduction, `bounds` measured with it.
+        let (scale, cache_matrix, bounds) = cache_reduction(
+            this,
+            &base_transform.matrix,
+            &view_matrix,
+            &filters,
+            opaque_background,
+            swf_version,
+            context.layers.as_deref_mut(),
+        );
+        let cache_transform = Transform {
+            matrix: cache_matrix,
+            ..base_transform.clone()
+        };
 
+        // AQW build: logged after the cache borrow ends (it reads the object's filters).
+        let mut log_oversize = false;
+        let oversize_matrix = base_transform.matrix;
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+            let base_transform = cache_transform;
+            let bounds = stabilize_cache_bounds(cache, bounds, &base_transform.matrix);
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
             if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
@@ -1012,7 +1847,7 @@ pub fn render_base<'gc>(
                     y_min: Twips::ZERO,
                     y_max: Twips::from_pixels_i32(height as i32),
                 };
-                let stage_matrix = context.stage.view_matrix();
+                let stage_matrix = scaled_matrix(&view_matrix, scale);
                 for filter in &mut filters {
                     // Scaling is done by *stage view matrix* only, nothing in-between
                     filter.scale(stage_matrix.a, stage_matrix.d);
@@ -1025,35 +1860,158 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
-                if cache.is_dirty(&base_transform.matrix, width, height) {
-                    cache.update(
+                let contents_moving = interp::active()
+                    && (cache.aqw_changed_frame == interp::frame()
+                        || filters_blended
+                        || (cache.aqw_moved_frame == interp::frame()
+                            && !self_check::fault_as_201()));
+                // AQW build: drawn blank, left as it was, or drawn with a cached part that
+                // was, because shapes weren't ready (see `deferred_shapes`), and they are now:
+                // drawn again. (A cached object this one is drawn into waits for the same
+                // shapes, so it's walked again, and this one with it, in the same picture.)
+                // AQW build: a self-check's dry walk (see `self_check`) changes no cache: it
+                // notes which would be drawn again, and draws what they hold.
+                let dry = interp::dry();
+                let shapes_pending = cache.bitmap.as_ref().is_some_and(|bitmap| {
+                    if dry {
+                        graphic::deferred_shapes::cache_pending_done(&bitmap.handle)
+                    } else {
+                        graphic::deferred_shapes::take_cache_pending(&bitmap.handle)
+                    }
+                });
+                let settling = cache.aqw_moved_frame != 0
+                    && cache.aqw_moved_frame != interp::frame()
+                    && !self_check::fault_as_201();
+                // AQW build: where it's seen (see `visible_part`). Not for one that is placed
+                // in another way than by its corner.
+                let view = (scale == 1.0
+                    && base_transform.tz == 0.0
+                    && base_transform.perspective_projection.is_none()
+                    && opaque_background.is_none()
+                    && !scrolled)
+                    .then(|| visible_part::View {
+                        corner: (
+                            bounds.x_min.to_pixels() + f64::from(draw_offset.x),
+                            bounds.y_min.to_pixels() + f64::from(draw_offset.y),
+                        ),
+                        window: CACHE_WINDOW.get().unwrap_or_else(|| {
+                            let viewport = context.renderer.viewport_dimensions();
+                            (viewport.width, viewport.height)
+                        }),
+                    });
+                let redraw = contents_moving
+                    || settling
+                    || shapes_pending
+                    || cache.is_dirty(&base_transform.matrix, width, height);
+                let part_missing = !redraw
+                    && cache.aqw_part.is_some_and(|part| {
+                        view.is_none_or(|view| !part.covers(view, &filters))
+                    });
+                let redraw = redraw || part_missing;
+                if dry {
+                    if redraw {
+                        let why = if contents_moving {
+                            "its contents move in this frame"
+                        } else if settling {
+                            "it was drawn in between two frames"
+                        } else if shapes_pending {
+                            "its shapes are done"
+                        } else if cache.bitmap.is_none() {
+                            "it has no picture"
+                        } else if cache.source_width != width || cache.source_height != height {
+                            "its size changed"
+                        } else if cache.matrix_a.is_nan() {
+                            "it was invalidated"
+                        } else if part_missing {
+                            "more of it came into view"
+                        } else {
+                            "its scale or rotation changed"
+                        };
+                        self_check::would_redraw(
+                            this,
+                            cache.bitmap.as_ref().map(|b| &b.handle),
+                            why,
+                        );
+                    }
+                    let draw_offset = part_offset(draw_offset, cache.aqw_part);
+                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                        bitmap,
+                        dirty: false,
+                        fresh: false,
+                        base_transform,
+                        bounds,
+                        draw_offset,
+                        filters,
+                        scale,
+                        part: visible_part::Part::origin(cache.aqw_part),
+                        snapshot: false,
+                    });
+                } else if redraw {
+                    cache.aqw_moved_frame = if filters_blended { interp::frame() } else { 0 };
+                    let (texture_width, texture_height) = cache_texture_size(
+                        filter_rect.width() as u32,
+                        filter_rect.height() as u32,
+                        &filters,
+                        opaque_background,
+                    );
+                    // (Flash's limits are about the whole object.)
+                    let acceptable =
+                        cache_size_acceptable(texture_width, texture_height, swf_version);
+                    if part_missing {
+                        cache.aqw_redraws.missed();
+                    }
+                    cache.aqw_part = cache.aqw_redraws.redraw(
+                        interp::frame(),
+                        (texture_width, texture_height),
+                        view,
+                        &filters,
+                    );
+                    let (texture_width, texture_height) = cache
+                        .aqw_part
+                        .map_or((texture_width, texture_height), |part| {
+                            (part.width, part.height)
+                        });
+                    let draw_offset = part_offset(draw_offset, cache.aqw_part);
+                    let fresh = cache.update(
                         context.renderer,
                         base_transform.matrix,
                         width,
                         height,
-                        filter_rect.width() as u32,
-                        filter_rect.height() as u32,
+                        texture_width,
+                        texture_height,
                         draw_offset,
-                        swf_version,
+                        acceptable,
                     );
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                        fresh,
                         bitmap,
                         dirty: true,
                         base_transform,
                         bounds,
                         draw_offset,
                         filters,
+                        scale,
+                        part: visible_part::Part::origin(cache.aqw_part),
+                        snapshot: false,
                     });
                 } else {
+                    let draw_offset = part_offset(draw_offset, cache.aqw_part);
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
                         dirty: false,
+                        fresh: false,
                         base_transform,
                         bounds,
                         draw_offset,
                         filters,
+                        scale,
+                        part: visible_part::Part::origin(cache.aqw_part),
+                        snapshot: false,
                     });
                 }
+            } else if interp::dry() {
+                self_check::unsure("a cached object in it is too big to cache");
+                cache_info = None;
             } else {
                 if !cache.warned_for_oversize {
                     tracing::warn!(
@@ -1061,12 +2019,20 @@ pub fn render_base<'gc>(
                         name
                     );
                     cache.warned_for_oversize = true;
+                    log_oversize = true;
                 }
                 cache.clear();
                 cache_info = None;
             }
         }
+        if log_oversize {
+            // AQW build: say which part of the object has the huge bounds.
+            aqw_log_oversize_parts(this, &oversize_matrix, &view_matrix, 0);
+        }
         cache_info
+    } else if let Some(scale) = snapshot_filters::scale() {
+        // AQW build: inside a draw into a bitmap, its filters are drawn (see `snapshot_filters`).
+        snapshot_cache_info(this, context, scale)
     } else {
         None
     };
@@ -1080,10 +2046,18 @@ pub fn render_base<'gc>(
             + Twips::from_pixels_i32(cache_info.draw_offset.x);
         let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
             + Twips::from_pixels_i32(cache_info.draw_offset.y);
+        aqw_trace_cache_placement(this, &cache_info, offset_x, offset_y);
+
+        // AQW build: drawn from its kept picture: is that what its contents draw now?
+        if !cache_info.dirty && !cache_info.snapshot && self_check::cache_verify() && !interp::dry()
+        {
+            aqw_verify_cache(this, context, &cache_info);
+        }
 
         if cache_info.dirty {
-            let mut transform_stack = TransformStack::new();
-            transform_stack.push(&Transform {
+            // Each cache starts at its own origin. Borrow spare capacity
+            // from this picture's stack, including for nested filtered sprites.
+            context.transform_stack.push_root(&Transform {
                 color_transform: Default::default(),
                 matrix: Matrix {
                     tx: -offset_x,
@@ -1094,24 +2068,65 @@ pub fn render_base<'gc>(
                 tz: Default::default(),
             });
             let mut offscreen_context = RenderContext {
+                layers: context.layers.take(),
+                recorder: None,
                 renderer: context.renderer,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
                 gc_context: context.gc_context,
                 library: context.library,
                 ui: context.ui,
-                transform_stack: &mut transform_stack,
+                transform_stack: context.transform_stack,
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
             };
-            this.render_self(&mut offscreen_context);
+            // AQW build: the cached objects walked inside this one list it as an ancestor
+            // (see `deferred_shapes`).
+            graphic::deferred_shapes::enter_cache(&cache_info.bitmap.handle);
+            // AQW build: cached objects inside a reduced picture scale their filters with it.
+            let outer_scale = CACHE_SCALE.with(|s| s.replace(s.get() * cache_info.scale));
+            let outer_window =
+                CACHE_WINDOW.replace(Some((cache_info.bitmap.width, cache_info.bitmap.height)));
+            let outer_part = visible_part::enter(cache_info.part);
+            let blends_before = interp::blends();
+            replay::layers::draw(this, &mut offscreen_context);
+            visible_part::enter(outer_part);
+            CACHE_SCALE.with(|s| s.set(outer_scale));
+            CACHE_WINDOW.set(outer_window);
+            let ancestors = graphic::deferred_shapes::leave_cache();
+            // AQW build: drawn in between two frames (see `aqw_moved_frame`).
+            if interp::blends() != blends_before
+                && let Some(cache) = &mut *this.base().bitmap_cache_mut()
+            {
+                cache.aqw_moved_frame = interp::frame();
+            }
+            // AQW build: what it's drawn from, for the check (see `self_check`).
+            if self_check::cache_verify()
+                && let Some(cache) = &mut *this.base().bitmap_cache_mut()
+            {
+                self_check::drawn(
+                    &mut cache.aqw_verify,
+                    &cache_info.bitmap.handle,
+                    offscreen_context.transform_stack.transform(),
+                    &offscreen_context.commands.commands,
+                    &cache_info.filters,
+                    this.opaque_background().unwrap_or_default(),
+                );
+            }
+            offscreen_context.transform_stack.pop();
+            let layers = offscreen_context.layers.take();
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
                 commands: offscreen_context.commands,
                 clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
+                fresh: cache_info.fresh,
+                ancestors,
             });
+            context.layers = layers;
+        } else {
+            recycle_cache_filters(cache_info.filters);
         }
 
         // When rendering it back, ensure we're only keeping the translation - scale/rotation is within the image already
@@ -1120,14 +2135,33 @@ pub fn render_base<'gc>(
             context,
             |context| {
                 let region = cache_info.bitmap.full_region();
+                let mut matrix = if cache_info.scale == 1.0 {
+                    Matrix {
+                        tx: context.transform_stack.transform().matrix.tx + offset_x,
+                        ty: context.transform_stack.transform().matrix.ty + offset_y,
+                        ..Default::default()
+                    }
+                } else {
+                    // AQW build: a reduced picture (its offsets are in its own, smaller pixels)
+                    // is stretched back to its size on screen.
+                    let inverse = 1.0 / f64::from(cache_info.scale);
+                    Matrix {
+                        a: inverse as f32,
+                        d: inverse as f32,
+                        tx: context.transform_stack.transform().matrix.tx
+                            + Twips::from_pixels(offset_x.to_pixels() * inverse),
+                        ty: context.transform_stack.transform().matrix.ty
+                            + Twips::from_pixels(offset_y.to_pixels() * inverse),
+                        ..Default::default()
+                    }
+                };
+                visible_part::snapped(&mut matrix, cache_info.part, |matrix| {
+                    PixelSnapping::Always.apply(matrix);
+                });
                 context.commands.render_bitmap(
                     cache_info.bitmap.handle,
                     Transform {
-                        matrix: Matrix {
-                            tx: context.transform_stack.transform().matrix.tx + offset_x,
-                            ty: context.transform_stack.transform().matrix.ty + offset_y,
-                            ..Default::default()
-                        },
+                        matrix,
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
@@ -1146,7 +2180,7 @@ pub fn render_base<'gc>(
             let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
                 &context.transform_stack.transform().matrix,
                 true,
-                &context.stage.view_matrix(),
+                &filter_view_matrix(context.stage.view_matrix()),
             );
             context
                 .commands
@@ -1161,28 +2195,199 @@ pub fn render_base<'gc>(
     }
 
     if let Some(original_commands) = original_commands {
+        let nested_ops = if nested {
+            context
+                .recorder
+                .as_deref_mut()
+                .map(|r| r.nest_close(&context.commands))
+        } else {
+            None
+        };
         let sub_commands = std::mem::replace(&mut context.commands, original_commands);
+        let render_blend_mode = if let ExtendedBlendMode::Shader = blend_mode {
+            // Note - Flash appears to let you set blend mode to shader
+            // without having blend shader set.  In this case, Flash seems
+            // to fall back to a normal blend.
+            if let Some(shader) = this.blend_shader() {
+                RenderBlendMode::Shader(shader)
+            } else {
+                RenderBlendMode::Builtin(swf::BlendMode::Normal)
+            }
+        } else {
+            RenderBlendMode::Builtin(blend_mode.try_into().unwrap())
+        };
+        let maskers = context.commands.maskers();
         // If there's nothing to draw, throw away the blend entirely.
         if !sub_commands.is_empty() {
-            let render_blend_mode = if let ExtendedBlendMode::Shader = blend_mode {
-                // Note - Flash appears to let you set blend mode to shader
-                // without having blend shader set.  In this case, Flash seems
-                // to fall back to a normal blend.
-                if let Some(shader) = this.blend_shader() {
-                    RenderBlendMode::Shader(shader)
-                } else {
-                    RenderBlendMode::Builtin(swf::BlendMode::Normal)
-                }
-            } else {
-                RenderBlendMode::Builtin(blend_mode.try_into().unwrap())
-            };
-            context.commands.blend(sub_commands, render_blend_mode);
+            context
+                .commands
+                .blend(sub_commands, render_blend_mode.clone());
+        }
+        if let (Some(ops), Some(recorder)) = (nested_ops, context.recorder.as_deref_mut()) {
+            recorder.nest_end(&context.commands, ops, render_blend_mode, maskers);
         }
     }
 
+    drop((shifted, fresh));
     if options.apply_transform {
+        if recorded_node && let Some(recorder) = context.recorder.as_deref_mut() {
+            recorder.pop_node(&context.commands);
+        }
         context.transform_stack.pop();
     }
+    if island && let Some(recorder) = context.recorder.as_deref_mut() {
+        recorder.island_end(&context.commands);
+    }
+}
+
+/// AQW build: `RUFFLE_CACHE_VERIFY` (see `self_check`): `this` is drawn from its kept picture
+/// (`info`); once per SWF frame its contents are walked again, dry, inside the transform they
+/// were drawn inside, and compared with what the picture was drawn from.
+fn aqw_verify_cache<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    info: &DrawCacheInfo,
+) {
+    let handle = &info.bitmap.handle;
+    if graphic::deferred_shapes::cache_waits(handle) {
+        // Waiting for shapes: it keeps its last picture on purpose.
+        self_check::waiting();
+        return;
+    }
+    let Some(root) = this
+        .base()
+        .bitmap_cache_mut()
+        .as_mut()
+        .and_then(|cache| self_check::due(&mut cache.aqw_verify))
+    else {
+        return;
+    };
+    let mut transform_stack = TransformStack::new();
+    transform_stack.push(&root);
+    let mut scratch = Vec::new();
+    let mut offscreen_context = RenderContext {
+        layers: None,
+        recorder: None,
+        renderer: context.renderer,
+        commands: CommandList::new(),
+        cache_draws: &mut scratch,
+        gc_context: context.gc_context,
+        library: context.library,
+        ui: context.ui,
+        transform_stack: &mut transform_stack,
+        is_offscreen: true,
+        use_bitmap_cache: true,
+        stage: context.stage,
+    };
+    interp::dry_begin();
+    self_check::dry_scope();
+    graphic::deferred_shapes::enter_cache(handle);
+    let outer_scale = CACHE_SCALE.with(|s| s.replace(s.get() * info.scale));
+    let outer_window = CACHE_WINDOW.replace(Some((info.bitmap.width, info.bitmap.height)));
+    let outer_part = visible_part::enter(info.part);
+    this.render_self(&mut offscreen_context);
+    visible_part::enter(outer_part);
+    CACHE_SCALE.with(|s| s.set(outer_scale));
+    CACHE_WINDOW.set(outer_window);
+    graphic::deferred_shapes::leave_cache();
+    interp::dry_end();
+    let commands = offscreen_context.commands.commands;
+    // (Out of the cache while it's judged: the report reads the object.)
+    let Some(mut slot) = this
+        .base()
+        .bitmap_cache_mut()
+        .as_mut()
+        .map(|cache| std::mem::take(&mut cache.aqw_verify))
+    else {
+        return;
+    };
+    self_check::judge(
+        this,
+        &mut slot,
+        &commands,
+        &info.filters,
+        this.opaque_background().unwrap_or_default(),
+    );
+    if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+        cache.aqw_verify = slot;
+    }
+}
+
+/// AQW build: whether `this` is a list that a script scrolls (asked with frame interpolation
+/// on, when it moved straight up or down): it's seen through a window, a mask of its own or of
+/// its parent's, and what's in it was there in the frame before, at the same place. AQW's
+/// quests, factions, options and house are made like that (its shops and inventories are
+/// windows, see `scroll_window`). (A list that was filled anew, for another tab, is put back to
+/// its start: that is no scrolling.) A map's effect that starts over under a mask is moved by
+/// its timeline, and a character isn't masked.
+pub(crate) fn is_scrolled_list<'gc>(
+    this: DisplayObject<'gc>,
+    recorder: Option<&replay::Recorder<'gc>>,
+) -> bool {
+    if !this.transformed_by_script() {
+        return false;
+    }
+    let window = this.masker().is_some()
+        || this.parent().is_some_and(|parent| {
+            parent.scroll_rect().is_some()
+                || parent.as_container().is_some_and(|siblings| {
+                    let depth = this.depth();
+                    siblings
+                        .iter_render_list()
+                        .any(|mask| mask.depth() < depth && depth <= mask.clip_depth())
+                })
+        });
+    window
+        && this.as_container().is_some_and(|rows| {
+            let mut stayed = false;
+            for row in rows.iter_render_list() {
+                if let Some(recorder) = recorder {
+                    // (It may have been drawn without being walked: see `replay`.)
+                    recorder.catch_up(row);
+                }
+                match row.base().interp.previous_matrix() {
+                    // (The mail: the rows go the other way, each with another mail then.)
+                    Some(was) if (was.tx, was.ty) != (row.base().matrix().tx, row.base().matrix().ty) => {
+                        return false;
+                    }
+                    Some(_) => stayed = true,
+                    None => {}
+                }
+            }
+            stayed
+        })
+}
+
+/// AQW build: `this`'s scroll rect as far as its corner is concerned, as it's drawn with frame
+/// interpolation.
+fn drawn_scroll(this: DisplayObject<'_>) -> Option<(Twips, Twips)> {
+    let rect = this.scroll_rect()?;
+    let base = this.base();
+    let extra = base.extra.get()?;
+    Some(extra.window.peek(&rect))
+}
+
+/// AQW build: `local_to_global_matrix` with the matrices objects are drawn with during frame
+/// interpolation.
+fn blended_global_matrix(object: DisplayObject<'_>) -> Matrix {
+    let base = object.base();
+    let mut matrix = base.interp.peek(base.matrix());
+    if let Some((x, y)) = drawn_scroll(object) {
+        matrix *= Matrix::translate(-x, -y);
+    }
+    let mut node = object.parent();
+    while let Some(display_object) = node {
+        if display_object.as_stage().is_some() {
+            break;
+        }
+        if let Some((x, y)) = drawn_scroll(display_object) {
+            matrix = Matrix::translate(-x, -y) * matrix;
+        }
+        let base = display_object.base();
+        matrix = base.interp.peek(base.matrix()) * matrix;
+        node = display_object.parent();
+    }
+    matrix
 }
 
 /// This applies the **standard** method of `mask` and `scrollRect`.
@@ -1212,10 +2417,37 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         None
     };
 
+    // (Until its contents are walked.)
+    let mut _shifted = None;
+    let mut _inside = None;
+    let mut glide = None;
+    let base = this.base();
+    let window = base.extra.get().map(|extra| &extra.window);
+    let mut object_matrix = Matrix::IDENTITY;
+    let rows = || -> Vec<scroll_window::Row> {
+        let rows = this.as_container();
+        let rows = rows.iter().flat_map(|rows| rows.iter_render_list());
+        // (Taken out and put in again, it's another one.)
+        let which = |row: DisplayObject<'gc>| {
+            row.as_ptr() as usize | usize::from(row.base().interp.was_removed())
+        };
+        rows.map(|row| (which(row), row.x(), row.y())).collect()
+    };
     if let Some(rect) = this.scroll_rect() {
+        // AQW build: with frame interpolation, it's scrolled part of the way.
+        _inside = Some(scroll_window::Inside::enter());
+        if interp::active() {
+            object_matrix = context.transform_stack.transform().matrix;
+            glide = window.and_then(|window| window.draw(&rect, base.interp.was_drawn(), rows));
+        }
+        let (x, y) = glide.as_ref().map_or((rect.x_min, rect.y_min), |glide| glide.corner);
+        if let Some(glide) = &glide {
+            let outer = || this.local_to_global_matrix_without_own_scroll_rect();
+            _shifted = interp::widen(outer, glide.far);
+        }
         // Translate everything that we render (including DisplayObject.mask)
         context.transform_stack.push(&Transform {
-            matrix: Matrix::translate(-rect.x_min, -rect.y_min),
+            matrix: Matrix::translate(-x, -y),
             color_transform: Default::default(),
             perspective_projection: None,
             tz: 0.0,
@@ -1225,10 +2457,18 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     let mask = this.get_render_mask();
     let mut mask_transform = ruffle_render::transform::Transform::default();
     if let RenderMask::Stencil(m) | RenderMask::Alpha(m) = mask {
-        if options.apply_transform {
-            mask_transform.matrix = this.global_to_local_matrix().unwrap_or_default();
+        if interp::active() {
+            // AQW build: with frame interpolation, the mask goes where both are drawn.
+            if options.apply_transform {
+                mask_transform.matrix = blended_global_matrix(this).inverse().unwrap_or_default();
+            }
+            mask_transform.matrix *= blended_global_matrix(m);
+        } else {
+            if options.apply_transform {
+                mask_transform.matrix = this.global_to_local_matrix().unwrap_or_default();
+            }
+            mask_transform.matrix *= m.local_to_global_matrix();
         }
-        mask_transform.matrix *= m.local_to_global_matrix();
     }
     if let RenderMask::Stencil(m) = mask {
         context.commands.push_mask();
@@ -1249,12 +2489,25 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     // with 'DisplayObject.mask'. We will end up rendering content that
     // lies in the intersection of the scroll rect and DisplayObject.mask,
     // which is exactly the behavior that we want.
+    // AQW build: if some of what it shows on its way isn't there any more, it's drawn in parts.
+    let parts = (glide.as_ref().zip(this.scroll_rect()))
+        .filter(|(glide, _)| glide.has_strips())
+        .map(|(glide, rect)| (glide, (rect.width().to_pixels(), rect.height().to_pixels())));
+    let scroll_rect_matrix = match parts {
+        // (Nothing at all of what's there: an empty part.)
+        Some((glide, size)) => {
+            let nothing = object_matrix * Matrix::scale(0.0, 0.0);
+            Some(glide.rest(&object_matrix, size).unwrap_or(nothing))
+        }
+        None => scroll_rect_matrix,
+    };
     if let Some(rect_mat) = scroll_rect_matrix {
         context.commands.push_mask();
         // The color doesn't matter, as this is a mask.
         context.commands.draw_rect(Color::WHITE, rect_mat);
         context.commands.activate_mask();
     }
+    let content_start = context.commands.commands.len();
 
     if let RenderMask::Alpha(m) = mask {
         let original_commands = std::mem::take(&mut context.commands);
@@ -1281,12 +2534,28 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         draw(context);
     }
 
+    if glide.is_some()
+        && let Some(window) = window
+    {
+        // AQW build: for when it's scrolled. (Not if it's one cached picture, which will be drawn
+        // anew.)
+        let usable = matches!(mask, RenderMask::None)
+            && !(context.use_bitmap_cache && this.is_bitmap_cached())
+            && context.commands.maskers() == 0
+            && scroll_window::upright(&object_matrix);
+        let matrix = context.transform_stack.transform().matrix;
+        let commands = usable.then(|| &context.commands.commands[content_start..]);
+        window.keep(matrix, commands, rows);
+    }
     if let Some(rect_mat) = scroll_rect_matrix {
         // Draw the rectangle again after deactivating the mask,
         // to reset the stencil buffer.
         context.commands.deactivate_mask();
         context.commands.draw_rect(Color::WHITE, rect_mat);
         context.commands.pop_mask();
+    }
+    if let Some((glide, size)) = parts {
+        glide.draw_strips(&object_matrix, size, &mut context.commands);
     }
 
     if let RenderMask::Stencil(m) = mask {
@@ -1517,7 +2786,68 @@ pub trait TDisplayObject<'gc>:
     /// Returns the matrix for transforming from this object's local space to global stage space,
     /// without applying the translation of this object's own scroll rect.
     #[no_dynamic]
+    /// AQW build: whether frame construction and frame scripts are known to be no-ops for this
+    /// object and everything below it, for the rest of the current frame (see `settle`).
+    #[no_dynamic]
+    fn is_settled(self) -> bool {
+        self.base().settled.is_set()
+    }
+
+    /// AQW build: something about this object changed that frame construction or frame
+    /// scripts may have to act on: it and every ancestor stop being settled.
+    #[no_dynamic]
+    fn unsettle(self) {
+        let mut node = Some(self.into());
+        while let Some(object) = node {
+            let object: DisplayObject<'gc> = object;
+            let mark = &object.base().settled;
+            // A settled object only has settled descendants, so an unsettled one means all
+            // its ancestors are unsettled already.
+            if !mark.is_set() {
+                break;
+            }
+            mark.clear();
+            node = object.parent();
+        }
+    }
+
+    /// AQW build: `enter_frame` may have something to do for this object again (it plays, a
+    /// tag is queued, its children change, it is to skip a frame): it and every ancestor stop
+    /// being idle (see `settle`, `MovieClip::can_idle`).
+    #[no_dynamic]
+    fn wake(self) {
+        let mut node = Some(self.into());
+        while let Some(object) = node {
+            let object: DisplayObject<'gc> = object;
+            let mark = &object.base().settled;
+            // An idle object only has idle descendants, so one that isn't means none of its
+            // ancestors is either.
+            if !mark.is_idle() {
+                break;
+            }
+            mark.clear_idle();
+            node = object.parent();
+        }
+    }
+
     fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
+        // AQW build: during a mouse pick, every visited object asks for its world matrix, and
+        // each used to walk all the way up to the stage (thousands of objects in crowded AQW
+        // rooms, several levels deep). Nothing can move during a pick, so each object's matrix
+        // is computed once from its parent's and cached (see `PickMatrixCache`).
+        if let Some(matrix) = pick_matrix_cache::get(self.as_ptr().cast()) {
+            return matrix;
+        }
+        if pick_matrix_cache::active() {
+            let matrix = match self.parent() {
+                Some(parent) if parent.as_stage().is_none() => {
+                    parent.local_to_global_matrix() * self.base().matrix()
+                }
+                _ => self.base().matrix(),
+            };
+            pick_matrix_cache::put(self.as_ptr().cast(), matrix);
+            return matrix;
+        }
         let mut node = self.parent();
         let mut matrix = self.base().matrix();
         while let Some(display_object) = node {
@@ -1953,7 +3283,16 @@ pub trait TDisplayObject<'gc>:
     /// Set the parent of this display object.
     #[no_dynamic]
     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
+        // AQW build: see `frame_lifecycle::early_scripts`.
+        if parent.is_some() {
+            crate::frame_lifecycle::early_scripts::changed(*context.frame_phase);
+        }
         let had_parent = self.parent().is_some();
+        if !had_parent && parent.is_some() {
+            // A later detach must register at the end if a goto removed this
+            // object's orphan entry in between. Invalidate before any callbacks.
+            context.orphan_manager.note_eligibility_change();
+        }
         let write = Gc::write(context.gc(), self.base());
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
         let parent_removed = had_parent && parent.is_none();
@@ -2066,17 +3405,17 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scroll_rect(self) -> Option<Rectangle<Twips>> {
-        self.base().scroll_rect.get()
+        self.base().extra.get().and_then(|e| e.scroll_rect.get())
     }
 
     #[no_dynamic]
     fn next_scroll_rect(self) -> Rectangle<Twips> {
-        self.base().next_scroll_rect.get()
+        self.base().extra.get().map(|e| e.next_scroll_rect.get()).unwrap_or_default()
     }
 
     #[no_dynamic]
     fn set_next_scroll_rect(self, rectangle: Rectangle<Twips>) {
-        self.base().next_scroll_rect.set(rectangle);
+        self.base().ensure_extras().next_scroll_rect.set(rectangle);
 
         // Scroll rect is natively handled by cacheAsBitmap - don't invalidate self, only parents
         if let Some(parent) = self.parent() {
@@ -2086,12 +3425,14 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scaling_grid(self) -> Rectangle<Twips> {
-        self.base().scaling_grid.get()
+        self.base().extra.get().map(|e| e.scaling_grid.get()).unwrap_or_default()
     }
 
     #[no_dynamic]
     fn set_scaling_grid(self, rect: Rectangle<Twips>) {
-        self.base().scaling_grid.set(rect);
+        // AQW build: its shapes are drawn differently (see `replay::lean_render`).
+        replay::mark_dirty(&self.base());
+        self.base().ensure_extras().scaling_grid.set(rect);
     }
 
     #[no_dynamic]
@@ -2284,7 +3625,9 @@ pub trait TDisplayObject<'gc>:
     /// Sets whether this display object has a scroll rectangle applied.
     #[no_dynamic]
     fn set_has_scroll_rect(self, value: bool) {
-        self.base().set_has_scroll_rect(value)
+        self.base().set_has_scroll_rect(value);
+        // AQW build: an object with a scroll rect is not plain for the pick.
+        pick_notes::mark_from(Some(self.into()));
     }
 
     /// Whether this display object has been created by ActionScript 1/2.
@@ -2501,10 +3844,20 @@ pub trait TDisplayObject<'gc>:
     /// (as long as the child is still on a render list)
     #[no_dynamic]
     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
+        // AQW build: a self-check's dry walk changes nothing (see `self_check`).
+        if interp::dry() {
+            return;
+        }
         let this = self.base();
         this.clear_invalidate_flag();
-        this.scroll_rect
-            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
+        if let Some(extra) = this.extra.get() {
+            let scroll_rect = this.has_scroll_rect().then(|| extra.next_scroll_rect.get());
+            // AQW build: the scroll rect in force changes here (see `pick_notes`).
+            if scroll_rect != extra.scroll_rect.get() {
+                pick_notes::mark_from(Some(self.into()));
+            }
+            extra.scroll_rect.set(scroll_rect);
+        }
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
@@ -2841,6 +4194,9 @@ pub trait TDisplayObject<'gc>:
     /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
     #[no_dynamic]
     fn invalidate_cached_bitmap(self) {
+        // AQW build: whatever changed may have changed what a pick can hit here (see
+        // `pick_notes`).
+        pick_notes::mark_from(Some(self.into()));
         if self.base().invalidate_cached_bitmap() {
             // Don't inform ancestors if we've already done so this frame
             if let Some(parent) = self.parent() {
@@ -3294,5 +4650,1201 @@ impl<'gc> DisplayObjectWeak<'gc> {
             DisplayObjectWeak::LoaderDisplay(ld) => ld.upgrade(mc).map(|ld| ld.into()),
             DisplayObjectWeak::Bitmap(b) => b.upgrade(mc).map(|ld| ld.into()),
         }
+    }
+}
+
+/// AQW build: world matrices cached for the duration of one mouse pick
+/// (see `TDisplayObject::local_to_global_matrix_without_own_scroll_rect`).
+pub mod pick_matrix_cache {
+    use ruffle_render::matrix::Matrix;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CACHE: RefCell<Option<fnv::FnvHashMap<*const (), Matrix>>> = const { RefCell::new(None) };
+    }
+
+    /// Caches world matrices until dropped. Only for code during which no display object can
+    /// move (mouse picking).
+    pub struct PickMatrixCache {
+        outer: bool,
+    }
+
+    impl PickMatrixCache {
+        pub fn new() -> Self {
+            let outer = CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let outer = c.is_none();
+                if outer {
+                    *c = Some(Default::default());
+                }
+                outer
+            });
+            Self { outer }
+        }
+    }
+
+    impl Drop for PickMatrixCache {
+        fn drop(&mut self) {
+            if self.outer {
+                CACHE.with(|c| *c.borrow_mut() = None);
+            }
+        }
+    }
+
+    pub(super) fn active() -> bool {
+        CACHE.with(|c| c.borrow().is_some())
+    }
+
+    pub(super) fn get(object: *const ()) -> Option<Matrix> {
+        CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(&object).copied()))
+    }
+
+    pub(super) fn put(object: *const (), matrix: Matrix) {
+        CACHE.with(|c| {
+            if let Some(m) = c.borrow_mut().as_mut() {
+                m.insert(object, matrix);
+            }
+        });
+    }
+}
+
+/// AQW build: skipping the parts of the display list a nested frame can't affect.
+///
+/// Every `gotoAndStop`/`gotoAndPlay` in AS3 (SWF10+) runs frame construction and frame
+/// scripts for the *entire* stage (`run_inner_goto_frame`). AQW calls them dozens of times per
+/// frame during fights, with thousands of objects on stage: up to ~40% of the main thread.
+/// After the first walk in a frame almost everything is "settled": constructed, with no queued
+/// goto and no frame script left to run, so walking it again does nothing.
+///
+/// A movie clip is marked settled at the end of its `run_frame_scripts` if that is provably
+/// so for it and all its children (`MovieClip::mark_if_settled`); `construct_frame` and
+/// `run_frame_scripts` skip settled clips. Marks expire at the next frame unless the lean
+/// script walk or verification is active. New work (a goto, child change or script update)
+/// clears a clip and its ancestors (`unsettle`). Detached button states use the epoch too.
+pub mod settle {
+    use std::cell::Cell;
+
+    thread_local! {
+        // One-frame mode advances this every frame. Persistent mode advances it
+        // only when a watched button state changes. 0 and 1 are reserved below.
+        static EPOCH: Cell<u64> = const { Cell::new(2) };
+    }
+
+    pub fn new_frame() {
+        if !keeps_marks() {
+            EPOCH.set(EPOCH.get() + 1);
+        }
+    }
+
+    // The lean walks, OFF unless their switches are set.
+    //
+    // The first walks of a frame still visited every object: `enter_frame`, then
+    // `construct_frame` and `run_frame_scripts`, for a room of tens of thousands of objects of
+    // which a handful have anything to do.
+    //
+    // `RUFFLE_LEAN_SCRIPTS` (a `lean-scripts` file next to the exe): a settled mark is not
+    // dropped when the next frame starts; it stays until something unsettles the object. All
+    // that can give a settled clip construction or script work again goes through `unsettle`
+    // already (a clip that plays unsettles itself when its timeline advances, in
+    // `run_frame_internal`), so the first `construct_frame` and `run_frame_scripts` of a frame
+    // skip what the nested ones skipped.
+    //
+    // `RUFFLE_LEAN_FRAMES` (a `lean-frames` file): a second mark, "idle": `enter_frame` has
+    // nothing to do for a clip and everything below it (`MovieClip::can_idle`: it isn't
+    // playing, has no queued tags, isn't to skip a frame, and its children are idle clips or
+    // objects without an `enter_frame`). Set at the end of a clip's `enter_frame`, dropped by
+    // `wake` (it plays, a goto, its children change, it is told to skip a frame);
+    // `enter_frame` skips idle clips.
+    //
+    // `RUFFLE_LEAN_VERIFY` keeps both kinds of marks but still walks everything, and checks
+    // every clip the lean walks would have skipped: that its conditions still hold, and that
+    // the walk did no work in it. What it finds is counted and logged (`violation`); with
+    // `RUFFLE_LEAN_VERIFY=panic` it panics, for test runs.
+
+    // Read the process switches together. A single clip walk checks several
+    // options, often multiple times per frame.
+    struct Options {
+        enabled: bool,
+        scripts: bool,
+        buttons: bool,
+        trace_nested: bool,
+        orphan_cleanup: bool,
+        same_frame: bool,
+        frames: bool,
+        verify: bool,
+    }
+
+    #[inline]
+    fn options() -> &'static Options {
+        static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+        OPTIONS.get_or_init(|| {
+            let enabled = std::env::var_os("RUFFLE_NO_SETTLE").is_none();
+            Options {
+                enabled,
+                scripts: enabled && std::env::var_os("RUFFLE_LEAN_SCRIPTS").is_some(),
+                buttons: std::env::var_os("RUFFLE_NO_BUTTON_SKIP").is_none(),
+                trace_nested: std::env::var_os("RUFFLE_TRACE_NESTED").is_some(),
+                orphan_cleanup: std::env::var_os("RUFFLE_NO_ORPHAN_SKIP").is_none(),
+                same_frame: std::env::var_os("RUFFLE_NO_SAME_FRAME_MARKS").is_none(),
+                frames: std::env::var_os("RUFFLE_LEAN_FRAMES").is_some(),
+                verify: enabled && std::env::var_os("RUFFLE_LEAN_VERIFY").is_some(),
+            }
+        })
+    }
+
+    pub fn lean_scripts() -> bool {
+        options().scripts
+    }
+
+    /// A/B only the button change, keeping the other lean walks identical.
+    pub fn can_skip_buttons() -> bool {
+        let opts = options();
+        opts.buttons && (opts.scripts || opts.verify)
+    }
+
+    pub fn can_skip_orphan_cleanup() -> bool {
+        let opts = options();
+        opts.orphan_cleanup && (opts.scripts || opts.verify)
+    }
+
+    pub fn keep_same_frame_marks() -> bool {
+        let opts = options();
+        opts.same_frame && (opts.scripts || opts.verify)
+    }
+
+    pub fn lean_frames() -> bool {
+        options().frames
+    }
+
+    pub fn lean_verify() -> bool {
+        options().verify
+    }
+
+    thread_local! {
+        static EVER_PENDING_REMOVAL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// An object was marked "pending removal" (AVM1: taken off by a tag while it has an
+    /// unload handler, it stays for a frame). `Avm1::remove_pending` looks through the whole
+    /// stage for such objects at the start of every frame; until one was ever marked (never,
+    /// in an AS3 game) there is nothing to find, and with `lean_frames` it doesn't look.
+    pub fn note_pending_removal() {
+        EVER_PENDING_REMOVAL.with(|e| e.set(true));
+    }
+
+    pub fn ever_pending_removal() -> bool {
+        EVER_PENDING_REMOVAL.with(Cell::get)
+    }
+
+    /// Whether settled marks are kept (and so have to be cleared) from frame to frame.
+    pub fn keeps_marks() -> bool {
+        let opts = options();
+        opts.scripts || opts.verify
+    }
+
+    /// Whether idle marks are set at all.
+    pub fn tracks_idle() -> bool {
+        let opts = options();
+        opts.frames || opts.verify
+    }
+
+    /// What the walks did since the last report: clips visited and branches skipped, per walk
+    /// (enter_frame, construct_frame, run_frame_scripts), and what the check found.
+    #[derive(Clone, Copy, Default)]
+    struct Stats {
+        visited: [u64; 3],
+        skipped: [u64; 3],
+        frames: u64,
+        violations: u64,
+        /// Things the walks do that a skipped clip must not need (counted for the check).
+        work: u64,
+    }
+
+    thread_local! {
+        static STATS: Cell<Stats> = const { Cell::new(Stats { visited: [0; 3], skipped: [0; 3], frames: 0, violations: 0, work: 0 }) };
+    }
+
+    pub const ENTER: usize = 0;
+    pub const CONSTRUCT: usize = 1;
+    pub const SCRIPTS: usize = 2;
+
+    fn stats(change: impl FnOnce(&mut Stats)) {
+        STATS.with(|s| {
+            let mut stats = s.get();
+            change(&mut stats);
+            s.set(stats);
+        });
+    }
+
+    /// (Only counted where a lean walk or the check is on.)
+    pub fn visited(walk: usize) {
+        if keeps_marks() || tracks_idle() {
+            stats(|s| s.visited[walk] += 1);
+        }
+    }
+
+    pub fn skipped(walk: usize) {
+        if keeps_marks() || tracks_idle() {
+            stats(|s| s.skipped[walk] += 1);
+        }
+    }
+
+    /// Skip settled clips and inert leaves before dispatching construction
+    /// or scripts. A settled MovieClip has an AS3 object (see `settle_block`).
+    ///
+    /// Keep the caller's iterator (a render-list snapshot or live button
+    /// slots). Read each mark only when we reach that child. Earlier children
+    /// can run code and invalidate siblings or replace a state. Flush counts
+    /// before returning control.
+    #[inline]
+    pub(super) fn walk_children<'gc>(
+        mut children: impl Iterator<Item = super::DisplayObject<'gc>>,
+        phase: usize,
+    ) -> impl Iterator<Item = super::DisplayObject<'gc>> {
+        use super::{DisplayObject, TDisplayObject};
+
+        debug_assert!(matches!(phase, CONSTRUCT | SCRIPTS));
+        let opts = options();
+        std::iter::from_fn(move || {
+            if !opts.enabled || opts.verify {
+                return children.next();
+            }
+
+            let mut skipped = 0;
+            let next = loop {
+                let child = children.next();
+                match child {
+                    Some(DisplayObject::MovieClip(clip)) if clip.is_settled() => skipped += 1,
+                    // The same leaves as in MovieClip::settle_block. No script
+                    // walk, and construction only creates a missing AS3 object.
+                    // Keep first construction and count only skipped clips.
+                    Some(
+                        leaf @ (DisplayObject::Graphic(_)
+                        | DisplayObject::MorphShape(_)
+                        | DisplayObject::Text(_)
+                        | DisplayObject::EditText(_)
+                        | DisplayObject::Video(_)
+                        | DisplayObject::Bitmap(_)),
+                    ) if phase == SCRIPTS || leaf.object2().is_some() => {}
+                    _ => break child,
+                }
+            };
+            if skipped != 0 && (opts.scripts || opts.frames) {
+                stats(|s| s.skipped[phase] += skipped);
+            }
+            next
+        })
+    }
+
+    /// What `MovieClip::settle_block` returns, in words.
+    pub const BLOCKS: [&str; 15] = [
+        "no AS3 object yet",
+        "not initialized",
+        "a loop queued",
+        "inside its own script or construction",
+        "a queued goto",
+        "still loading",
+        "not AS3",
+        "its pending-script flag would change",
+        "a frame script due",
+        "a child clip that is not settled",
+        "a shape or text without an AS3 object",
+        "a button inside",
+        "a loader inside",
+        "a text line inside",
+        "another kind of object inside",
+    ];
+
+    thread_local! {
+        static VERIFIED: [Cell<u64>; 3] = const { [const { Cell::new(0) }; 3] };
+        /// Since the last log line: nested frames (a goto's walks over the whole stage), how
+        /// often each of `BLOCKS` kept a walked clip from being settled, and a few of the
+        /// clips it was (not for "a child clip that is not settled": that one only passes
+        /// another clip's reason up).
+        static NESTED: Cell<u64> = const { Cell::new(0) };
+        static BLOCKED: [Cell<u64>; 15] = const { [const { Cell::new(0) }; 15] };
+        static BLOCKED_SAMPLES: std::cell::RefCell<Vec<(usize, String)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    // Measure the upper bound for avoiding idle stage/orphan script walks.
+    // Removed clips always run separately. Even an empty walk can refresh
+    // settled marks, so this is a diagnostic only.
+    thread_local! {
+        static SCRIPT_ACTIONS: Cell<u64> = const { Cell::new(0) };
+        static QUIET_WALKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A queued goto or a button's one-shot script order was consumed.
+    pub fn script_action() {
+        SCRIPT_ACTIONS.set(SCRIPT_ACTIONS.get().wrapping_add(1));
+    }
+
+    pub struct ScriptProbe {
+        start: std::time::Instant,
+        actions: u64,
+        scripts: u64,
+    }
+
+    pub fn begin_script_probe() -> Option<ScriptProbe> {
+        let opts = options();
+        (opts.trace_nested && (opts.scripts || opts.frames || opts.verify)).then(|| ScriptProbe {
+            start: std::time::Instant::now(),
+            actions: SCRIPT_ACTIONS.get(),
+            scripts: crate::frame_lifecycle::early_scripts::all_scripts(),
+        })
+    }
+
+    impl ScriptProbe {
+        pub fn finish(self) {
+            if self.actions == SCRIPT_ACTIONS.get()
+                && self.scripts == crate::frame_lifecycle::early_scripts::all_scripts()
+            {
+                let (count, nanos) = QUIET_WALKS.get();
+                QUIET_WALKS.set((count + 1, nanos + self.start.elapsed().as_nanos() as u64));
+            }
+        }
+    }
+
+    /// A goto ran the walks for the whole stage (`frame_lifecycle::run_inner_goto_frame`).
+    pub fn nested_frame() {
+        if keeps_marks() || tracks_idle() {
+            NESTED.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    /// A clip the walks went through could not be marked settled, so the next walk in this
+    /// frame goes through it again. (`describe`: only called for a few each log line.)
+    pub fn blocked(why: usize, describe: impl FnOnce() -> String) {
+        if !(keeps_marks() || tracks_idle()) {
+            return;
+        }
+        let count = BLOCKED.with(|counts| {
+            counts[why].set(counts[why].get() + 1);
+            counts[why].get()
+        });
+        if why != 9 && count <= 3 {
+            BLOCKED_SAMPLES.with_borrow_mut(|samples| samples.push((why, describe())));
+        }
+    }
+
+    /// A walk did something for a clip: built its object, ran a frame script or a queued
+    /// goto, advanced its timeline, placed a queued child.
+    pub fn work() {
+        if lean_verify() {
+            stats(|s| s.work += 1);
+        }
+    }
+
+    pub fn work_count() -> u64 {
+        STATS.with(|s| s.get().work)
+    }
+
+    /// The check found a clip the lean walks would have skipped although it had work.
+    pub fn violation(walk: &str, what: &str, object: String) {
+        let count = STATS.with(|s| {
+            let mut stats = s.get();
+            stats.violations += 1;
+            s.set(stats);
+            stats.violations
+        });
+        if count <= 40 {
+            tracing::warn!(
+                target: "ruffle_aqw_perf",
+                "LEAN VERIFY: {walk} would have been skipped for {object}, but {what}"
+            );
+        }
+        if std::env::var_os("RUFFLE_LEAN_VERIFY").is_some_and(|v| v == "panic") {
+            panic!("LEAN VERIFY: {walk} would have been skipped for {object}, but {what}");
+        }
+    }
+
+    /// Called when a frame's walks are done: a line in the log now and then.
+    pub fn frame_done() {
+        if !(keeps_marks() || tracks_idle()) {
+            return;
+        }
+        let stats = STATS.with(|s| {
+            let mut stats = s.get();
+            stats.frames += 1;
+            s.set(stats);
+            stats
+        });
+        if stats.frames >= 150 {
+            let per = |n: u64| n as f64 / stats.frames as f64;
+            tracing::info!(
+                target: "ruffle_aqw_perf",
+                "lean walks (scripts {}, frames {}, check {}): per frame, clips visited / branches skipped: enter_frame {:.0} / {:.0}, construct_frame {:.0} / {:.0}, frame scripts {:.0} / {:.0}; check: {} found in all",
+                if lean_scripts() { "on" } else { "off" },
+                if lean_frames() { "on" } else { "off" },
+                if lean_verify() { "on" } else { "off" },
+                per(stats.visited[ENTER]),
+                per(stats.skipped[ENTER]),
+                per(stats.visited[CONSTRUCT]),
+                per(stats.skipped[CONSTRUCT]),
+                per(stats.visited[SCRIPTS]),
+                per(stats.skipped[SCRIPTS]),
+                stats.violations,
+            );
+            if lean_verify() {
+                VERIFIED.with(|counts| {
+                    tracing::info!(
+                        target: "ruffle_aqw_perf",
+                        "settled clips checked in {} frames: construct_frame {}, frame scripts {}",
+                        stats.frames, counts[CONSTRUCT].take(), counts[SCRIPTS].take(),
+                    );
+                });
+            }
+            // What keeps the walks after a goto from skipping what the first walk did.
+            let nested = NESTED.take();
+            if nested > 0 && options().trace_nested {
+                let (quiet, nanos) = QUIET_WALKS.take();
+                tracing::info!(
+                    target: "ruffle_aqw_perf",
+                    "nested script walks: {quiet} of {nested} ran no scripts, queued jumps or special button orders, {:.1} us per game frame in those walks",
+                    per(nanos) / 1000.0,
+                );
+            }
+            let blocked = BLOCKED.with(|counts| std::array::from_fn::<u64, 15, _>(|i| counts[i].take()));
+            let samples = BLOCKED_SAMPLES.take();
+            if nested > 0 {
+                let reasons = BLOCKS
+                    .iter()
+                    .zip(blocked)
+                    .filter(|&(_, n)| n > 0)
+                    .map(|(what, n)| format!("{what} {:.0}", per(n)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let samples = samples
+                    .iter()
+                    .map(|(why, clip)| format!("{}: {clip}", BLOCKS[*why]))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::info!(
+                    target: "ruffle_aqw_perf",
+                    "nested frames (gotos): {:.1} a frame; walked clips left unsettled, per frame: {reasons}; some of them: {samples}",
+                    per(nested),
+                );
+            }
+            STATS.with(|s| {
+                s.set(Stats { violations: stats.violations, work: stats.work, ..Stats::default() })
+            });
+        }
+    }
+
+    /// Exercise the actual nested-frame lifecycle on the load benchmark's stage.
+    /// Count only this burst, excluding loading and the preceding game frames.
+    #[cfg(test)]
+    pub(crate) fn bench_nested(context: &mut crate::context::UpdateContext<'_>, repeats: usize) {
+        assert!(keeps_marks() || tracks_idle(), "set RUFFLE_LEAN_SCRIPTS=1");
+        let clip = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+        let blocked = || BLOCKED.with(|counts| counts.each_ref().map(Cell::get));
+        let before = STATS.get();
+        let previous = blocked();
+        let nested = NESTED.get();
+        let start = std::time::Instant::now();
+        for _ in 0..repeats {
+            crate::frame_lifecycle::run_inner_goto_frame(context, &[], clip);
+        }
+        let elapsed = start.elapsed();
+        let count = NESTED.get() - nested;
+        assert!(count >= repeats as u64);
+        let after = STATS.get();
+        println!("  {count} nested frames ({repeats} requested) in {elapsed:.2?}");
+        for (phase, name) in [(CONSTRUCT, "construct_frame"), (SCRIPTS, "frame scripts")] {
+            let visited = after.visited[phase] - before.visited[phase];
+            let skipped = after.skipped[phase] - before.skipped[phase];
+            println!("    {name}: {visited} visits, {skipped} branches skipped");
+        }
+        for ((name, now), old) in BLOCKS.iter().zip(blocked()).zip(previous) {
+            if now > old {
+                println!("    {name}: {}", now - old);
+            }
+        }
+    }
+
+    /// Run with RUFFLE_LEAN_SCRIPTS=1 and RUFFLE_LEAN_VERIFY=panic. A zero
+    /// violation count alone cannot tell us if verification ran at all.
+    #[test]
+    #[ignore = "requires the lean walk switches"]
+    fn verify_walks_settled_clips() {
+        use super::TDisplayObject;
+        use crate::player::PlayerBuilder;
+        use ruffle_common::duration::FloatDuration;
+
+        assert!(lean_scripts() && lean_verify());
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(|context| {
+            let clip = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            for same_frame in [true, false] {
+                assert!(clip.is_settled());
+                if !same_frame {
+                    new_frame();
+                }
+                let before = STATS.get();
+                let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+                crate::frame_lifecycle::run_inner_goto_frame(context, &[], clip);
+                let after = STATS.get();
+                for walk in [CONSTRUCT, SCRIPTS] {
+                    assert!(after.visited[walk] > before.visited[walk]);
+                    assert!(VERIFIED.with(|counts| counts[walk].get()) > checked[walk]);
+                    assert_eq!(after.skipped[walk], before.skipped[walk]);
+                }
+                assert_eq!(after.violations, 0);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires RUFFLE_LEAN_SCRIPTS=1"]
+    fn same_frame_goto_runs_the_lifecycle_with_settled_marks() {
+        use super::{GotoInfo, StopOrPlay, TDisplayObject};
+        use crate::player::PlayerBuilder;
+        use ruffle_common::duration::FloatDuration;
+
+        assert!(keep_same_frame_marks());
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(|context| {
+            let clip = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            let frame = clip.current_frame();
+            for stop_or_play in [StopOrPlay::Play, StopOrPlay::Stop] {
+                assert!(clip.is_settled());
+                let nested = NESTED.get();
+                let before = STATS.get();
+                let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+                clip.goto_frame(context, GotoInfo { frame, stop_or_play });
+                assert_eq!(NESTED.get(), nested + 1);
+                assert_eq!(clip.current_frame(), frame);
+                let after = STATS.get();
+                for walk in [CONSTRUCT, SCRIPTS] {
+                    if lean_verify() {
+                        assert!(VERIFIED.with(|counts| counts[walk].get()) > checked[walk]);
+                    } else {
+                        assert!(after.skipped[walk] > before.skipped[walk]);
+                    }
+                }
+                assert_eq!(after.violations, before.violations);
+            }
+            assert!(!clip.playing());
+        });
+    }
+
+    /// The inactive state has no parent link and old marks could hide new
+    /// work from a nested goto. Also exercise the ordinary branch next to it.
+    #[test]
+    #[ignore = "requires RUFFLE_LEAN_SCRIPTS=1"]
+    fn detached_button_state_invalidates_ancestors() {
+        use super::{Avm2Button, MovieClip, TDisplayObject, TDisplayObjectContainer};
+        use crate::player::PlayerBuilder;
+        use ruffle_common::duration::FloatDuration;
+
+        assert!(lean_scripts());
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            let movie = root.movie();
+            let panel = MovieClip::new(movie, context.gc());
+            let other = MovieClip::new(movie, context.gc());
+            root.replace_at_depth(context, panel.into(), 1);
+            root.replace_at_depth(context, other.into(), 2);
+            let tag = swf::Button {
+                id: 1,
+                is_track_as_menu: false,
+                records: vec![],
+                actions: vec![],
+            };
+            let button = Avm2Button::from_swf_tag(&tag, movie, context, true);
+            panel.replace_at_depth(context, button.into(), 1);
+            let jump = |context: &mut crate::context::UpdateContext<'_>| {
+                let root = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+                crate::frame_lifecycle::run_inner_goto_frame(context, &[], root);
+            };
+            jump(context);
+            jump(context);
+            assert!(root.is_settled() && panel.is_settled() && other.is_settled());
+            let over = button.get_state_child(swf::ButtonState::OVER).unwrap();
+            assert!(over.parent().is_none());
+            let over = over.as_movie_clip().unwrap();
+            let child = MovieClip::new(movie, context.gc());
+            over.replace_at_depth(context, child.into(), 1);
+            assert!(!root.is_settled() && !panel.is_settled());
+            assert!(other.is_settled());
+            assert!(child.object2().is_none());
+            jump(context);
+            assert!(child.object2().is_some());
+
+            // A fresh button can settle again. Replacing its hidden hit state
+            // must invalidate the ancestors before any callbacks are run.
+            let replacement = Avm2Button::from_swf_tag(&tag, movie, context, true);
+            panel.replace_at_depth(context, replacement.into(), 1);
+            jump(context);
+            jump(context);
+            assert!(root.is_settled());
+            let hit = MovieClip::new(movie, context.gc());
+            replacement.set_state_child(context, swf::ButtonState::HIT_TEST, Some(hit.into()));
+            assert!(!root.is_settled() && other.is_settled());
+            jump(context);
+            assert!(hit.object2().is_some());
+            assert_eq!(STATS.get().violations, 0);
+        });
+    }
+
+    #[test]
+    fn nested_walk_observes_sibling_changes_without_replacing_the_snapshot() {
+        use super::{MovieClip, TDisplayObject, TDisplayObjectContainer};
+        use crate::frame_lifecycle::run_inner_goto_frame;
+        use crate::player::PlayerBuilder;
+        use ruffle_common::duration::FloatDuration;
+
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            let movie = root.movie();
+            for phase in [CONSTRUCT, SCRIPTS] {
+                let first = MovieClip::new(movie, context.gc());
+                let later = MovieClip::new(movie, context.gc());
+                for depth in 1..=6 {
+                    let clip = match depth {
+                        2 => first,
+                        5 => later,
+                        _ => MovieClip::new(movie, context.gc()),
+                    };
+                    root.replace_at_depth(context, clip.into(), depth);
+                }
+                run_inner_goto_frame(context, &[], root);
+                run_inner_goto_frame(context, &[], root);
+                assert_eq!(later.is_settled(), options().enabled);
+                first.unsettle();
+                let before = STATS.get().skipped[phase];
+                let mut seen = Vec::new();
+                let skip = options().enabled && !lean_verify();
+                let count = skip && (keeps_marks() || tracks_idle());
+                for child in walk_children(root.iter_render_list(), phase) {
+                    seen.push(child.depth());
+                    if child.depth() == 2 {
+                        assert_eq!(STATS.get().skipped[phase] - before, if count { 1 } else { 0 });
+                        // Simulate a script invalidating a later sibling while
+                        // also replacing it in the live display list.
+                        later.unsettle();
+                        let replacement = MovieClip::new(movie, context.gc());
+                        root.replace_at_depth(context, replacement.into(), 5);
+                    }
+                    if child.depth() == 5 {
+                        assert_eq!(child.as_ptr(), later.as_ptr());
+                    }
+                }
+                if skip {
+                    assert_eq!(seen, [2, 5]);
+                } else {
+                    assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+                }
+                assert_eq!(STATS.get().skipped[phase] - before, if count { 4 } else { 0 });
+            }
+        });
+    }
+
+    #[test]
+    fn nested_walk_keeps_unconstructed_children_and_verifies_settled_siblings() {
+        use super::{MovieClip, TDisplayObject, TDisplayObjectContainer};
+        use crate::frame_lifecycle::run_inner_goto_frame;
+        use crate::player::PlayerBuilder;
+        use ruffle_common::duration::FloatDuration;
+
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            let movie = root.movie();
+            let idle = MovieClip::new(movie, context.gc());
+            root.replace_at_depth(context, idle.into(), 1);
+            run_inner_goto_frame(context, &[], root);
+            run_inner_goto_frame(context, &[], root);
+            assert_eq!(idle.is_settled(), options().enabled);
+
+            let manual = MovieClip::new(movie, context.gc());
+            manual.set_manual_frame_construct(true);
+            root.replace_at_depth(context, manual.into(), 2);
+            let before = STATS.get();
+            let checked = VERIFIED.with(|counts| counts.each_ref().map(Cell::get));
+            run_inner_goto_frame(context, &[], root);
+            assert!(manual.object2().is_none());
+            assert!(!manual.is_settled() && !root.is_settled());
+            manual.set_manual_frame_construct(false);
+            run_inner_goto_frame(context, &[], root);
+            assert!(manual.object2().is_some());
+            let after = STATS.get();
+            assert_eq!(after.violations, before.violations);
+            for phase in [CONSTRUCT, SCRIPTS] {
+                if lean_verify() {
+                    assert_eq!(after.skipped[phase], before.skipped[phase]);
+                    assert!(VERIFIED.with(|counts| counts[phase].get()) >= checked[phase] + 2);
+                } else if options().enabled && (keeps_marks() || tracks_idle()) {
+                    assert!(after.skipped[phase] >= before.skipped[phase] + 2);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn mark_lifetime_matches_walk_mode() {
+        let ordinary = SettledMark::default();
+        let dependent = SettledMark::default();
+        ordinary.set(false);
+        dependent.set(true);
+        assert_eq!(ordinary.is_set(), options().enabled);
+        assert_eq!(dependent.is_set(), options().enabled);
+        new_frame();
+        assert_eq!(ordinary.is_set(), keeps_marks());
+        assert_eq!(dependent.is_set(), keeps_marks());
+        if keeps_marks() {
+            let button = SettledMark::default();
+            assert!(button.watch());
+            button.invalidate_buttons();
+            assert!(ordinary.is_set() && !dependent.is_set());
+            dependent.set(true);
+            assert!(!button.watch());
+            button.invalidate_buttons();
+            assert!(dependent.is_set());
+        }
+    }
+
+    pub enum Walk {
+        Run,
+        Skip,
+        Verify,
+    }
+
+    // Inactive SimpleButton states have no parent link. A state can acquire
+    // work while detached, or be shared by buttons. Version just the branches
+    // that rely on button states, without retaining any of the display objects.
+    #[derive(Clone, Copy, Default)]
+    enum Watch {
+        #[default]
+        New,
+        Watching,
+        Changed,
+    }
+
+    /// Zero means unset. For one-frame marks the stamp is the frame epoch.
+    /// For persistent marks it is 1 (ordinary) or the button revision (>= 2).
+    /// The watch fits in the original mark's padding on 64-bit builds.
+    #[derive(Default)]
+    pub struct SettledMark {
+        stamp: Cell<u64>,
+        idle: Cell<bool>,
+        watch: Cell<Watch>,
+    }
+
+    impl Clone for SettledMark {
+        fn clone(&self) -> Self {
+            Self::default()
+        }
+    }
+
+    impl SettledMark {
+        #[inline]
+        pub fn is_set(&self) -> bool {
+            let stamp = self.stamp.get();
+            stamp == 1 || (stamp != 0 && stamp == EPOCH.get())
+        }
+
+        /// Called for a button and each of its mutable state roots. Replacing
+        /// a state or clearing a watched clip must also invalidate detached users.
+        /// Once a watched state changes, use the normal walks for it from then
+        /// on. An animated button must not invalidate every panel on every tick.
+        pub fn watch(&self) -> bool {
+            if matches!(self.watch.get(), Watch::Changed) {
+                return false;
+            }
+            self.watch.set(Watch::Watching);
+            true
+        }
+
+        pub fn invalidate_buttons(&self) {
+            if matches!(self.watch.get(), Watch::Watching) {
+                self.watch.set(Watch::Changed);
+                EPOCH.set(EPOCH.get() + 1);
+            }
+        }
+
+        pub fn depends_on_buttons(&self) -> bool {
+            self.stamp.get() > 1
+        }
+
+        /// Verify takes precedence even with lean scripts on (the desktop default).
+        /// Nested gotos can revisit a mark in the very frame that set it.
+        #[inline]
+        pub fn walk(&self, phase: usize) -> Walk {
+            if !self.is_set() {
+                visited(phase);
+                Walk::Run
+            } else if lean_verify() {
+                VERIFIED.with(|counts| counts[phase].set(counts[phase].get() + 1));
+                visited(phase);
+                Walk::Verify
+            } else {
+                skipped(phase);
+                Walk::Skip
+            }
+        }
+
+        pub fn set(&self, buttons: bool) {
+            let opts = options();
+            if opts.enabled {
+                let permanent = !buttons && (opts.scripts || opts.verify);
+                self.stamp.set(if permanent { 1 } else { EPOCH.get() });
+            }
+        }
+
+        pub fn clear(&self) {
+            self.stamp.set(0);
+            self.invalidate_buttons();
+        }
+
+        pub fn is_idle(&self) -> bool {
+            self.idle.get()
+        }
+
+        pub fn set_idle(&self) {
+            self.idle.set(true);
+        }
+
+        pub fn clear_idle(&self) {
+            self.idle.set(false);
+        }
+    }
+}
+
+/// AQW build: logs the render bounds of `object` and its descendants that are huge
+/// (> 20,000 px), to find what blows up a cacheAsBitmap object's size.
+fn aqw_log_oversize_parts<'gc>(
+    object: DisplayObject<'gc>,
+    matrix: &Matrix,
+    view_matrix: &Matrix,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let own = *matrix * object.self_bounds(BoundsMode::Engine);
+    let total = object.render_bounds_with_transform(matrix, true, view_matrix);
+    let huge = |r: &Rectangle<Twips>| r.is_valid() && (r.width().to_pixels() > 20000.0 || r.height().to_pixels() > 20000.0);
+    if !huge(&total) {
+        return;
+    }
+    let class = object
+        .object2()
+        .map(|o| o.instance_class().name().local_name().to_string())
+        .unwrap_or_default();
+    let m = object.base().matrix();
+    tracing::warn!(
+        "  {}{:?} [{class}] {:?}: own {:?} total {:?}; matrix a {} b {} c {} d {} tx {} ty {}; filters {:?}; scroll_rect {:?}",
+        "  ".repeat(depth),
+        object.name(),
+        format!("{object:?}").split('(').next().unwrap_or_default().to_string(),
+        own,
+        total,
+        m.a, m.b, m.c, m.d, m.tx.to_pixels(), m.ty.to_pixels(),
+        object.filters(),
+        object.scroll_rect(),
+    );
+    if let Some(ctr) = object.as_container() {
+        for child in ctr.iter_render_list() {
+            let child_matrix = *matrix * child.base().matrix();
+            aqw_log_oversize_parts(child, &child_matrix, view_matrix, depth + 1);
+        }
+    }
+}
+
+/// AQW build: `RUFFLE_TRACE_CACHE=<ancestor name>` (e.g. `mcPreview`) logs, every frame, how
+/// a cacheAsBitmap object under that ancestor is placed (target `ruffle_aqw_trace`).
+fn aqw_trace_cache_placement<'gc>(
+    object: DisplayObject<'gc>,
+    info: &DrawCacheInfo,
+    offset_x: Twips,
+    offset_y: Twips,
+) {
+    static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(filter) = FILTER.get_or_init(|| std::env::var("RUFFLE_TRACE_CACHE").ok()) else {
+        return;
+    };
+    let mut node = Some(object);
+    let mut found = false;
+    for _ in 0..8 {
+        let Some(n) = node else { break };
+        if n.name().is_some_and(|name| name.to_string() == *filter) {
+            found = true;
+            break;
+        }
+        node = n.parent();
+    }
+    if !found {
+        return;
+    }
+    let m = &info.base_transform.matrix;
+    // (A reduced picture's matrix and offsets are in its own, smaller pixels.)
+    let x = (m.tx + offset_x).to_pixels() / f64::from(info.scale);
+    let y = (m.ty + offset_y).to_pixels() / f64::from(info.scale);
+    tracing::info!(
+        target: "ruffle_aqw_trace",
+        "cache {:?}: dirty {} bounds x {:.3}..{:.3} y {:.3}..{:.3} tx {:.3} ty {:.3} draw_offset {:?} -> placed at x {:.3} (err {:+.3}) y {:.3} (err {:+.3}) scale {:.4}",
+        object.name(),
+        info.dirty,
+        info.bounds.x_min.to_pixels(),
+        info.bounds.x_max.to_pixels(),
+        info.bounds.y_min.to_pixels(),
+        info.bounds.y_max.to_pixels(),
+        m.tx.to_pixels(),
+        m.ty.to_pixels(),
+        (info.draw_offset.x, info.draw_offset.y),
+        x,
+        x.round() - x,
+        y,
+        y.round() - y,
+        m.a,
+    );
+}
+
+/// AQW build: the texture size for a cacheAsBitmap object (with its filters) of `width` x
+/// `height` pixels.
+///
+/// The texture of a cached object (and the pooled textures its draw and filters use, which are
+/// the same size) was exactly the object's size. Animated objects with filters (glowing AQW
+/// skill effects, weapons, capes) change size every frame, so every frame made new textures:
+/// 50-100 per frame in fights, up to ~470 requested. On weak or integrated graphics that's tens
+/// of milliseconds per frame, plus memory churn. Rounding each side up in steps of 1/8 of its
+/// power-of-two size (100 -> 112, 300 -> 320, at most ~12% more per side) lets an animating
+/// object keep its textures. The extra area is at the right and bottom, transparent, and not
+/// part of anything the object draws, so it only changes the image where a filter could see it:
+/// only outer glows/shadows and blurs are allowed (around their content they already have a
+/// transparent margin as wide as the blur), not inner/knockout ones, bevels, color matrices
+/// (which can turn transparent pixels visible), convolution, displacement or shaders, and not
+/// with an opaque background (which fills the whole texture).
+fn cache_texture_size(
+    width: u32,
+    height: u32,
+    filters: &[Filter],
+    opaque_background: Option<Color>,
+) -> (u32, u32) {
+    let steps_allowed = crate::cache_size_steps()
+        && opaque_background.is_none()
+        && filters.iter().all(|filter| match filter {
+            Filter::BlurFilter(_) => true,
+            Filter::GlowFilter(glow) => !glow.is_inner() && !glow.is_knockout(),
+            Filter::DropShadowFilter(shadow) => !shadow.is_inner() && !shadow.is_knockout(),
+            _ => false,
+        });
+    if !steps_allowed {
+        return (width, height);
+    }
+    let step_up = |size: u32| {
+        if size == 0 || size >= 4096 {
+            return size;
+        }
+        let step = (size.next_power_of_two() / 8).max(16);
+        size.div_ceil(step) * step
+    };
+    (step_up(width), step_up(height))
+}
+
+/// AQW build: `matrix` with its scale/rotation part times `scale` (its translation kept).
+fn scaled_matrix(matrix: &Matrix, scale: f32) -> Matrix {
+    if scale == 1.0 {
+        return *matrix;
+    }
+    Matrix {
+        a: matrix.a * scale,
+        b: matrix.b * scale,
+        c: matrix.c * scale,
+        d: matrix.d * scale,
+        ..*matrix
+    }
+}
+
+/// AQW build: how much smaller than on screen a cacheAsBitmap object (with its filters) is
+/// drawn, the matrix it's drawn with into its picture, and its bounds under that matrix.
+///
+/// Flash gives a cached or filtered object no picture when that would be over 8191 pixels a
+/// side or 16,777,215 pixels in all (2880 a side before SWF 10), counted in screen pixels:
+/// the object is then drawn without its filters. AQW draws its 960x550 stage at the window's
+/// size, so on a big window (4K: about 3.9 times) a room's backdrop with a color matrix filter
+/// (in /sevencircleswar, 1.3 million stage pixels with its parts out of view) crosses it and
+/// loses its colors, while a 1080p screen (and the game's launcher) draws it smaller and keeps
+/// them. Here such an object's picture is drawn at the largest scale that fits (filters scaled
+/// with it) and stretched back: a little softer than the rest of the screen, but with its
+/// filters. Only on a stage drawn bigger than `REFERENCE_VIEW_SCALE`, and only for an object
+/// whose picture fits the limits at that scale: one that is too big there too is drawn without
+/// its filters at every larger size as well, as before. Below `MIN_CACHE_SCALE`, or without
+/// `RUFFLE_CACHE_REDUCTION`, Flash's behaviour is kept.
+/// Returns scale 1 and `matrix` itself when the picture fits, or is left to Flash's behaviour.
+fn cache_reduction<'gc>(
+    this: DisplayObject<'gc>,
+    matrix: &Matrix,
+    view_matrix: &Matrix,
+    filters: &[Filter],
+    opaque_background: Option<Color>,
+    swf_version: u8,
+    mut layers: Option<&mut replay::layers::Layers<'gc>>,
+) -> (f32, Matrix, Rectangle<Twips>) {
+    let mut measure = |scale: f32| {
+        let matrix = if scale == 1.0 {
+            *matrix
+        } else {
+            Matrix::scale(scale, scale) * *matrix
+        };
+        let view = scaled_matrix(view_matrix, scale);
+        // (The object's own filters are grown below, as `render_base` does.)
+        let bounds = replay::layers::bounds(layers.as_deref_mut(), this, &matrix, &view);
+        (matrix, view, bounds)
+    };
+    // The texture `render_base` would ask for (`margin`: one pixel more each way for
+    // `stabilize_cache_bounds`), or `None` past the u16 limit it has.
+    let texture_size = |view: &Matrix,
+                        bounds: &Rectangle<Twips>,
+                        margin: f64|
+     -> Option<(u32, u32)> {
+        let width = bounds.width().to_pixels().ceil().max(0.0) + margin;
+        let height = bounds.height().to_pixels().ceil().max(0.0) + margin;
+        if width > u16::MAX as f64 || height > u16::MAX as f64 {
+            return None;
+        }
+        let mut rect = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(width),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(height),
+        };
+        for filter in filters {
+            let mut filter = filter.clone();
+            filter.scale(view.a, view.d);
+            rect = filter.calculate_dest_rect(rect);
+        }
+        let width = rect.x_max.to_pixels().ceil() - rect.x_min.to_pixels().floor();
+        let height = rect.y_max.to_pixels().ceil() - rect.y_min.to_pixels().floor();
+        Some(cache_texture_size(
+            width.max(0.0) as u32,
+            height.max(0.0) as u32,
+            filters,
+            opaque_background,
+        ))
+    };
+    let fits = |size: Option<(u32, u32)>| {
+        size.is_some_and(|(width, height)| cache_size_acceptable(width, height, swf_version))
+    };
+
+    let (full_matrix, full_view, full_bounds) = measure(1.0);
+    if !cache_reduction_enabled() || !full_bounds.is_valid() {
+        return (1.0, full_matrix, full_bounds);
+    }
+    // Only what the reference size shows with its filters keeps them on a bigger screen (see
+    // `REFERENCE_VIEW_SCALE`). (`view_matrix` is the stage's, times the reduction of the cached
+    // pictures this one is drawn into.)
+    let view_scale = view_matrix.a.abs().max(view_matrix.d.abs());
+    if view_scale <= REFERENCE_VIEW_SCALE {
+        return (1.0, full_matrix, full_bounds);
+    }
+    // Computing the hypothetical full texture below also scales and
+    // measures every filter. At or below the reference scale it cannot
+    // affect the result. Actual filter sizing still runs in render_base.
+    // (Without the margin here: whatever fitted before, before `stabilize_cache_bounds`
+    // could only grow it, still gets scale 1 and is drawn exactly as before.)
+    let Some((width, height)) = texture_size(&full_view, &full_bounds, 0.0) else {
+        return (1.0, full_matrix, full_bounds);
+    };
+    if cache_size_acceptable(width, height, swf_version) || width == 0 || height == 0 {
+        return (1.0, full_matrix, full_bounds);
+    }
+    let (_, reference_view, reference_bounds) = measure(REFERENCE_VIEW_SCALE / view_scale);
+    if !fits(texture_size(&reference_view, &reference_bounds, 0.0)) {
+        return (1.0, full_matrix, full_bounds);
+    }
+    let (max_side, max_total) = if swf_version > 9 {
+        (8190.0, 16_777_214.0)
+    } else {
+        (2879.0, f64::INFINITY)
+    };
+    let (width, height) = (f64::from(width), f64::from(height));
+    let mut scale = (max_side / width)
+        .min(max_side / height)
+        .min((max_total / (width * height)).sqrt()) as f32;
+    // (Filter growth and rounding don't shrink exactly with the scale: a few tries.) The scale
+    // is rounded down to 1/128: an animated object whose bounds change a little keeps its scale,
+    // so its matrix, and its picture isn't redrawn (and remade at another size) for that alone.
+    for _ in 0..8 {
+        scale = (scale * 128.0).floor() / 128.0;
+        if scale < MIN_CACHE_SCALE {
+            break;
+        }
+        let (matrix, view, bounds) = measure(scale);
+        if fits(texture_size(&view, &bounds, 1.0)) {
+            return (scale, matrix, bounds);
+        }
+        scale *= 0.97;
+    }
+    (1.0, full_matrix, full_bounds)
+}
+
+/// AQW build: keeps an animated cacheAsBitmap object from shaking.
+///
+/// The cached bitmap is placed with `PixelSnapping::Always` at `bounds.x_min` (plus the filter
+/// offset), so the content lands off by `round(x) - x`. That's fine for a still object, but an
+/// animated one is re-cached every frame with different bounds (e.g. AQW's inventory previews:
+/// swinging, particles), and the rounding error jumped between -0.5 and +0.5 px every frame.
+/// Here the cache's top-left corner keeps the same sub-pixel phase relative to the object's
+/// origin as when it was first drawn (moved out by whole pixels to still cover the bounds), so
+/// the error stays constant. The first frame is unchanged.
+fn stabilize_cache_bounds(
+    cache: &mut BitmapCache,
+    bounds: Rectangle<Twips>,
+    matrix: &Matrix,
+) -> Rectangle<Twips> {
+    if !bounds.is_valid() {
+        return bounds;
+    }
+    let rel_x = (bounds.x_min - matrix.tx).get();
+    let rel_y = (bounds.y_min - matrix.ty).get();
+    let (phase_x, phase_y) =
+        *cache.aqw_phase.get_or_insert((rel_x.rem_euclid(20), rel_y.rem_euclid(20)));
+    // Largest value <= rel that is congruent to the phase (mod one pixel).
+    let snap = |rel: i32, phase: i32| rel - (rel - phase).rem_euclid(20);
+    Rectangle {
+        x_min: matrix.tx + Twips::new(snap(rel_x, phase_x)),
+        y_min: matrix.ty + Twips::new(snap(rel_y, phase_y)),
+        x_max: bounds.x_max,
+        y_max: bounds.y_max,
     }
 }

@@ -242,6 +242,11 @@ impl<'gc> ClassData<'gc> {
 }
 
 impl<'gc> Class<'gc> {
+    /// AQW build: whether this class is unreachable (only valid during finalization).
+    pub fn is_dead(self, fc: &gc_arena::Finalization<'gc>) -> bool {
+        Gc::is_dead(fc, self.0)
+    }
+
     pub fn as_ptr(self) -> *const () {
         Gc::as_ptr(self.0).cast()
     }
@@ -571,7 +576,10 @@ impl<'gc> Class<'gc> {
             .instances
             .get(class_index as usize)
             .ok_or_else(|| make_error_1060(activation, class_index, abc.instances.len()))?;
-        self.load_abc_traits(activation, unit, &abc_instance.traits)
+        self.load_abc_traits(activation, unit, &abc_instance.traits)?;
+        crate::avm2::hidden_lists::mark(self);
+        crate::avm2::hand_drags::mark(self);
+        Ok(())
     }
 
     /// Loads traits for a c_class from the class traits declared in the ABC file.

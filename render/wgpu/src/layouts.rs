@@ -1,5 +1,5 @@
+use crate::dynamic_transforms::transforms_per_draw;
 use crate::globals::GlobalsUniform;
-use crate::surface::buffers::transforms_per_draw;
 use crate::{GradientUniforms, Transforms};
 
 #[derive(Debug)]
@@ -10,6 +10,9 @@ pub struct BindLayouts {
     pub gradient: wgpu::BindGroupLayout,
     pub blend: wgpu::BindGroupLayout,
     pub alpha_mask: wgpu::BindGroupLayout,
+    /// AQW build: the backdrop, layers, lists and atlas pages of `surface::piles`, and how many
+    /// pages there are room for (`None`: not on this device).
+    pub piles: Option<(wgpu::BindGroupLayout, u32)>,
 }
 
 impl BindLayouts {
@@ -172,6 +175,38 @@ impl BindLayouts {
             label: alpha_mask_bind_layout_label.as_deref(),
         });
 
+        let pages = crate::surface::piles::page_count(&device.limits());
+        let piles = (pages != 0).then(|| {
+            let storage = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let texture = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            };
+            let mut entries = vec![texture(0), storage(1), storage(2)];
+            entries.extend((0..pages).map(|page| texture(page + 3)));
+            let label = create_debug_label!("Pile bind group layout");
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                entries: &entries,
+                label: label.as_deref(),
+            });
+            (layout, pages)
+        });
+
         Self {
             globals,
             transforms,
@@ -179,6 +214,7 @@ impl BindLayouts {
             gradient,
             blend,
             alpha_mask,
+            piles,
         }
     }
 }

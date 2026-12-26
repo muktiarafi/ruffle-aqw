@@ -31,6 +31,12 @@ impl<'gc> SwfMovie<'gc> {
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         std::ptr::eq(this.as_ptr(), other.as_ptr())
     }
+
+    /// AQW build: whether nothing reached this movie in the marking that has just finished
+    /// (see `Library::finalize_movie_libraries` in the core).
+    pub fn is_dead(self, fc: &gc_arena::Finalization<'gc>) -> bool {
+        Gc::is_dead(fc, self.0)
+    }
 }
 
 impl<'gc> Deref for SwfMovie<'gc> {
@@ -113,6 +119,65 @@ pub struct SwfMovieData {
     /// It absolutely cannot be changed after constructing
     /// the object in order to ensure proper sandboxing.
     sandbox_type: SandboxType,
+}
+
+/// AQW build: the tags of a movie, in one copy for all the movies with the same ones.
+///
+/// AQW loads a gear file anew for every player who wears it, and keeps each load until the
+/// next login (690 loads of 458 files in one ten minute walk around town).
+fn shared_data(data: Vec<u8>) -> Arc<Vec<u8>> {
+    use std::collections::HashMap;
+    use std::hash::Hasher;
+    use std::sync::{Mutex, PoisonError, Weak};
+
+    /// The movies' data by length and `sample`, and how many there may be before the freed
+    /// ones are cleared out.
+    type Known = (HashMap<(usize, u64), Vec<Weak<Vec<u8>>>>, usize);
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+    // A few places tell most files apart; the whole is compared below.
+    let sample = {
+        let mut hasher = fnv::FnvHasher::default();
+        let step = (data.len() / 8).max(64);
+        for part in data.chunks(step) {
+            hasher.write(&part[..part.len().min(64)]);
+        }
+        hasher.finish()
+    };
+
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (known, limit) = known.get_or_insert_with(|| (HashMap::new(), 256));
+    if known.len() >= *limit {
+        known.retain(|_, copies| {
+            copies.retain(|copy| copy.strong_count() > 0);
+            !copies.is_empty()
+        });
+        *limit = (known.len() * 2).max(256);
+    }
+    let copies = known.entry((data.len(), sample)).or_default();
+    if let Some(copy) = copies
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|copy| **copy == data)
+    {
+        return copy;
+    }
+    copies.retain(|copy| copy.strong_count() > 0);
+    let data = Arc::new(data);
+    copies.push(Arc::downgrade(&data));
+    data
+}
+
+#[test]
+fn equal_movies_share_their_data() {
+    let first = shared_data(vec![7; 1000]);
+    let mut other = vec![7; 1000];
+    // (Not among the sampled bytes.)
+    other[100] = 8;
+    let other = shared_data(other);
+    assert!(Arc::ptr_eq(&first, &shared_data(vec![7; 1000])));
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_eq!(other[100], 8);
 }
 
 impl SwfMovieData {
@@ -229,7 +294,7 @@ impl SwfMovieData {
         load_bytes_info: Option<LoadBytesInfo>,
     ) -> Result<Self, swf::error::Error> {
         let compressed_len = swf_data.len();
-        let swf_buf = swf::read::decompress_swf(swf_data)?;
+        let swf_buf = swf::read::decompress_swf_slice(swf_data)?;
         let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
 
         // The loader SWF has full control over the tags of a SWF loaded using
@@ -243,7 +308,7 @@ impl SwfMovieData {
 
         let mut movie = Self {
             header: swf_buf.header,
-            data: Arc::new(swf_buf.data),
+            data: shared_data(swf_buf.data),
             url,
             loader_url,
             parameters: Vec::new(),

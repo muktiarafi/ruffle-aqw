@@ -21,7 +21,13 @@ indicatif = { workspace = true }
 rayon = { workspace = true }
 anyhow = { workspace = true }
 
+# (Examples measure with the allocator the player uses.)
+[dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
+tracing-subscriber = { workspace = true }
+
 [features]
 avm2_debug = ["ruffle_core/avm2_debug"]
 render_debug_labels = ["ruffle_render_wgpu/render_debug_labels"]
 lzma = ["ruffle_core/lzma"]
+aqw_shop = ["ruffle_core/aqw_shop"]

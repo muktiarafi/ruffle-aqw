@@ -161,6 +161,9 @@ pub struct MovieView {
 }
 
 impl MovieView {
+    /// The movie texture can have a different format from the window surface.
+    pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
     pub fn new(
         renderer: Arc<MovieViewRenderer>,
         device: &wgpu::Device,
@@ -178,7 +181,7 @@ impl MovieView {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: Self::FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -208,16 +211,23 @@ impl MovieView {
         }
     }
 
-    pub fn render(
-        &self,
-        renderer: &MovieViewRenderer,
-        render_pass: &mut wgpu::RenderPass<'static>,
-    ) {
-        render_pass.set_pipeline(&renderer.pipeline);
-        render_pass.set_bind_group(0, &self.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, renderer.vertices.slice(..));
-        render_pass.draw(0..6, 0..1);
+    /// AQW build: what draws this view's texture (see `blit`), for a window frame drawn from
+    /// the present thread after this view may have been resized.
+    pub fn bind_group(&self) -> wgpu::BindGroup {
+        self.bind_group.clone()
     }
+}
+
+/// AQW build: draws a movie view's texture (`bind_group`) into `render_pass`.
+pub fn blit(
+    renderer: &MovieViewRenderer,
+    bind_group: &wgpu::BindGroup,
+    render_pass: &mut wgpu::RenderPass<'static>,
+) {
+    render_pass.set_pipeline(&renderer.pipeline);
+    render_pass.set_bind_group(0, bind_group, &[]);
+    render_pass.set_vertex_buffer(0, renderer.vertices.slice(..));
+    render_pass.draw(0..6, 0..1);
 }
 
 impl RenderTarget for MovieView {
@@ -260,6 +270,16 @@ impl RenderTarget for MovieView {
         _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
         queue.submit(command_buffers)
+    }
+
+    /// AQW build: the texture is shown by the window's frame, drawn on the same thread after
+    /// this (see `GuiController::render`).
+    fn submit_later(
+        &self,
+        _device: &wgpu::Device,
+        _frame: Self::Frame,
+    ) -> Result<ruffle_render_wgpu::target::LaterSubmit, Self::Frame> {
+        Ok(Box::new(|queue, command_buffers| queue.submit(command_buffers)))
     }
 }
 

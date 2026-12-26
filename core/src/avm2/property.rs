@@ -11,7 +11,7 @@ use ruffle_macros::istr;
 
 use super::class::Class;
 
-#[derive(Debug, Collect, Clone, Copy)]
+#[derive(Debug, Collect, Clone, Copy, PartialEq, Eq)]
 #[collect(no_drop)]
 pub enum Property {
     Virtual {
@@ -27,6 +27,81 @@ pub enum Property {
     ConstSlot {
         slot_id: usize,
     },
+}
+
+/// AQW build: a `Property` as a vtable keeps it: in 8 bytes instead of 32.
+///
+/// Vtables hold one for every name of every class, and AQW keeps the classes of all the files
+/// of a session: their tables were a tenth of what a kept file costs. (Smaller tables are also
+/// quicker to look things up in.)
+#[derive(Collect, Clone, Copy, PartialEq, Eq)]
+#[collect(require_static)]
+pub struct KeptProperty(u32, u32);
+
+impl KeptProperty {
+    /// What the top two bits of the first number say it is; the rest are ids (of `Virtual`,
+    /// one more than the id, 0 for none).
+    const SHIFT: u32 = 30;
+    const VIRTUAL: u32 = 0;
+    const METHOD: u32 = 1;
+    const SLOT: u32 = 2;
+    const CONST_SLOT: u32 = 3;
+
+    pub fn get(self) -> Property {
+        let id = (self.0 & ((1 << Self::SHIFT) - 1)) as usize;
+        match self.0 >> Self::SHIFT {
+            Self::VIRTUAL => Property::Virtual {
+                get: id.checked_sub(1),
+                set: (self.1 as usize).checked_sub(1),
+            },
+            Self::METHOD => Property::Method { disp_id: id },
+            Self::SLOT => Property::Slot { slot_id: id },
+            _ => Property::ConstSlot { slot_id: id },
+        }
+    }
+}
+
+impl From<Property> for KeptProperty {
+    fn from(property: Property) -> Self {
+        let pack = |kind: u32, id: usize| {
+            // (An id is an index into a table held in memory.)
+            assert!(id < (1 << Self::SHIFT), "too many properties");
+            (kind << Self::SHIFT) | id as u32
+        };
+        let or_none = |id: Option<usize>| id.map_or(0, |id| id + 1);
+        match property {
+            Property::Virtual { get, set } => {
+                Self(pack(Self::VIRTUAL, or_none(get)), pack(0, or_none(set)))
+            }
+            Property::Method { disp_id } => Self(pack(Self::METHOD, disp_id), 0),
+            Property::Slot { slot_id } => Self(pack(Self::SLOT, slot_id), 0),
+            Property::ConstSlot { slot_id } => Self(pack(Self::CONST_SLOT, slot_id), 0),
+        }
+    }
+}
+
+#[test]
+fn kept_properties_are_the_same() {
+    let ids = [0, 1, 77, (1 << 30) - 2];
+    let mut all = Vec::new();
+    for id in ids {
+        all.push(Property::Method { disp_id: id });
+        all.push(Property::Slot { slot_id: id });
+        all.push(Property::ConstSlot { slot_id: id });
+        for other in ids {
+            for (get, set) in [
+                (Some(id), Some(other)),
+                (Some(id), None),
+                (None, Some(other)),
+                (None, None),
+            ] {
+                all.push(Property::Virtual { get, set });
+            }
+        }
+    }
+    for property in all {
+        assert_eq!(KeptProperty::from(property).get(), property);
+    }
 }
 
 /// The type of a `Slot`/`ConstSlot` property, represented

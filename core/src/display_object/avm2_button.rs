@@ -85,12 +85,9 @@ pub struct Avm2ButtonData<'gc> {
     /// This flag is consumed during frame construction.
     needs_frame_construction: Cell<bool>,
 
-    /// Skip the next `run_frame` call.
-    ///
-    /// This flag exists due to a really odd feature of buttons: they run their
-    /// children for one frame before parents can run. Then they go back to the
-    /// normal AVM2 execution order for future frames.
-    skip_current_frame: Cell<bool>,
+    /// Nested gotos may see the button while it is still creating its states.
+    /// Only allow the enclosing clip to settle once construction has returned.
+    states_ready: Cell<bool>,
 
     /// When we initially construct a button and run a nested frame,
     /// we run the framescripts for our states in a different order then
@@ -99,6 +96,12 @@ pub struct Avm2ButtonData<'gc> {
 }
 
 impl<'gc> Avm2Button<'gc> {
+    /// AQW build: the shared data that every instance of this library symbol points to, used
+    /// to tell whether the symbol (and so its movie's library) is still in use.
+    pub fn aqw_shared(self) -> Gc<'gc, ()> {
+        Gc::erase(self.0.shared)
+    }
+
     pub fn from_swf_tag(
         button: &swf::Button,
         movie: SwfMovie<'gc>,
@@ -138,7 +141,7 @@ impl<'gc> Avm2Button<'gc> {
                 }),
                 enabled: Cell::new(true),
                 use_hand_cursor: Cell::new(true),
-                skip_current_frame: Cell::new(false),
+                states_ready: Cell::new(false),
                 weird_framescript_order: Cell::new(false),
             },
         ))
@@ -315,6 +318,16 @@ impl<'gc> Avm2Button<'gc> {
         children.into_iter().filter_map(Lock::get)
     }
 
+    #[inline]
+    fn script_states(&self) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
+        // Consume the one-shot order even when every state is already settled.
+        let special_order = self.0.weird_framescript_order.take();
+        if special_order {
+            super::settle::script_action();
+        }
+        super::settle::walk_children(self.all_state_children(special_order), super::settle::SCRIPTS)
+    }
+
     /// Get the display object that represents a particular button state.
     pub fn get_state_child(self, state: swf::ButtonState) -> Option<DisplayObject<'gc>> {
         match state {
@@ -326,6 +339,25 @@ impl<'gc> Avm2Button<'gc> {
         }
     }
 
+    /// Every state participates in the walks, including the invisible ones.
+    /// Accept only constructed leaves and settled sprite wrappers.
+    /// The normal parent chain cannot invalidate us for inactive states.
+    pub(super) fn states_settled(self) -> bool {
+        if !self.0.states_ready.get() || self.0.weird_framescript_order.get() {
+            return false;
+        }
+        for state in self.all_state_children(false) {
+            match state {
+                DisplayObject::Graphic(_) | DisplayObject::MorphShape(_) | DisplayObject::Text(_)
+                    if state.object2().is_some() => {}
+                DisplayObject::MovieClip(clip)
+                    if clip.id() == 0 && clip.is_settled() && clip.base().settled.watch() => {}
+                _ => return false,
+            }
+        }
+        self.base().settled.watch()
+    }
+
     /// Set the display object that represents a particular button state.
     pub fn set_state_child(
         self,
@@ -333,6 +365,8 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
+        // Invalidate before removal or event dispatch can trigger another goto.
+        self.base().settled.invalidate_buttons();
         let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
@@ -444,14 +478,16 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        for state in self.all_state_children(false) {
+        // Check each state's own mark, even for shared or detached roots.
+        // Do not infer a reusable parent mark from this walk.
+        let states = self.all_state_children(false);
+        for state in super::settle::walk_children(states, super::settle::CONSTRUCT) {
             state.construct_frame(context);
         }
 
-        let needs_avm2_construction = self.0.object.get().is_none();
-        let class = self.0.class.get();
-
         if self.0.needs_frame_construction.get() {
+            let needs_avm2_construction = self.0.object.get().is_none();
+            let class = self.0.class.get();
             if needs_avm2_construction {
                 let object_cell = unlock!(Gc::write(context.gc(), self.0), Avm2ButtonData, object);
                 let object = Avm2StageObject::for_display_object(context.gc(), self.into(), class);
@@ -488,7 +524,6 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
             unlock!(write, Avm2ButtonData, over_state).set(Some(over_state));
             unlock!(write, Avm2ButtonData, down_state).set(Some(down_state));
             unlock!(write, Avm2ButtonData, hit_area).set(Some(hit_area));
-            write.skip_current_frame.set(true);
 
             let mut fire_state_events = |should_fire, state: DisplayObject<'gc>| {
                 if should_fire {
@@ -527,12 +562,17 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                 if has_movie_clip_state && self.movie().version() > 9 {
                     self.0.weird_framescript_order.set(true);
 
+                    // AQW build: see `movie_clip::frame_script_retry`.
+                    let retry_scope =
+                        crate::display_object::movie_clip::frame_script_retry::open(self.into());
+
                     let stage = context.stage;
                     stage.construct_frame(context);
                     broadcast_frame_constructed(context);
                     self.set_state(context, ButtonState::Up);
                     stage.run_frame_scripts(context);
                     broadcast_frame_exited(context);
+                    drop(retry_scope);
                 }
 
                 if let Some(avm2_object) = self.0.object.get() {
@@ -557,11 +597,12 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                 // set the button object on a parent field (and we don't want to re-run a setter)
                 self.fire_added_events(context);
             }
+            self.0.states_ready.set(true);
         }
     }
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
-        for state in self.all_state_children(self.0.weird_framescript_order.take()) {
+        for state in self.script_states() {
             state.run_frame_scripts(context);
         }
     }
@@ -839,4 +880,147 @@ struct ButtonSharedMut {
     over_to_down_sound: Option<swf::ButtonSound>,
     down_to_over_sound: Option<swf::ButtonSound>,
     over_to_up_sound: Option<swf::ButtonSound>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display_object::{Graphic, Text, settle};
+    use crate::player::PlayerBuilder;
+    use ruffle_common::duration::FloatDuration;
+
+    fn with_movie(test: impl for<'gc> FnOnce(&mut UpdateContext<'gc>)) {
+        let player = PlayerBuilder::new()
+            .with_movie(crate::aqw_bench::root_movie())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        for _ in 0..3 {
+            player.tick(FloatDuration::from_millis(1000.0 / 24.0));
+        }
+        player.mutate_with_update_context(test);
+    }
+
+    #[test]
+    fn button_walk_constructs_inactive_leaves_once() {
+        with_movie(|context| {
+            let movie = *context.root_swf;
+            let button = Avm2Button::empty_button(context);
+            let shape = Graphic::empty(context);
+            let text = Text::from_swf_tag(
+                context,
+                movie,
+                &swf::Text {
+                    id: 1,
+                    bounds: Default::default(),
+                    matrix: Default::default(),
+                    records: Vec::new(),
+                },
+            );
+            button.set_state_child(context, swf::ButtonState::DOWN, Some(text.into()));
+            button.set_state_child(context, swf::ButtonState::OVER, Some(shape.into()));
+            let full = settle::lean_verify() || std::env::var_os("RUFFLE_NO_SETTLE").is_some();
+            let pending = || {
+                settle::walk_children(button.all_state_children(false), settle::CONSTRUCT).count()
+            };
+            assert_eq!(pending(), 2);
+            button.0.weird_framescript_order.set(true);
+            assert_eq!(button.script_states().count(), if full { 2 } else { 0 });
+            assert!(!button.0.weird_framescript_order.get());
+            assert!(shape.object2().is_none() && text.object2().is_none());
+            button.construct_frame(context);
+            assert!(shape.object2().is_some() && text.object2().is_some());
+            assert_eq!(pending(), if full { 2 } else { 0 });
+
+            // A later replacement in an already visited slot still needs its
+            // first constructor, even when all the other states are inert.
+            let replacement = Graphic::empty(context);
+            button.set_state_child(context, swf::ButtonState::DOWN, Some(replacement.into()));
+            assert_eq!(pending(), if full { 2 } else { 1 });
+            button.construct_frame(context);
+            assert!(replacement.object2().is_some());
+        });
+    }
+
+    #[test]
+    fn button_walk_reads_live_slots_in_both_script_orders() {
+        with_movie(|context| {
+            let button = Avm2Button::empty_button(context);
+            let clips = [1, 2, 3, 4, 5].map(|depth| {
+                let clip = MovieClip::new(*context.root_swf, context.gc());
+                clip.set_depth(depth);
+                clip
+            });
+            let [up, over, down, hit, replacement] = clips;
+            button.set_state_child(context, swf::ButtonState::UP, Some(up.into()));
+            button.set_state_child(context, swf::ButtonState::OVER, Some(over.into()));
+            button.set_state_child(context, swf::ButtonState::DOWN, Some(down.into()));
+            button.set_state_child(context, swf::ButtonState::HIT_TEST, Some(hit.into()));
+
+            button.0.weird_framescript_order.set(true);
+            let mut states = button.script_states();
+            assert_eq!(states.next().unwrap().depth(), 1);
+            // Simulate UP replacing OVER before it is visited.
+            button.set_state_child(context, swf::ButtonState::OVER, Some(replacement.into()));
+            assert_eq!(states.map(|s| s.depth()).collect::<Vec<_>>(), [5, 3, 4]);
+
+            // Special order is one-shot. Two slots may also refer to the
+            // same still-active clip and must not be deduplicated.
+            let mut states = button.script_states();
+            assert_eq!(states.next().unwrap().depth(), 4);
+            button.set_state_child(context, swf::ButtonState::OVER, Some(down.into()));
+            assert_eq!(states.map(|s| s.depth()).collect::<Vec<_>>(), [1, 3, 3]);
+        });
+    }
+
+    #[test]
+    fn button_walk_revisits_changed_shared_detached_clip() {
+        use crate::avm2::Value;
+        use crate::avm2::bytearray::ByteArrayStorage;
+        use crate::avm2::object::ByteArrayObject;
+        use crate::string::AvmString;
+
+        with_movie(|context| {
+            let first = Avm2Button::empty_button(context);
+            let second = Avm2Button::empty_button(context);
+            let clip = MovieClip::new(*context.root_swf, context.gc());
+            first.set_state_child(context, swf::ButtonState::OVER, Some(clip.into()));
+            second.set_state_child(context, swf::ButtonState::HIT_TEST, Some(clip.into()));
+            assert!(clip.parent().is_none());
+            first.construct_frame(context);
+            first.run_frame_scripts(context);
+            assert_eq!(clip.is_settled(), std::env::var_os("RUFFLE_NO_SETTLE").is_none());
+            let skip = clip.is_settled() && !settle::lean_verify();
+            assert_eq!(second.script_states().count(), if skip { 0 } else { 1 });
+
+            let shape = Graphic::empty(context);
+            clip.replace_at_depth(context, shape.into(), 1);
+            assert!(!clip.is_settled());
+            second.construct_frame(context);
+            assert!(shape.object2().is_some());
+            second.run_frame_scripts(context);
+
+            // Use a bound method with an observable side effect. Registering
+            // a script after the clip settled must wake it through either
+            // button, without causing a duplicate call through the other.
+            let storage = ByteArrayStorage::from_vec(context, vec![1, 2, 3]);
+            let bytes = ByteArrayObject::from_storage(context, storage);
+            let callback = {
+                let domain = context.avm2.stage_domain();
+                let mut activation = Avm2Activation::from_domain(context, domain);
+                let name = AvmString::new_utf8(activation.gc(), "readByte");
+                Value::from(bytes)
+                    .get_public_property(name, &mut activation)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+            };
+            clip.register_frame_script(clip.current_frame(), Some(callback), context);
+            assert!(!clip.is_settled());
+            first.run_frame_scripts(context);
+            assert_eq!(bytes.storage().position(), 1);
+            second.run_frame_scripts(context);
+            assert_eq!(bytes.storage().position(), 1);
+        });
+    }
 }

@@ -245,7 +245,33 @@ impl UiBackend for NullUiBackend {
 
     fn display_unsupported_video(&self, _url: Url) {}
 
+    #[cfg(not(test))]
     fn load_device_font(&self, _query: &FontQuery, _register: &mut dyn FnMut(FontDefinition)) {}
+
+    /// (AQW build: Windows' own Arial, Times and Calibri for `aqw_bench`'s text timing.)
+    #[cfg(test)]
+    fn load_device_font(&self, query: &FontQuery, register: &mut dyn FnMut(FontDefinition)) {
+        if std::env::var_os("AQW_GAME").is_none() {
+            return;
+        }
+        let file = match (query.name.as_str(), query.is_bold) {
+            ("Times New Roman", false) => "times",
+            ("Times New Roman", true) => "timesbd",
+            ("Calibri", false) => "calibri",
+            ("Calibri", true) => "calibrib",
+            (_, false) => "arial",
+            (_, true) => "arialbd",
+        };
+        if let Ok(data) = std::fs::read(format!("C:/Windows/Fonts/{file}.ttf")) {
+            register(FontDefinition::FontFile {
+                name: query.name.clone(),
+                is_bold: query.is_bold,
+                is_italic: query.is_italic,
+                data: crate::font::FontFileData::new(data),
+                index: 0,
+            });
+        }
+    }
 
     fn sort_device_fonts(
         &self,

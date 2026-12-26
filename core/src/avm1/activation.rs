@@ -1234,9 +1234,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             *self.context.time_offset += 1;
         }
 
-        let time = Instant::now()
-            .duration_since(self.context.start_time)
-            .as_millis() as u32;
+        let time = crate::frame_interpolation::test_clock().unwrap_or_else(|| {
+            Instant::now()
+                .duration_since(self.context.start_time)
+                .as_millis() as u32
+        });
         let result = time.wrapping_add(*self.context.time_offset);
         self.context.avm1.push(result.into());
         Ok(FrameControl::Continue)

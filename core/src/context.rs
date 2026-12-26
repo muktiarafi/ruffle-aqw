@@ -377,8 +377,19 @@ impl<'gc> UpdateContext<'gc> {
         *self.instance_counter = 0;
 
         if self.root_swf.is_action_script_3() {
+            // AQW build: AQW's loader is SWF 15, but the game it loads (since 2026-10-10) uses
+            // newer classes such as flash.ui.GameInputDevice (SWF 21), which would be hidden
+            // and stop the game at startup. The Mugetsu app (`set_show_all_apis`) shows every
+            // API up to SWF 31 (what our playerglobals run as) to every movie, so AQW works
+            // wherever it's loaded from; elsewhere (Ruffle's tests) movies keep Flash's
+            // versioning.
+            let swf_version = if crate::show_all_apis() {
+                self.root_swf.version().max(31)
+            } else {
+                self.root_swf.version()
+            };
             self.avm2.root_api_version =
-                ApiVersion::from_swf_version(self.root_swf.version(), self.avm2.player_runtime);
+                ApiVersion::from_swf_version(swf_version, self.avm2.player_runtime);
         }
 
         self.stage.set_movie_size(
@@ -553,6 +564,11 @@ impl<'gc> ActionQueue<'gc> {
         });
     }
 
+    /// Also inspect the higher priority queues before eliding a second action drain.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.action_queue.iter().all(|(_, queue)| queue.is_empty())
+    }
+
     /// Sorts and drains the actions from the queue.
     pub fn pop_action(&mut self) -> Option<QueuedAction<'gc>> {
         // The correct order of iteration of `EnumMap::iter_mut` is guaranteed by the comment on the `enum_map::Enum` macro.
@@ -603,6 +619,13 @@ pub struct RenderContext<'a, 'gc> {
 
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
+
+    /// AQW build: records the walk for frame interpolation's next pictures (see `replay`).
+    pub recorder: Option<&'a mut crate::display_object::replay::Recorder<'gc>>,
+
+    /// AQW build: what is in the cached pictures on stage, recorded (see `replay::layers`).
+    /// `None` where nothing is drawn from it (a snapshot, a check).
+    pub layers: Option<Box<crate::display_object::replay::layers::Layers<'gc>>>,
 }
 
 impl<'gc> RenderContext<'_, 'gc> {

@@ -52,9 +52,97 @@ use std::time::Duration;
 use swf::read::{extract_swz, read_compression_type};
 use thiserror::Error;
 use url::{ParseError, Url, form_urlencoded};
+use web_time::Instant;
 
 new_key_type! {
     pub struct LoaderHandle;
+}
+
+/// Time the synchronous work in the initial SWF loader poll separately from a
+/// room's first picture. A later preload tick has its own frame budget and is
+/// deliberately outside this interval. Don't include file names or URLs.
+struct InitialSwfLoad {
+    started: Instant,
+    decoded: Instant,
+    preload: Option<(Instant, Instant, bool)>,
+}
+
+impl InitialSwfLoad {
+    fn measure_preload(trace: Option<&mut Self>, preload: impl FnOnce() -> bool) -> bool {
+        let Some(trace) = trace else {
+            return preload();
+        };
+        let begin = Instant::now();
+        let finished = preload();
+        trace.preload = Some((begin, Instant::now(), finished));
+        finished
+    }
+
+    fn report(self, length: usize, from_bytes: bool) {
+        let Some((begin, end, finished)) = self.preload else {
+            return;
+        };
+        let now = Instant::now();
+        let total = now - self.started;
+        if total >= Duration::from_millis(5) {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            // Setup includes the initial progress event. The tail includes progress
+            // and any immediate completion handlers, never a deferred callback.
+            tracing::info!(
+                target: "ruffle_aqw_perf",
+                "initial SWF load: {length} bytes, loadBytes {from_bytes}, preload finished {finished} | total {:.2}ms, decode {:.2}, setup {:.2}, preload {:.2}, events and cleanup {:.2}",
+                ms(total),
+                ms(self.decoded - self.started),
+                ms(begin - self.decoded),
+                ms(end - begin),
+                ms(now - end),
+            );
+        }
+    }
+}
+
+#[test]
+fn preload_timing_preserves_completion_and_invokes_once() {
+    for finished in [false, true] {
+        let mut calls = 0;
+        let mut run = || {
+            calls += 1;
+            finished
+        };
+        let mut trace = InitialSwfLoad {
+            started: Instant::now(),
+            decoded: Instant::now(),
+            preload: None,
+        };
+        assert_eq!(InitialSwfLoad::measure_preload(None, &mut run), finished);
+        assert_eq!(InitialSwfLoad::measure_preload(Some(&mut trace), run), finished);
+        assert_eq!(trace.preload.unwrap().2, finished);
+        assert_eq!(calls, 2);
+    }
+}
+
+/// Only the map filename belongs in a revisit marker. Match the log reader's
+/// case-insensitive map names without copying the URL or its query string.
+fn map_swf_filename(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next()?;
+    let (dirs, file) = path.rsplit_once('/')?;
+    if file.get(..5)?.eq_ignore_ascii_case("town-")
+        && file.get(file.len() - 4..)?.eq_ignore_ascii_case(".swf")
+        && dirs.rsplit('/').any(|dir| dir.eq_ignore_ascii_case("maps"))
+    {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn map_marker_ignores_queries_and_unrelated_files() {
+    let url = "https://example.invalid/MAPS/Room/Town-UltraAlteon.SWF?v=3#fragment";
+    assert_eq!(map_swf_filename(url), Some("Town-UltraAlteon.SWF"));
+    assert_eq!(map_swf_filename("/items/town-other.swf"), None);
+    assert_eq!(map_swf_filename("/maps/x"), None);
+    assert_eq!(map_swf_filename("/maps/file.swf?name=/maps/town-other.swf"), None);
 }
 
 /// The depth of AVM1 movies that AVM2 loads.
@@ -462,7 +550,7 @@ impl<'gc> LoadManager<'gc> {
             };
 
             if matches!(status, Some(LoaderStatus::Parsing)) {
-                match MovieLoader::preload_tick(handle, context, limit, 0, false) {
+                match MovieLoader::preload_tick(handle, context, limit, 0, false, None) {
                     Ok(f) => did_finish = did_finish && f,
                     Err(e) => tracing::error!("Error encountered while preloading movie: {}", e),
                 }
@@ -623,6 +711,7 @@ impl<'gc> MovieLoader<'gc> {
         limit: &mut ExecutionLimit,
         status: u16,
         redirected: bool,
+        trace: Option<&mut InitialSwfLoad>,
     ) -> Result<bool, Error> {
         let mc = match context.load_manager.get_loader(handle) {
             Some(Self {
@@ -656,7 +745,7 @@ impl<'gc> MovieLoader<'gc> {
 
         let mc = mc.as_movie_clip().unwrap();
 
-        let did_finish = mc.preload(context, limit);
+        let did_finish = InitialSwfLoad::measure_preload(trace, || mc.preload(context, limit));
 
         MovieLoader::movie_loader_progress(
             handle,
@@ -1702,8 +1791,31 @@ impl<'gc> MovieLoader<'gc> {
             uc.avm2.stage_domain()
         };
 
+        let mut read_started = None;
         let movie = match sniffed_type {
             ContentType::Swf => {
+                // AQW build: every SWF loaded, once per URL, for the offline load benchmark's
+                // file list (see `aqw_bench`): the game's files are logged by name otherwise
+                // only now and then.
+                thread_local! {
+                    static LOGGED: std::cell::RefCell<fnv::FnvHashSet<String>> =
+                        std::cell::RefCell::new(Default::default());
+                }
+                if tracing::enabled!(target: "ruffle_aqw_perf", tracing::Level::INFO) {
+                    let first = LOGGED.with_borrow_mut(|logged| {
+                        !logged.contains(&url) && logged.insert(url.clone())
+                    });
+                    if first {
+                        tracing::info!(target: "ruffle_aqw_perf", "loaded SWF: {url}");
+                    } else {
+                        // Preserve the once-per-URL list for the load benchmark. Report a
+                        // repeat map separately so a later visit can end the previous one.
+                        if let Some(file) = map_swf_filename(&url) {
+                            tracing::info!(target: "ruffle_aqw_perf", "map SWF revisit: {file}");
+                        }
+                    }
+                    read_started = Some(Instant::now());
+                }
                 let mut movie = SwfMovieData::from_data(
                     data,
                     url.clone(),
@@ -1727,6 +1839,11 @@ impl<'gc> MovieLoader<'gc> {
             }
             ContentType::Unknown => SwfMovieData::error_movie(url.clone()),
         };
+        let mut trace = read_started.map(|started| InitialSwfLoad {
+            started,
+            decoded: Instant::now(),
+            preload: None,
+        });
         let movie = SwfMovie::new(uc.gc(), movie);
 
         match uc.load_manager.get_loader_mut(handle) {
@@ -1829,7 +1946,9 @@ impl<'gc> MovieLoader<'gc> {
                     }
 
                     if from_bytes {
-                        mc.preload(uc, &mut ExecutionLimit::none());
+                        InitialSwfLoad::measure_preload(trace.as_mut(), || {
+                            mc.preload(uc, &mut ExecutionLimit::none())
+                        });
                         MovieLoader::movie_loader_progress(
                             handle,
                             uc,
@@ -1857,8 +1976,12 @@ impl<'gc> MovieLoader<'gc> {
                         &mut ExecutionLimit::with_max_ops_and_time(10000, Duration::from_millis(1)),
                         status,
                         redirected,
+                        trace.as_mut(),
                     )?;
-                };
+                }
+                if let Some(trace) = trace {
+                    trace.report(length, from_bytes);
+                }
 
                 return Ok(());
             }
@@ -2116,6 +2239,8 @@ impl<'gc> MovieLoader<'gc> {
             // frame behind objects placed by the timeline (even if they were
             // both placed in the same frame to begin with).
             mc.base().set_skip_next_enter_frame(true);
+            // AQW build: `enter_frame` has to come by again (see `display_object::settle`).
+            mc.wake();
 
             let movie = movie.unwrap();
             let flashvars = movie.parameters();

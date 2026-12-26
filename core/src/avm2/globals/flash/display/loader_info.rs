@@ -49,11 +49,13 @@ pub fn get_application_domain<'gc>(
     if let Some(loader_stream) = this.as_loader_info_object().map(|o| o.loader_stream()) {
         match loader_stream {
             LoaderStream::NotYetLoaded(movie, _, _) => {
+                // A progress callback may be reading a temporary image placeholder.
+                // An absent library has no domain. Creating one would retain the payload.
                 let domain = activation
                     .context
                     .library
-                    .library_for_movie_mut(movie)
-                    .try_avm2_domain();
+                    .library_for_movie(movie)
+                    .and_then(|library| library.try_avm2_domain());
 
                 if let Some(domain) = domain {
                     return Ok(DomainObject::from_domain(activation, domain).into());

@@ -1,14 +1,15 @@
-use crate::buffer_builder::BufferBuilder;
 use crate::filters::{FilterVertex, Filters};
 use crate::layouts::BindLayouts;
+use crate::pipelines::VERTEX_BUFFERS_DESCRIPTION_POS_UV;
 use crate::shaders::Shaders;
-use crate::{BitmapSamplers, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
+use crate::{
+    BitmapSamplers, Pipelines, PosColorVertex, PosUvVertex, PosVertex, create_buffer_with_data,
+};
 use fnv::FnvHashMap;
 use std::fmt::Debug;
-use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::Backend;
-use wgpu::util::DeviceExt;
 
 pub struct Descriptors {
     pub wgpu_instance: wgpu::Instance,
@@ -16,14 +17,44 @@ pub struct Descriptors {
     pub device: wgpu::Device,
     pub limits: wgpu::Limits,
     pub backend: Backend,
+    /// Keep the existing upload path on other adapters, especially DX12.
+    pub(crate) share_overlay_uploads: bool,
+    /// AQW build: anything but a graphics card: the GPU is then what a picture waits for, and
+    /// it's worth more of the processor's time to spare it work.
+    pub(crate) integrated: bool,
     pub queue: wgpu::Queue,
     pub bitmap_samplers: BitmapSamplers,
     pub bind_layouts: BindLayouts,
     pub quad: Quad,
     copy_pipeline: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>>,
     pub shaders: Shaders,
-    pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<Pipelines>>>,
+    /// AQW build: one cell per combination, built outside the map lock, so a combination
+    /// being built (e.g. by `warm_up`) doesn't block the others.
+    pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<OnceLock<Arc<Pipelines>>>>>,
     pub filters: Filters,
+    warm_up_started: AtomicBool,
+    /// How far the pipeline for piles is (see `can_pile`).
+    pile_pipeline: AtomicU8,
+}
+
+/// `Descriptors::pile_pipeline`: nobody asked for it yet if it's neither.
+const PILE_STARTED: u8 = 1;
+const PILE_READY: u8 = 2;
+
+fn supports_shared_overlay_uploads(backend: Backend, vendor: u32, kind: wgpu::DeviceType) -> bool {
+    // Fewer buffer copies improved the integrated Radeon Vulkan workload, but
+    // regressed dense overlays on DX12. Decide once for this adapter.
+    backend == Backend::Vulkan && vendor == 0x1002 && kind == wgpu::DeviceType::IntegratedGpu
+}
+
+#[test]
+fn shared_uploads_are_specific_to_integrated_radeon_vulkan() {
+    use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+    assert!(supports_shared_overlay_uploads(Backend::Vulkan, 0x1002, IntegratedGpu));
+    assert!(!supports_shared_overlay_uploads(Backend::Vulkan, 0x1002, DiscreteGpu));
+    assert!(!supports_shared_overlay_uploads(Backend::Dx12, 0x1002, IntegratedGpu));
+    assert!(!supports_shared_overlay_uploads(Backend::Vulkan, 0x8086, IntegratedGpu));
+    assert!(!supports_shared_overlay_uploads(Backend::Dx12, 0x10de, DiscreteGpu));
 }
 
 impl Debug for Descriptors {
@@ -39,13 +70,18 @@ impl Descriptors {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
+        crate::workers::start();
         let limits = device.limits();
         let bind_layouts = BindLayouts::new(&device);
         let bitmap_samplers = BitmapSamplers::new(&device);
         let shaders = Shaders::new(&device);
         let quad = Quad::new(&device);
-        let filters = Filters::new(&device);
-        let backend = adapter.get_info().backend;
+        let filters = Filters::new(&device, &adapter);
+        let info = adapter.get_info();
+        let backend = info.backend;
+        let share_overlay_uploads = cfg!(windows)
+            && supports_shared_overlay_uploads(backend, info.vendor, info.device_type)
+            && std::env::var_os("RUFFLE_NO_OVERLAY_UPLOADS").is_none();
 
         Self {
             wgpu_instance: instance,
@@ -53,6 +89,8 @@ impl Descriptors {
             device,
             limits,
             backend,
+            share_overlay_uploads,
+            integrated: info.device_type != wgpu::DeviceType::DiscreteGpu,
             queue,
             bitmap_samplers,
             bind_layouts,
@@ -61,7 +99,175 @@ impl Descriptors {
             shaders,
             pipelines: Default::default(),
             filters,
+            warm_up_started: AtomicBool::new(false),
+            pile_pipeline: Default::default(),
         }
+    }
+
+    /// Desktop startup with Flash-style edges always uses a single-sample movie
+    /// target. Prebuild that one set and the common first effects, on one worker.
+    /// The ordinary lookups share these exact cells. There is no join on the UI
+    /// thread, and no command encoding, queue submission or texture allocation here.
+    pub fn warm_up_vulkan(self: &Arc<Self>, format: wgpu::TextureFormat) {
+        if self.backend != Backend::Vulkan || self.warm_up_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let descriptors = Arc::clone(self);
+        let start = std::time::Instant::now();
+        let result = std::thread::Builder::new()
+            .name("vulkan movie pipelines".into())
+            .spawn(move || {
+                use crate::blend::ComplexBlend;
+                crate::perf_counters::timers::untimed_thread();
+                let pipelines = descriptors.pipelines(1, format);
+                descriptors.copy_pipeline(format, 1);
+                let base = start.elapsed();
+                if crate::cache_batch_enabled_now() {
+                    descriptors.filters.batch.warm_up(&descriptors);
+                }
+                if crate::atlas_enabled_now()
+                    && std::env::var_os("RUFFLE_NO_ATLAS").is_none()
+                    && crate::surface::commands::page_blends_enabled()
+                {
+                    for blend in [ComplexBlend::Overlay, ComplexBlend::HardLight] {
+                        pipelines.complex_blend_page(&descriptors, blend);
+                    }
+                }
+                tracing::info!(
+                    target: "ruffle_aqw_perf",
+                    "Vulkan movie pipelines ready in {:.1} ms (base {:.1} ms)",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    base.as_secs_f64() * 1000.0,
+                );
+            });
+        if let Err(error) = result {
+            self.warm_up_started.store(false, Ordering::Relaxed);
+            tracing::warn!("Vulkan warm-up unavailable, creating pipelines on demand: {error}");
+        }
+    }
+
+    /// AQW build: on DirectX 12, creating a render pipeline compiles its shaders (with the
+    /// slow FXC compiler), and Ruffle creates ~90 of them the first time it draws with a new
+    /// MSAA sample count, plus filter pipelines on first use: multi-second freezes when
+    /// entering a room or seeing an effect for the first time (2.8 s entering Yulgar on a
+    /// Ryzen 9). Builds them all on background threads at startup, while AQW is loading.
+    /// Vulkan has a separate, smaller startup plan for selected desktop adapters.
+    pub fn warm_up(self: &Arc<Self>, target_format: wgpu::TextureFormat) {
+        if self.backend != Backend::Dx12 || self.warm_up_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut formats = vec![target_format];
+        if !formats.contains(&wgpu::TextureFormat::Rgba8Unorm) {
+            formats.push(wgpu::TextureFormat::Rgba8Unorm);
+        }
+        // AQW's quality: High = 4x, Medium = 2x, Low = 1x (offscreen layers too).
+        let mut sample_counts: Vec<u32> = [4, 2, 1]
+            .into_iter()
+            .map(|count| crate::utils::supported_sample_count(&self.adapter, count, target_format))
+            .collect();
+        sample_counts.dedup();
+        let started = std::time::Instant::now();
+        let mut jobs: Vec<Box<dyn FnOnce(&Descriptors) + Send>> = Vec::new();
+        for &format in &formats {
+            for &count in &sample_counts {
+                jobs.push(Box::new(move |d: &Descriptors| {
+                    let pipelines = d.pipelines(count, format);
+                    // The blends read from an atlas page have pipelines of their own, each
+                    // made on first use otherwise: on an Intel UHD 620 that froze the
+                    // picture for 50 to 120 ms per blend mode in the middle of play (571 ms
+                    // once). After the others, the modes AQW draws most first.
+                    if crate::surface::commands::page_blends_enabled() {
+                        use crate::blend::ComplexBlend;
+                        for blend in [
+                            ComplexBlend::Overlay,
+                            ComplexBlend::Multiply,
+                            ComplexBlend::HardLight,
+                            ComplexBlend::Lighten,
+                            ComplexBlend::Darken,
+                            ComplexBlend::Difference,
+                            ComplexBlend::Invert,
+                        ] {
+                            pipelines.complex_blend_page(d, blend);
+                        }
+                    }
+                }));
+            }
+            jobs.push(Box::new(move |d: &Descriptors| {
+                d.copy_pipeline(format, 1);
+            }));
+        }
+        jobs.push(Box::new(|d: &Descriptors| d.filters.warm_up(d, 1)));
+        if self.claim_pile() {
+            jobs.push(Box::new(move |d: &Descriptors| d.make_pile(target_format)));
+        }
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
+        for (index, job) in jobs.into_iter().enumerate() {
+            let descriptors = self.clone();
+            let remaining = remaining.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("dx12 warm-up {index}"))
+                .spawn(move || {
+                    crate::perf_counters::timers::untimed_thread();
+                    job(&descriptors);
+                    if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        tracing::info!(
+                            target: "ruffle_aqw_perf",
+                            "DirectX 12 pipelines ready after {:.1} s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                });
+        }
+    }
+
+    /// AQW build: whether blends on a target of one sample a pixel can be drawn in piles (see
+    /// `surface::piles`). Unless `warm_up` made it, their pipeline is made in the background the
+    /// first time a picture has blends for it (`readers`), and they can't until it's done.
+    pub(crate) fn can_pile(
+        self: &Arc<Self>,
+        format: wgpu::TextureFormat,
+        readers: usize,
+    ) -> bool {
+        use crate::surface::piles::{Wanted, wanted};
+        if self.bind_layouts.piles.is_none() || wanted() == Wanted::Never {
+            return false;
+        }
+        if self.pile_pipeline.load(Ordering::Acquire) == PILE_READY || wanted() == Wanted::Always {
+            return true;
+        }
+        if readers < crate::surface::pile_choice::FEWEST_READERS || !self.claim_pile() {
+            return false;
+        }
+        let descriptors = Arc::clone(self);
+        // (Without a thread, there are no piles.)
+        let _ = std::thread::Builder::new()
+            .name("pile pipeline".into())
+            .spawn(move || {
+                crate::perf_counters::timers::untimed_thread();
+                descriptors.make_pile(format);
+            });
+        false
+    }
+
+    /// Whether the caller is the one to call `make_pile`.
+    fn claim_pile(&self) -> bool {
+        self.bind_layouts.piles.is_some()
+            && crate::surface::piles::wanted() != crate::surface::piles::Wanted::Never
+            && self
+                .pile_pipeline
+                .compare_exchange(0, PILE_STARTED, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    fn make_pile(&self, format: wgpu::TextureFormat) {
+        let started = std::time::Instant::now();
+        self.pipelines(1, format).pile(self);
+        self.pile_pipeline.store(PILE_READY, Ordering::Release);
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "the pipeline for blends in piles took {:.0} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     pub fn copy_pipeline(
@@ -76,12 +282,17 @@ impl Descriptors {
         pipelines
             .entry((msaa_sample_count, format))
             .or_insert_with(|| {
+                let _timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
                 let copy_texture_pipeline_layout =
                     &self
                         .device
                         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: create_debug_label!("Copy pipeline layout").as_deref(),
-                            bind_group_layouts: &[None, None, Some(&self.bind_layouts.bitmap)],
+                            bind_group_layouts: &[
+                                Some(&self.bind_layouts.globals),
+                                None,
+                                Some(&self.bind_layouts.bitmap),
+                            ],
                             immediate_size: 0,
                         });
                 self.device
@@ -91,7 +302,7 @@ impl Descriptors {
                         vertex: wgpu::VertexState {
                             module: &self.shaders.copy_shader,
                             entry_point: Some("main_vertex"),
-                            buffers: &[],
+                            buffers: &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
                             compilation_options: Default::default(),
                         },
                         fragment: Some(wgpu::FragmentState {
@@ -129,145 +340,166 @@ impl Descriptors {
     }
 
     pub fn pipelines(&self, msaa_sample_count: u32, format: wgpu::TextureFormat) -> Arc<Pipelines> {
-        let mut pipelines = self
+        let cell = self
             .pipelines
             .lock()
-            .expect("Pipelines should not be already locked");
-        pipelines
+            .expect("Pipelines should not be already locked")
             .entry((msaa_sample_count, format))
-            .or_insert_with(|| {
-                Arc::new(Pipelines::new(
-                    &self.device,
-                    &self.shaders,
-                    format,
-                    msaa_sample_count,
-                    &self.bind_layouts,
-                ))
-            })
-            .clone()
+            .or_default()
+            .clone();
+        cell.get_or_init(|| {
+            let _timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
+            Arc::new(Pipelines::new(
+                &self.device,
+                &self.shaders,
+                format,
+                msaa_sample_count,
+                &self.bind_layouts,
+            ))
+        })
+        .clone()
     }
 }
 
 pub struct Quad {
-    pub vertex_buffer: wgpu::Buffer,
-    pub vertices_pos: Range<wgpu::BufferAddress>,
-    pub vertices_pos_uv: Range<wgpu::BufferAddress>,
-    pub vertices_pos_color: Range<wgpu::BufferAddress>,
-    pub vertices_filter: Range<wgpu::BufferAddress>,
-    pub index_buffer: wgpu::Buffer,
-    pub indices_quad: Range<u32>,
-    pub indices_line: Range<u32>,
-    pub indices_line_rect: Range<u32>,
-    pub full_index_range: Range<wgpu::BufferAddress>,
+    pub vertices_pos: wgpu::Buffer,
+    pub vertices_pos_uv: wgpu::Buffer,
+    pub vertices_pos_color: wgpu::Buffer,
+    pub filter_vertices: wgpu::Buffer,
+    pub indices: wgpu::Buffer,
+    pub indices_line: wgpu::Buffer,
+    pub indices_line_rect: wgpu::Buffer,
 }
 
 impl Quad {
     pub fn new(device: &wgpu::Device) -> Self {
-        let mut vertex_buffer = BufferBuilder::new(&device.limits(), 0);
-        let vertices_pos = vertex_buffer
-            .add(&[
-                PosVertex {
-                    position: [0.0, 0.0],
-                },
-                PosVertex {
-                    position: [1.0, 0.0],
-                },
-                PosVertex {
-                    position: [1.0, 1.0],
-                },
-                PosVertex {
-                    position: [0.0, 1.0],
-                },
-            ])
-            .expect("Quad vertices must fit");
-        let vertices_pos_uv = vertex_buffer
-            .add(&[
-                PosUvVertex {
-                    position: [0.0, 0.0],
-                    uv: [0.0, 0.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [1.0, 0.0],
-                    uv: [1.0, 0.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [1.0, 1.0],
-                    uv: [1.0, 1.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [0.0, 1.0],
-                    uv: [0.0, 1.0, 1.0],
-                },
-            ])
-            .expect("Quad vertices must fit");
-        let vertices_pos_color = vertex_buffer
-            .add(&[
-                PosColorVertex {
-                    position: [0.0, 0.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [1.0, 0.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [0.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-            ])
-            .expect("Quad vertices must fit");
-        let filter_vertices = vertex_buffer
-            .add(&[
-                FilterVertex {
-                    position: [0.0, 0.0],
-                    uv: [0.0, 0.0],
-                },
-                FilterVertex {
-                    position: [1.0, 0.0],
-                    uv: [1.0, 0.0],
-                },
-                FilterVertex {
-                    position: [1.0, 1.0],
-                    uv: [1.0, 1.0],
-                },
-                FilterVertex {
-                    position: [0.0, 1.0],
-                    uv: [0.0, 1.0],
-                },
-            ])
-            .expect("Filter vertices must fit");
+        let vertices_pos = [
+            PosVertex {
+                position: [0.0, 0.0],
+            },
+            PosVertex {
+                position: [1.0, 0.0],
+            },
+            PosVertex {
+                position: [1.0, 1.0],
+            },
+            PosVertex {
+                position: [0.0, 1.0],
+            },
+        ];
+        let vertices_pos_uv = [
+            PosUvVertex {
+                position: [0.0, 0.0],
+                uv: [0.0, 0.0, 1.0],
+            },
+            PosUvVertex {
+                position: [1.0, 0.0],
+                uv: [1.0, 0.0, 1.0],
+            },
+            PosUvVertex {
+                position: [1.0, 1.0],
+                uv: [1.0, 1.0, 1.0],
+            },
+            PosUvVertex {
+                position: [0.0, 1.0],
+                uv: [0.0, 1.0, 1.0],
+            },
+        ];
+        let vertices_pos_color = [
+            PosColorVertex {
+                position: [0.0, 0.0],
+                color: [255, 255, 255, 255],
+            },
+            PosColorVertex {
+                position: [1.0, 0.0],
+                color: [255, 255, 255, 255],
+            },
+            PosColorVertex {
+                position: [1.0, 1.0],
+                color: [255, 255, 255, 255],
+            },
+            PosColorVertex {
+                position: [0.0, 1.0],
+                color: [255, 255, 255, 255],
+            },
+        ];
+        let filter_vertices = [
+            FilterVertex {
+                position: [0.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            FilterVertex {
+                position: [1.0, 0.0],
+                uv: [1.0, 0.0],
+            },
+            FilterVertex {
+                position: [1.0, 1.0],
+                uv: [1.0, 1.0],
+            },
+            FilterVertex {
+                position: [0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let indices_line: [u32; 2] = [0, 1];
+        let indices_line_rect: [u32; 5] = [0, 1, 2, 3, 0];
 
-        let vbo = vertex_buffer.finish(
+        let vbo_pos = create_buffer_with_data(
             device,
-            Some("Quad vertices".to_string()),
+            bytemuck::cast_slice(&vertices_pos),
             wgpu::BufferUsages::VERTEX,
+            create_debug_label!("Quad vbo (pos)"),
         );
 
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Quad indices"),
-            contents: bytemuck::cast_slice(&[0, 1, 2, 0, 2, 3, 0, 1, 2, 3, 0]),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let indices_quad = 0..6;
-        let indices_line = 0..2;
-        let indices_line_rect = 6..11;
-        let full_index_range = 0..index_buffer.size();
+        let vbo_pos_uv = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&vertices_pos_uv),
+            wgpu::BufferUsages::VERTEX,
+            create_debug_label!("Quad vbo (pos & uv)"),
+        );
+
+        let vbo_pos_color = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&vertices_pos_color),
+            wgpu::BufferUsages::VERTEX,
+            create_debug_label!("Quad vbo (pos & color)"),
+        );
+
+        let vbo_filter = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&filter_vertices),
+            wgpu::BufferUsages::VERTEX,
+            create_debug_label!("Quad vbo (filter)"),
+        );
+
+        let ibo = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&indices),
+            wgpu::BufferUsages::INDEX,
+            create_debug_label!("Quad ibo"),
+        );
+        let ibo_line = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&indices_line),
+            wgpu::BufferUsages::INDEX,
+            create_debug_label!("Line ibo"),
+        );
+        let ibo_line_rect = create_buffer_with_data(
+            device,
+            bytemuck::cast_slice(&indices_line_rect),
+            wgpu::BufferUsages::INDEX,
+            create_debug_label!("Line rect ibo"),
+        );
 
         Self {
-            vertex_buffer: vbo,
-            vertices_pos,
-            vertices_pos_uv,
-            vertices_pos_color,
-            vertices_filter: filter_vertices,
-            index_buffer,
-            indices_quad,
-            indices_line,
-            indices_line_rect,
-            full_index_range,
+            vertices_pos: vbo_pos,
+            vertices_pos_uv: vbo_pos_uv,
+            vertices_pos_color: vbo_pos_color,
+            filter_vertices: vbo_filter,
+            indices: ibo,
+            indices_line: ibo_line,
+            indices_line_rect: ibo_line_rect,
         }
     }
 }

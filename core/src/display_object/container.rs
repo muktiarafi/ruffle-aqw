@@ -386,6 +386,8 @@ pub trait TDisplayObjectContainer<'gc>:
             ChildContainer::remove_child_from_render_list(this, child, context);
 
         if removed_from_render_list {
+            // AQW build: for frame interpolation.
+            child.base().interp.removed();
             if !this.raw_container().is_action_script_3() {
                 child.avm1_unload(context);
             } else if child.object2().is_some() {
@@ -1111,6 +1113,7 @@ impl<'gc> ChildContainer<'gc> {
     }
 
     fn render_list_mut(&mut self) -> &mut Vec<DisplayObject<'gc>> {
+        crate::display_object::replay::changed();
         Rc::make_mut(&mut self.render_list)
     }
 }
@@ -1127,10 +1130,12 @@ pub struct RenderIter<'gc> {
 
 impl<'gc> RenderIter<'gc> {
     fn from_container(src: DisplayObjectContainer<'gc>) -> Self {
+        // Take the length from the same snapshot without borrowing the container twice.
+        let list = src.raw_container().render_list.clone();
         Self {
-            src: src.raw_container().render_list.clone(),
             i: 0,
-            neg_i: src.num_children(),
+            neg_i: list.len(),
+            src: list,
         }
     }
 }

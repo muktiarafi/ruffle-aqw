@@ -32,6 +32,65 @@ use ruffle_macros::istr;
 use std::cell::Cell;
 use swf::avm2::types::MethodFlags as AbcMethodFlags;
 
+/// Build the bytecode-visible array directly. The declared arguments have already
+/// been coerced on the stack. Only excess values come straight from the caller.
+fn bytecode_arguments<'gc>(
+    flags: AbcMethodFlags,
+    declared: usize,
+    supplied: FunctionArgs<'_, 'gc>,
+    peek: impl Fn(usize) -> Value<'gc>,
+) -> ArrayStorage<'gc> {
+    if flags.contains(AbcMethodFlags::NEED_REST) {
+        ArrayStorage::from_iter((declared..supplied.len()).map(|i| supplied.get_at(i)))
+    } else if flags.contains(AbcMethodFlags::NEED_ARGUMENTS) {
+        // Omitted defaults occupy stack slots but are absent from arguments.
+        ArrayStorage::from_iter((0..supplied.len()).map(|i| {
+            if i < declared {
+                peek(declared - 1 - i)
+            } else {
+                supplied.get_at(i)
+            }
+        }))
+    } else {
+        unreachable!();
+    }
+}
+
+#[test]
+fn bytecode_arguments_keep_coercions_and_omit_missing_defaults() {
+    let raw = [Value::Bool(true), Value::Bool(false), Value::Undefined, Value::Null];
+    let args = FunctionArgs::from_slice(&raw);
+    // peek(0) reads the last declared parameter, even when supplied by a default.
+    let top_first = [Value::Integer(0), Value::Integer(1)];
+    let all = bytecode_arguments(AbcMethodFlags::NEED_ARGUMENTS, 2, args, |n| top_first[n]);
+    assert_eq!(all.length(), 4);
+    assert!(matches!(all.get(0), Some(Value::Integer(1))));
+    assert!(matches!(all.get(1), Some(Value::Integer(0))));
+    assert!(matches!(all.get(2), Some(Value::Undefined)));
+    assert!(matches!(all.get(3), Some(Value::Null)));
+
+    let short = FunctionArgs::from_slice(&raw[..1]);
+    let omitted = bytecode_arguments(AbcMethodFlags::NEED_ARGUMENTS, 2, short, |n| top_first[n]);
+    assert_eq!(omitted.length(), 1);
+    assert!(matches!(omitted.get(0), Some(Value::Integer(1))));
+    let empty = bytecode_arguments(AbcMethodFlags::NEED_REST, 2, short, |_| unreachable!());
+    assert_eq!(empty.length(), 0);
+}
+
+#[test]
+fn rest_array_owns_a_snapshot_of_excess_arguments() {
+    let cells = [Cell::new(Value::Null), Cell::new(Value::Integer(42))];
+    let supplied = FunctionArgs::from_cell_slice(&cells);
+    let rest = bytecode_arguments(AbcMethodFlags::NEED_REST, 1, supplied, |_| unreachable!());
+    let all = bytecode_arguments(AbcMethodFlags::NEED_REST, 0, supplied, |_| unreachable!());
+    cells[1].set(Value::Undefined);
+    assert_eq!(rest.length(), 1);
+    assert!(matches!(rest.get(0), Some(Value::Integer(42))));
+    assert_eq!(all.length(), 2);
+    assert!(matches!(all.get(0), Some(Value::Null)));
+    assert!(matches!(all.get(1), Some(Value::Integer(42))));
+}
+
 /// Represents a single activation of a given AVM2 function or keyframe.
 pub struct Activation<'a, 'gc: 'a> {
     /// This represents the outer scope of the method that is executing.
@@ -261,13 +320,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         signature: &[ResolvedParamConfig<'gc>],
         user_arguments: FunctionArgs<'_, 'gc>,
     ) -> Vec<Value<'gc>> {
-        let mut all_arguments = Vec::with_capacity(user_arguments.len());
-
-        // Unfortunately we need to allocate now: we need to put all the
-        // arguments we just processed into a Vec, so `arguments` or `rest`
-        // can put them into an ArrayObject. The missing argument check
-        // in `init_from_method` ensures that we have at least `signature.len()`
-        // arguments on the stack right now.
+        // Native variadic calls need one contiguous slice, including defaults.
+        let mut all_arguments = Vec::with_capacity(user_arguments.len().max(signature.len()));
         for i in 0..signature.len() {
             let arg = self.stack.peek(signature.len() - i - 1);
             all_arguments.push(arg);
@@ -293,23 +347,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         user_arguments: FunctionArgs<'_, 'gc>,
         callee: Option<FunctionObject<'gc>>,
     ) -> ArrayObject<'gc> {
-        let all_arguments = self.collect_all_arguments(signature, user_arguments);
-
-        let args_array = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
-            if let Some(rest_args) = all_arguments.get(signature.len()..) {
-                ArrayStorage::from_args(rest_args)
-            } else {
-                ArrayStorage::new(0)
-            }
-        } else if method
-            .method()
-            .flags
-            .contains(AbcMethodFlags::NEED_ARGUMENTS)
-        {
-            ArrayStorage::from_args(&all_arguments[..user_arguments.len()])
-        } else {
-            unreachable!();
-        };
+        let args_array = bytecode_arguments(
+            method.method().flags,
+            signature.len(),
+            user_arguments,
+            |depth| self.stack.peek(depth),
+        );
 
         let args_object = ArrayObject::from_storage(self.context, args_array);
 

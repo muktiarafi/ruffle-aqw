@@ -197,10 +197,6 @@ impl<'gc> Bitmap<'gc> {
         Self::new_with_bitmap_data(mc, id, bitmap_data, smoothing, movie)
     }
 
-    pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
-        Self(Gc::new(mc, (*self.0).clone()))
-    }
-
     // Important - we read 'width' and 'height' from the cached
     // values on this object. See the definition of these fields
     // for more information
@@ -217,6 +213,8 @@ impl<'gc> Bitmap<'gc> {
     }
 
     pub fn set_pixel_snapping(self, value: PixelSnapping) {
+        // AQW build: it's drawn differently (see `replay::lean_render`).
+        super::replay::mark_dirty(&self.base());
         self.0.pixel_snapping.set(value);
     }
 
@@ -283,6 +281,8 @@ impl<'gc> Bitmap<'gc> {
     }
 
     pub fn set_smoothing(self, smoothing: bool) {
+        // AQW build: it's drawn differently (see `replay::lean_render`).
+        super::replay::mark_dirty(&self.base());
         self.0.smoothing.set(smoothing);
     }
 
@@ -392,7 +392,7 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
         if !context.is_offscreen
             && !self
                 .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
+                .intersects(&crate::display_object::interp::cull_bounds(context.stage.view_bounds()))
         {
             // Off-screen; culled
             return;

@@ -134,6 +134,19 @@ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F,
     }
 }
 
+/// AQW build: an error with the errors that caused it ("error sending request for url (..):
+/// connection closed before message completed").
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
     for ExternalNavigatorBackend<F, I>
 {
@@ -228,23 +241,53 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     error: Error::FetchError("Network unavailable".to_string()),
                 })?;
 
-                let mut request_builder = match request.method() {
-                    NavigationMethod::Get => client.get(processed_url.clone()),
-                    NavigationMethod::Post => client.post(processed_url.clone()),
+                let build_request = || {
+                    let mut request_builder = match request.method() {
+                        NavigationMethod::Get => client.get(processed_url.clone()),
+                        NavigationMethod::Post => client.post(processed_url.clone()),
+                    };
+                    let (body_data, mime) = request.body().clone().unwrap_or_default();
+                    for (name, val) in request.headers().iter() {
+                        request_builder = request_builder.header(name, val);
+                    }
+                    request_builder.header("Content-Type", &mime).body(body_data)
                 };
-                let (body_data, mime) = request.body().clone().unwrap_or_default();
-                for (name, val) in request.headers().iter() {
-                    request_builder = request_builder.header(name, val);
-                }
-                request_builder = request_builder.header("Content-Type", &mime);
 
-                request_builder = request_builder.body(body_data);
+                // AQW build: a request that fails before any answer arrives is tried again, twice
+                // at most (after 0.3 s and 1 s). The game takes one failed download as final: a
+                // map file that could not be fetched is "Loading Map Files... Failed!" and a
+                // logout (seen in a session of 2026-11-19: "error sending request" for one map
+                // file between dozens of files that loaded), and on macOS a DNS or connection
+                // hiccup while the game started left the window blank. Only GETs: repeating a
+                // POST could repeat an action (e.g. a login).
+                let response = {
+                    let mut attempt = 0;
+                    loop {
+                        match spawn_tokio(build_request().send()).await {
+                            Err(e)
+                                if attempt < 2
+                                    && request.method() == NavigationMethod::Get
+                                    && (e.is_connect() || e.is_request() || e.is_timeout()) =>
+                            {
+                                attempt += 1;
+                                tracing::warn!(
+                                    "Request for {processed_url} failed ({}); trying again ({attempt} of 2)",
+                                    error_chain(&e)
+                                );
+                                let wait = if attempt == 1 { 300 } else { 1000 };
+                                Timer::after(Duration::from_millis(wait)).await;
+                            }
+                            response => break response,
+                        }
+                    }
+                };
 
-                let response = spawn_tokio(request_builder.send()).await.map_err(|e| {
+                let response = response.map_err(|e| {
                     let inner = if e.is_connect() {
                         Error::InvalidDomain(processed_url.to_string())
                     } else {
-                        Error::FetchError(e.to_string())
+                        // (With its causes: the first line alone is "error sending request".)
+                        Error::FetchError(error_chain(&e))
                     };
                     ErrorResponse {
                         url: processed_url.to_string(),

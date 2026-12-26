@@ -105,8 +105,9 @@ impl BlurFilter {
         }
     }
 
-    fn pipeline(&self, descriptors: &Descriptors, msaa_sample_count: u32) -> &wgpu::RenderPipeline {
+    pub(crate) fn pipeline(&self, descriptors: &Descriptors, msaa_sample_count: u32) -> &wgpu::RenderPipeline {
         self.pipelines.get_or_init(msaa_sample_count, || {
+            let _timer = crate::perf_counters::timers::Scoped::new(crate::perf_counters::timers::PIPELINE);
             let label = create_debug_label!("Blur Filter ({} msaa)", msaa_sample_count);
             descriptors
                 .device
@@ -155,43 +156,49 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
+        // A glow or shadow can still need its composite with a zero-width blur.
+        // Return the same no-blur result without preparing either scratch texture.
+        if filter.impotent() {
+            return None;
+        }
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
+
+        // AQW build: with running sums where that's faster (see `filters::blur_sums`).
+        let sums = &descriptors.filters.batch.sums;
+        if sample_count == 1
+            && format == wgpu::TextureFormat::Rgba8Unorm
+            && source.point == (0, 0)
+            && source.size == (source.texture.width(), source.texture.height())
+            && filter.blur_x > swf::Fixed16::ONE
+            && filter.blur_y > swf::Fixed16::ONE
+            // (A dispatch takes 65,535 workgroups of 64 x 64 pixels at most.)
+            && source.size.0.max(source.size.1) <= 8192
+            && sums.enabled(descriptors, super::batch::Channels::All)
+        {
+            let (width, height) = source.size;
+            let slot = super::batch::Slot { x: 0, y: 0, width, height };
+            return Some(sums.blur(
+                descriptors,
+                texture_pool,
+                draw_encoder,
+                staging_belt,
+                &source.texture.create_view(&Default::default()),
+                source.size,
+                &[(slot, Some(filter.clone()))],
+                super::batch::Channels::All,
+            ));
+        }
         let pipeline = self.pipeline(descriptors, sample_count);
 
-        let mut flip = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
-        let mut flop = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
+        let mut previous: Option<CommandTarget> = None;
+        let mut next = None;
 
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
 
         let source_view = source.texture.create_view(&Default::default());
-        let mut first = true;
         for _ in 0..(filter.num_passes() as usize) {
             for i in 0..2 {
                 let horizontal = i % 2 == 0;
@@ -207,25 +214,39 @@ impl BlurFilter {
                     continue;
                 }
 
-                let (previous_view, previous_vertices, previous_width, previous_height) = if first {
-                    first = false;
-                    (
-                        &source_view,
-                        self.vertex_buffer.slice(..),
-                        source.texture.width() as f32,
-                        source.texture.height() as f32,
+                let (previous_view, previous_vertices, previous_width, previous_height) =
+                    if let Some(input) = &previous {
+                        (
+                            input.color_view(),
+                            descriptors.quad.filter_vertices.slice(..),
+                            input.width() as f32,
+                            input.height() as f32,
+                        )
+                    } else {
+                        (
+                            &source_view,
+                            self.vertex_buffer.slice(..),
+                            source.texture.width() as f32,
+                            source.texture.height() as f32,
+                        )
+                    };
+                // A single active direction with one pass needs only one target.
+                // Keep the previous input alive while allocating the next output.
+                let target = next.get_or_insert_with(|| {
+                    CommandTarget::new(
+                        descriptors,
+                        texture_pool,
+                        wgpu::Extent3d {
+                            width: source.size.0,
+                            height: source.size.1,
+                            depth_or_array_layers: 1,
+                        },
+                        format,
+                        sample_count,
+                        RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                        draw_encoder,
                     )
-                } else {
-                    (
-                        flip.color_view(),
-                        descriptors
-                            .quad
-                            .vertex_buffer
-                            .slice(descriptors.quad.vertices_filter.clone()),
-                        flip.width() as f32,
-                        flip.height() as f32,
-                    )
-                };
+                });
 
                 // See this article for additional information on the fractional blur algorithm, as this
                 // implementation was inspired by it: https://fgiesen.wordpress.com/2012/08/01/fast-blurs-2/
@@ -274,21 +295,16 @@ impl BlurFilter {
                     descriptors,
                     draw_encoder,
                     pipeline,
-                    &flop,
+                    target,
                     previous_view,
                     previous_vertices,
                 );
 
-                std::mem::swap(&mut flip, &mut flop);
+                std::mem::swap(&mut previous, &mut next);
             }
         }
 
-        if first {
-            // Nothing happened, don't return an empty unused texture
-            None
-        } else {
-            Some(flip)
-        }
+        previous
     }
 
     fn render_with_uniform_buffers(
@@ -323,6 +339,7 @@ impl BlurFilter {
                 ],
             });
 
+        crate::perf_counters::inc(crate::perf_counters::RENDER_PASS);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!("Blur filter").as_deref(),
             color_attachments: &[destination.color_attachments()],
@@ -334,9 +351,9 @@ impl BlurFilter {
 
         render_pass.set_vertex_buffer(0, vertices);
         render_pass.set_index_buffer(
-            descriptors.quad.index_buffer.slice(..),
+            descriptors.quad.indices.slice(..),
             wgpu::IndexFormat::Uint32,
         );
-        render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+        render_pass.draw_indexed(0..6, 0, 0..1);
     }
 }

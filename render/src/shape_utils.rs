@@ -329,10 +329,17 @@ impl PendingPath {
     fn push_path(&mut self, segment: PathSegment) {
         self.segments.push(segment);
     }
+}
 
-    fn to_draw_commands(&self) -> impl '_ + Iterator<Item = DrawCommand> {
-        self.segments.iter().flat_map(PathSegment::to_draw_commands)
-    }
+/// A segment starts with a MoveTo. Each following command consumes one
+/// point (line) or two (quadratic). Round the lower bound to a normal
+/// growth step so a single extra line does not double a nearly full
+/// allocation just below that step (e.g. 63 to 126 for 64 commands).
+fn collect_draw_commands(segments: &[PathSegment]) -> Vec<DrawCommand> {
+    let minimum: usize = segments.iter().map(|s| 1 + s.points.len() / 2).sum();
+    let mut commands = Vec::with_capacity(minimum.max(4).next_power_of_two());
+    commands.extend(segments.iter().flat_map(PathSegment::to_draw_commands));
+    commands
 }
 
 #[derive(Clone, Debug)]
@@ -397,8 +404,6 @@ pub struct ShapeConverter<'a> {
 }
 
 impl<'a> ShapeConverter<'a> {
-    const DEFAULT_CAPACITY: usize = 512;
-
     fn from_shape(shape: &'a swf::Shape) -> Self {
         ShapeConverter {
             iter: shape.shape.iter(),
@@ -415,7 +420,7 @@ impl<'a> ShapeConverter<'a> {
             fills: vec![PendingPath::new(); shape.styles.fill_styles.len()],
             strokes: vec![PendingPath::new(); shape.styles.line_styles.len()],
 
-            commands: Vec::with_capacity(Self::DEFAULT_CAPACITY),
+            commands: Vec::new(),
 
             winding_rule: if shape.flags.contains(swf::ShapeFlag::NON_ZERO_WINDING_RULE) {
                 FillRule::NonZero
@@ -537,6 +542,11 @@ impl<'a> ShapeConverter<'a> {
     fn flush_layer(&mut self) {
         self.flush_paths();
 
+        // A fill emits at most one path per style. Start with one per style
+        // for this layer, capped for sparse tables. A stroke can emit many.
+        let styles = self.fills.len() + self.strokes.len();
+        self.commands.reserve(styles.min(512));
+
         // Draw fills, and then strokes.
         // Paths are drawn in order of style id, not based on the order of the draw commands.
         for (i, path) in self.fills.iter_mut().enumerate() {
@@ -548,7 +558,7 @@ impl<'a> ShapeConverter<'a> {
             let style = unsafe { self.fill_styles.get_unchecked(i) };
             self.commands.push(DrawPath::Fill {
                 style,
-                commands: path.to_draw_commands().collect(),
+                commands: collect_draw_commands(&path.segments),
                 winding_rule: self.winding_rule,
             });
             path.segments.clear();
@@ -560,6 +570,7 @@ impl<'a> ShapeConverter<'a> {
         for (i, path) in self.strokes.iter_mut().enumerate() {
             debug_assert!(i < self.line_styles.len());
             let style = unsafe { self.line_styles.get_unchecked(i) };
+            self.commands.reserve(path.segments.len());
             for segment in &path.segments {
                 if segment.is_empty() {
                     continue;
@@ -567,7 +578,7 @@ impl<'a> ShapeConverter<'a> {
                 self.commands.push(DrawPath::Stroke {
                     style,
                     is_closed: segment.is_closed(),
-                    commands: segment.to_draw_commands().collect(),
+                    commands: collect_draw_commands(std::slice::from_ref(segment)),
                 });
             }
             path.segments.clear();
@@ -1425,6 +1436,75 @@ mod tests {
             winding_rule: FillRule::EvenOdd,
         }];
         assert_eq!(commands, expected);
+    }
+
+    #[test]
+    fn reserved_commands_match_mixed_curves_lines_and_moves() {
+        let point = |x: i32, control| Point {
+            x: Twips::new(x),
+            y: Twips::new(x * 3),
+            is_bezier_control: control,
+        };
+        let mut segments = Vec::new();
+        let mut expected = Vec::new();
+        for n in [1, 2, 3, 4, 8, 17, 64, 127] {
+            let mut segment = PathSegment::new(swf::Point::ZERO);
+            expected.push(DrawCommand::MoveTo(swf::Point::ZERO));
+            for i in 1..=n {
+                let end = point(i * 2, false);
+                if n == 64 || (n != 127 && i % 2 == 0) {
+                    let control = point(i * 2 - 1, true);
+                    segment.add_point(control);
+                    expected.push(DrawCommand::QuadraticCurveTo {
+                        control: control.into(),
+                        anchor: end.into(),
+                    });
+                } else {
+                    expected.push(DrawCommand::LineTo(end.into()));
+                }
+                segment.add_point(end);
+            }
+            segments.push(segment);
+            assert_eq!(collect_draw_commands(&segments), expected);
+        }
+    }
+
+    #[test]
+    fn path_storage_grows_for_disconnected_strokes_and_new_layers() {
+        let mut records = Vec::new();
+        for i in 0..520 {
+            records.push(ShapeRecord::StyleChange(Box::new(swf::StyleChangeData {
+                move_to: Some(swf::Point::from_pixels(i as f64, 0.0)),
+                fill_style_0: None,
+                fill_style_1: None,
+                line_style: Some(1),
+                new_styles: (i == 517).then(|| swf::ShapeStyles {
+                    fill_styles: Vec::new(),
+                    line_styles: vec![LineStyle::default()],
+                }),
+            })));
+            records.push(ShapeRecord::StraightEdge {
+                delta: PointDelta::from_pixels(0.0, 1.0),
+            });
+        }
+        let mut shape = build_shape(records);
+        shape.styles.line_styles.push(LineStyle::default());
+        let converter = ShapeConverter::from_shape(&shape);
+        assert_eq!(converter.commands.capacity(), 0);
+        let paths = converter.into_commands();
+        assert_eq!(paths.len(), 520);
+        for (i, path) in paths.iter().enumerate() {
+            let DrawPath::Stroke { style, is_closed, commands } = path else {
+                panic!("unexpected fill");
+            };
+            assert!(!*is_closed);
+            assert_eq!(std::ptr::eq(*style, &shape.styles.line_styles[0]), i < 517);
+            let x = i as f64;
+            assert_eq!(commands.as_slice(), &[
+                DrawCommand::MoveTo(swf::Point::from_pixels(x, 0.0)),
+                DrawCommand::LineTo(swf::Point::from_pixels(x, 1.0)),
+            ]);
+        }
     }
 
     /// A solid square with one edge flipped (fillstyle0 instead of fillstyle1).

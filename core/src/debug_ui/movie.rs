@@ -332,6 +332,7 @@ pub fn open_character_button(ui: &mut Ui, character: Character) {
     let name = match character {
         Character::EditText(_) => "EditText",
         Character::Graphic(_) => "Graphic",
+        Character::Sprite(_) => "Sprite",
         Character::MovieClip(_) => "MovieClip",
         Character::Bitmap { .. } => "Bitmap",
         Character::Avm1Button(_) => "Avm1Button",
