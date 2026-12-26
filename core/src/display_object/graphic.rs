@@ -595,8 +595,9 @@ pub mod shared_shapes {
     /// its own, and `get` reads the tag again from the movie's data. What a frame needs
     /// without the parse (id, bounds, record count, bitmap ids) is kept here. A background
     /// tessellation reads it on its worker thread (`ShapeJob::Lazy`), not in the frame; a
-    /// shape that was hit-tested keeps its parse for good (the mouse comes back to what it
-    /// was over). Without the switch, and for shapes made in memory, the parse is always
+    /// shape that was hit-tested keeps its parse for some minutes (the mouse comes back to what
+    /// it was over; Turu: not for good, in a session of days that is every shape the mouse ever
+    /// crossed). Without the switch, and for shapes made in memory, the parse is always
     /// held, as before.
     pub struct LazyShape {
         pub id: swf::CharacterId,
@@ -608,7 +609,7 @@ pub mod shared_shapes {
         /// The tag's body and the DefineShape version; none for a shape made in memory.
         source: Option<(SwfSlice, u8)>,
         parsed: Mutex<Option<Arc<swf::Shape>>>,
-        /// `TICK` at its last use, or `KEPT`.
+        /// `TICK` at its last use (after a hit test, `PICK_TICKS` later than that), or `KEPT`.
         used: AtomicU32,
         this: Weak<LazyShape>,
     }
@@ -619,6 +620,8 @@ pub mod shared_shapes {
     const SWEEP_FRAMES: u32 = 64;
     /// Sweeps a parse is held for after its last use.
     const KEEP_TICKS: u32 = 6;
+    /// Turu: how many sweeps longer a parse is held for after a hit test (about 5 minutes).
+    const PICK_TICKS: u32 = 112;
 
     /// (`SWEEP_FRAMES`, `KEEP_TICKS`); with `RUFFLE_TEST_LAZY_SHAPES_EAGER` (testing) a parse
     /// is dropped in the frame after its last use, so that nearly every use reads the tag
@@ -647,7 +650,7 @@ pub mod shared_shapes {
         /// Whether this thread runs the frames (it calls `sweep`).
         static RUNS_FRAMES: Cell<bool> = const { Cell::new(false) };
     }
-    /// Lazy shapes whose parse is held for good since a hit test.
+    /// Times a hit test made a lazy shape's parse be held for longer.
     static PICKED: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Clone, Copy)]
@@ -813,10 +816,9 @@ pub mod shared_shapes {
 
         /// The parse: the one held, or read from the tag again (and then held for a while).
         pub fn get(&self) -> Arc<swf::Shape> {
-            if self.used.load(Ordering::Relaxed) != KEPT {
-                self.used
-                    .store(TICK.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
+            // (Never earlier: a hit test may have set it ahead, and `KEPT` is the latest.)
+            self.used
+                .fetch_max(TICK.load(Ordering::Relaxed), Ordering::Relaxed);
             let shape = {
                 let mut parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(shape) = parsed.as_ref() {
@@ -838,10 +840,13 @@ pub mod shared_shapes {
             shape
         }
 
-        /// The parse for a hit test, from now on held for good: what the mouse was over once
-        /// it is over again, and a hit test runs in the frame.
+        /// The parse for a hit test, held for longer (`PICK_TICKS`): what the mouse was over
+        /// once it is over again, and a hit test runs in the frame.
+        ///
+        /// Turu: Mugetsu holds it for good.
         pub fn get_for_pick(&self) -> Arc<swf::Shape> {
-            if self.used.swap(KEPT, Ordering::Relaxed) != KEPT {
+            let now = TICK.load(Ordering::Relaxed);
+            if self.used.fetch_max(now + PICK_TICKS, Ordering::Relaxed) <= now {
                 PICKED.fetch_add(1, Ordering::Relaxed);
             }
             self.get()
@@ -892,7 +897,19 @@ pub mod shared_shapes {
         {
             return;
         }
-        let now = TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        TICK.fetch_add(1, Ordering::Relaxed);
+        drop_unused(keep_ticks);
+    }
+
+    /// Turu: drops every parse that can be read again, however lately it was used: memory is
+    /// short (`tessellation_cache::evict_unused`), and a paused player sweeps nothing.
+    pub fn drop_all() {
+        drop_unused(0);
+    }
+
+    /// Drops the parses not used for `keep_ticks` sweeps; with 0, all but the `KEPT` ones.
+    fn drop_unused(keep_ticks: u32) {
+        let now = TICK.load(Ordering::Relaxed);
         let mut dropped = Vec::new();
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -904,7 +921,7 @@ pub mod shared_shapes {
                 if used == KEPT {
                     return false;
                 }
-                if now.wrapping_sub(used) < keep_ticks {
+                if now.saturating_sub(used) < keep_ticks {
                     return true;
                 }
                 let parse = lazy
@@ -943,8 +960,8 @@ pub mod shared_shapes {
     }
 
     /// (Parses dropped when idle, parses made from a tag after its load, of those on the
-    /// frames' thread, parses held now that may be dropped, shapes whose parse is held for
-    /// good since a hit test), for the perf log.
+    /// frames' thread, parses held now that may be dropped, hit tests that made one be
+    /// held for longer), for the perf log.
     pub fn lazy_counts() -> (u64, u64, u64, usize, u64) {
         if lazy().is_some_and(|options| options.trace_scan) {
             let batch = SCAN_TIMES.with(Cell::take);
@@ -1096,6 +1113,43 @@ pub mod shared_shapes {
             bytes[0] ^= 1;
             assert!(!source_matches(Some(&source), &bytes));
             assert!(!source_matches(None, &bytes));
+        });
+    }
+
+    /// Turu: a parse goes some sweeps after its last use, later after a hit test, and at once
+    /// when memory is short. (The only test that moves `TICK`: nothing sweeps in the others.)
+    #[test]
+    fn idle_parses_are_dropped_also_after_a_hit_test() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let movie = crate::tag_utils::SwfMovie::new(mc, crate::aqw_bench::root_movie());
+            let bytes = [1, 0, 0, 1, 0x40, 7, 0, 0, 0, 0x10, 0];
+            let shape = || {
+                swf::read::Reader::new(&bytes, 8)
+                    .read_define_shape(1)
+                    .unwrap()
+            };
+            let lazy = || LazyShape::holding(shape(), Some((SwfSlice::from(movie), 1)));
+            let held = |lazy: &LazyShape| lazy.parsed.lock().unwrap().is_some();
+            let sweeps = |n: u32| {
+                TICK.fetch_add(n, Ordering::Relaxed);
+                drop_unused(KEEP_TICKS);
+            };
+            let (drawn, picked, kept) = (lazy(), lazy(), LazyShape::kept(shape()));
+            drawn.get();
+            picked.get_for_pick();
+            // (A draw after the hit test doesn't shorten it.)
+            picked.get();
+            sweeps(KEEP_TICKS - 1);
+            assert!(held(&drawn) && held(&picked));
+            sweeps(1);
+            assert!(!held(&drawn) && held(&picked));
+            sweeps(PICK_TICKS);
+            assert!(!held(&picked));
+
+            let picked = lazy();
+            picked.get_for_pick();
+            drop_all();
+            assert!(!held(&picked) && held(&kept));
         });
     }
 

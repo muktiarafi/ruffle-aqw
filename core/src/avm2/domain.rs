@@ -417,6 +417,10 @@ impl<'gc> Domain<'gc> {
                 cc.trace(class);
             }
         }
+        // Turu: no longer left out. Marking goes on over the next frames, and what the movie
+        // defines in them (a later `DoABC` tag) is only reached through this domain: skipped, it
+        // would be swept while the domain still names it.
+        cell.aqw_skip.borrow_mut().remove(&movie);
     }
 
     /// AQW build: removes the definitions of `movie`, which nothing else uses, before the
@@ -546,3 +550,21 @@ impl PartialEq for Domain<'_> {
 }
 
 impl Eq for Domain<'_> {}
+
+/// Turu: a movie found in use is traced with its domain again for the rest of the cycle: what
+/// it defines while marking goes on is reached through nothing else.
+#[test]
+fn a_revived_movie_is_no_longer_left_out() {
+    struct Nothing;
+    impl<'gc> gc_arena::collect::Trace<'gc> for Nothing {
+        fn trace_gc(&mut self, _: Gc<'gc, ()>) {}
+        fn trace_gc_weak(&mut self, _: gc_arena::GcWeak<'gc, ()>) {}
+    }
+    gc_arena::arena::rootless_mutate(|mc| {
+        let domain = Domain::uninitialized_domain(mc, None);
+        domain.aqw_skip_movies([1, 2]);
+        domain.aqw_trace_movie(1, &mut Nothing);
+        assert!(!domain.aqw_skips(1));
+        assert!(domain.aqw_skips(2));
+    });
+}

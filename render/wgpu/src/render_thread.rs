@@ -240,7 +240,7 @@ impl<T: RenderTarget + 'static> UploadHost for ProxyHost<'_, T> {
         .bitmap_fill(bitmap)
     }
 
-    fn make_room(&mut self) {
+    fn make_room(&mut self) -> crate::shape_uploads::Room {
         let mut backend = self.proxy.backend_for("out of memory for a shape");
         BackendUploadHost {
             backend: &mut backend.0,

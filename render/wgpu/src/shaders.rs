@@ -298,6 +298,11 @@ mod tests {
             ("glow", include_str!("../shaders/filter/glow.wgsl"), true),
             ("bevel", include_str!("../shaders/filter/bevel.wgsl"), true),
             (
+                "gradient_glow",
+                include_str!("../shaders/filter/gradient_glow.wgsl"),
+                true,
+            ),
+            (
                 "displacement_map",
                 include_str!("../shaders/filter/displacement_map.wgsl"),
                 true,
@@ -335,6 +340,10 @@ mod tests {
         for (name, source) in [
             ("blur", include_str!("../shaders/filter/batch_blur.wgsl")),
             ("glow", include_str!("../shaders/filter/batch_glow.wgsl")),
+            (
+                "color_matrix",
+                include_str!("../shaders/filter/batch_color_matrix.wgsl"),
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));

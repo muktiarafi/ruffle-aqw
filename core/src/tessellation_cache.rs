@@ -414,13 +414,21 @@ fn clock() -> u32 {
     CLOCK.with(Cell::get)
 }
 
+/// Turu: `evict_unused`'s seconds when memory is short, or the user asked to free it.
+const MEMORY_SHORT_SECS: u32 = 30;
+
 /// AQW build: frees the tessellations (GPU geometry) of shapes not drawn in the last
 /// `unused_secs` seconds; a shape drawn again later is tessellated again. AQW keeps every
 /// gear SWF it ever loaded, so a long session (AFK in a busy town, players coming and going)
 /// kept growing ~500 MB of shape geometry an hour, until a 4 GB card ran out (players arriving
 /// drawn without their gear). Only used while the GPU's memory is nearly full. Returns how many
 /// tessellations were freed.
+///
+/// Turu: with `MEMORY_SHORT_SECS` or less the shapes' parses go too.
 pub fn evict_unused(unused_secs: u32) -> usize {
+    if unused_secs <= MEMORY_SHORT_SECS {
+        crate::display_object::graphic::shared_shapes::drop_all();
+    }
     let cutoff = clock().saturating_sub(unused_secs);
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();

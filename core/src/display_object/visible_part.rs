@@ -201,13 +201,17 @@ fn stepped((from, to): (u32, u32), size: u32) -> (u32, u32) {
 fn reach(filters: &[Filter]) -> Option<(f64, f64)> {
     let blur = |x: f64, y: f64, passes: u8| {
         let one = |size: f64| {
-            if size > 1.0 {
-                ((size - 1.0) / 2.0).ceil() + 1.0
-            } else {
-                0.0
+            // Turu: (the renderer blurs no wider than this.)
+            let size = size.min(255.0);
+            if size <= 1.0 {
+                return 0.0;
             }
+            let reach = (((size - 1.0) / 2.0).ceil() + 1.0) * f64::from(passes);
+            // Turu: without the running sums a wide blur is drawn smaller and stretched
+            // again, which takes in up to 8 pixels more (see `blur_physical_margin_px`).
+            if size > 24.0 { reach + 8.0 } else { reach }
         };
-        (one(x) * f64::from(passes), one(y) * f64::from(passes))
+        (one(x), one(y))
     };
     let mut reach = (0.0, 0.0);
     for filter in filters {
@@ -313,6 +317,16 @@ mod tests {
             assert_eq!(history.redraw(n, full, Some(at), &filters), None);
         }
         assert!(history.redraw(113, full, Some(at), &filters).is_some());
+    }
+
+    /// Turu: a wide blur also needs the pixels its smaller picture is stretched from.
+    #[test]
+    fn a_wide_blur_reaches_further() {
+        let one = |size, passes| reach(&[blur(size, passes)]).unwrap().0;
+        assert_eq!(one(24.0, 2), 26.0);
+        assert_eq!(one(25.0, 2), 34.0);
+        assert_eq!(one(400.0, 1), one(255.0, 1));
+        assert_eq!(one(1.0, 3), 0.0);
     }
 
     #[test]

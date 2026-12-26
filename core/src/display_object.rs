@@ -353,6 +353,28 @@ fn expand_rect_with_blur(
     }
 }
 
+/// Turu: `rect` and the way to where a filter moves it (a shadow's `distance` and `angle`).
+fn moved_blur_rect(
+    mut rect: Rectangle<Twips>,
+    distance: swf::Fixed16,
+    angle: swf::Fixed16,
+) -> Rectangle<Twips> {
+    let (distance, angle) = (distance.to_f64(), angle.to_f64());
+    let x = Twips::from_pixels(angle.cos() * distance);
+    let y = Twips::from_pixels(angle.sin() * distance);
+    if x < Twips::ZERO {
+        rect.x_min += x;
+    } else {
+        rect.x_max += x;
+    }
+    if y < Twips::ZERO {
+        rect.y_min += y;
+    } else {
+        rect.y_max += y;
+    }
+    rect
+}
+
 /// Turu: computes the render-cache destination rect for `filter`, intersecting
 /// `Filter::calculate_dest_rect` with the physical maximum reach of `blur.rs`'s 255-px kernel so
 /// large Retina/HiDPI blurs (e.g. `Blur(142, q=3)` scaled 2-3x) do not allocate 3-6 MP textures
@@ -373,24 +395,16 @@ pub(crate) fn render_filter_dest_rect(
         Filter::GlowFilter(f) => {
             expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes())
         }
-        Filter::DropShadowFilter(f) => {
-            let mut rect = expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes());
-            let distance = f.distance.to_f64();
-            let angle = f.angle.to_f64();
-            let x = Twips::from_pixels(angle.cos() * distance);
-            let y = Twips::from_pixels(angle.sin() * distance);
-            if x < Twips::ZERO {
-                rect.x_min += x;
-            } else {
-                rect.x_max += x;
-            }
-            if y < Twips::ZERO {
-                rect.y_min += y;
-            } else {
-                rect.y_max += y;
-            }
-            rect
-        }
+        Filter::DropShadowFilter(f) => moved_blur_rect(
+            expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes()),
+            f.distance,
+            f.angle,
+        ),
+        Filter::GradientGlowFilter(f) => moved_blur_rect(
+            expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes()),
+            f.distance,
+            f.angle,
+        ),
         Filter::BevelFilter(f) => {
             let mut rect = expand_rect_with_blur(source_rect, f.blur_x, f.blur_y, f.num_passes());
             let distance = f.distance.to_f64();
@@ -2369,8 +2383,11 @@ pub fn render_base<'gc>(
             || !options.apply_transform
             || !options.apply_matrix
             || !options.skip_masks
+            || context.stencil_mask_depth != 0
+            || context.commands.drawing_mask()
         {
-            // Turu: a draw it isn't for (into another picture, or without its transform).
+            // Turu: a draw it isn't for (into another picture, without its transform, or as a
+            // mask, whose outline a picture's rectangle would replace).
             draw_cache = false;
         } else if !auto_blend_object_eligible(
             this,
@@ -2830,6 +2847,8 @@ pub fn render_base<'gc>(
             && options.apply_transform
             && options.apply_matrix
             && options.skip_masks
+            && context.stencil_mask_depth == 0
+            && !context.commands.drawing_mask()
             && auto_blend_object_eligible(this, blend_mode, &cur_transform.color_transform)
         {
             let mut needs_replay_dirty = false;
@@ -5538,7 +5557,9 @@ pub mod settle {
 
     pub fn keep_same_frame_marks() -> bool {
         let opts = options();
-        opts.same_frame && (opts.scripts || opts.verify)
+        // Turu: also with the marks of one frame (Safe Drawing turns `RUFFLE_LEAN_SCRIPTS`
+        // off): a goto to the frame a clip is on queues nothing with those either.
+        opts.same_frame && opts.enabled
     }
 
     pub fn lean_frames() -> bool {
@@ -7116,5 +7137,17 @@ mod auto_blend_cache_tests {
         let s_rect = render_filter_dest_rect(&shadow, src);
         assert_eq!(s_rect.x_min, Twips::from_pixels_i32(-389));
         assert_eq!(s_rect.x_max, Twips::from_pixels_i32(150 + 389 + 20));
+
+        // A gradient glow reaches as far as a shadow.
+        let glow = Filter::GradientGlowFilter(swf::GradientFilter {
+            colors: Vec::new(),
+            blur_x: swf::Fixed16::from_f32(400.0),
+            blur_y: swf::Fixed16::from_f32(255.0),
+            angle: swf::Fixed16::ZERO,
+            distance: swf::Fixed16::from_f32(20.0),
+            strength: Fixed8::ONE,
+            flags: swf::GradientFilterFlags::from_passes(3),
+        });
+        assert_eq!(render_filter_dest_rect(&glow, src), s_rect);
     }
 }

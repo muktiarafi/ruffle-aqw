@@ -572,6 +572,15 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         }
     }
 
+    /// Turu: the GPU is out of memory: lets go of every idle texture (the pools' and the cached
+    /// objects' old ones) and lets the GPU release them.
+    fn free_idle_textures(&mut self) {
+        self.cab_recycler.clear();
+        self.texture_pool.clear_idle();
+        self.offscreen_texture_pool.clear_idle();
+        crate::release_gpu_memory(&self.descriptors);
+    }
+
     /// AQW build: creates a texture; if the GPU is out of memory (2 GB laptop cards in crowded
     /// AQW rooms), frees every idle pooled texture, lets the GPU release them, and tries once
     /// more. `None` if it still doesn't fit: callers treat that like a too-large bitmap (a
@@ -596,16 +605,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::Bitmap);
             return None;
         }
-        self.cab_recycler.clear();
         tracing::warn!(
             target: "ruffle_aqw_perf",
             "GPU out of memory for a {}x{} bitmap; freeing idle textures and retrying",
             desc.size.width,
             desc.size.height
         );
-        self.texture_pool.clear_idle();
-        self.offscreen_texture_pool.clear_idle();
-        crate::release_gpu_memory(&self.descriptors);
+        self.free_idle_textures();
         let scope = self
             .descriptors
             .device
@@ -658,9 +664,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         target: "ruffle_aqw_perf",
                         "GPU out of memory for shape buffers; freeing idle textures and retrying"
                     );
-                    self.texture_pool.clear_idle();
-                    self.offscreen_texture_pool.clear_idle();
-                    crate::release_gpu_memory(&self.descriptors);
+                    self.free_idle_textures();
                 }
                 Err(_) => break,
             }
@@ -990,9 +994,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 target: "ruffle_aqw_perf",
                 "GPU out of memory for shape gradients; freeing idle textures and retrying"
             );
-            self.texture_pool.clear_idle();
-            self.offscreen_texture_pool.clear_idle();
-            crate::release_gpu_memory(&self.descriptors);
+            self.free_idle_textures();
             gradients = self.shared_gradients(&lyon_mesh.gradients);
         }
         let Some(gradients) = gradients else {
@@ -1542,9 +1544,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.ensure_presented();
             self.still_stage = None;
             self.texture_pool.layer_cache().clear();
-            self.texture_pool.clear_idle();
-            self.offscreen_texture_pool.clear_idle();
-            crate::release_gpu_memory(&self.descriptors);
+            self.free_idle_textures();
         }
         let Some(frame_output) = self.target.get_next_texture() else {
             // Attempt to recreate the swap chain in this case.
@@ -2451,12 +2451,19 @@ impl<T: RenderTarget> crate::shape_uploads::UploadHost for BackendUploadHost<'_,
         crate::mesh::PendingDrawType::bitmap(bitmap, self.source, self.backend)
     }
 
-    fn make_room(&mut self) {
+    fn make_room(&mut self) -> crate::shape_uploads::Room {
+        // Turu: (at most once a second, see there.)
+        if !crate::gpu_oom::should_make_room() {
+            return crate::shape_uploads::Room::None;
+        }
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "GPU out of memory for a shape; freeing idle textures and retrying"
+        );
         // (The last frame may hold the textures let go of here until it is submitted.)
         self.backend.ensure_presented();
-        self.backend.texture_pool.clear_idle();
-        self.backend.offscreen_texture_pool.clear_idle();
-        crate::release_gpu_memory(&self.backend.descriptors);
+        self.backend.free_idle_textures();
+        crate::shape_uploads::Room::Made
     }
 }
 
@@ -2754,8 +2761,11 @@ impl WorkerUploads {
                 unreachable!("shapes with bitmap fills aren't uploaded by workers")
             }
 
-            fn make_room(&mut self) {
+            fn make_room(&mut self) -> crate::shape_uploads::Room {
+                // Turu: without `gpu_oom::should_make_room`, whose one go a second is for the
+                // backend: used up here, it would free nothing and the shape stay empty.
                 self.0 = true;
+                crate::shape_uploads::Room::Elsewhere
             }
         }
 

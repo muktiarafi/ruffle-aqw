@@ -346,7 +346,19 @@ pub trait UploadHost {
 
     /// The GPU is out of memory: frees the idle pooled textures and lets the GPU release
     /// them, before one more attempt.
-    fn make_room(&mut self);
+    fn make_room(&mut self) -> Room;
+}
+
+/// Turu: what came of [`UploadHost::make_room`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// Idle textures were freed: worth one more attempt.
+    Made,
+    /// Nothing more to free (it was done a moment ago, or the device is lost): the shape draws
+    /// nothing.
+    None,
+    /// Only another thread can free something, and it uploads the shape then.
+    Elsewhere,
 }
 
 /// Builds the draws of a tessellated shape and uploads its geometry: what
@@ -373,16 +385,17 @@ pub fn upload_shape(
     // OOM burst doesn't stall on every shape or flood Sentry breadcrumbs); if it still fails, the
     // shape draws nothing (as without the switch).
     let mut gradients = make_gradients();
-    if gradients.is_none() && crate::gpu_oom::should_make_room() {
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU out of memory for shape gradients; freeing idle textures and retrying"
-        );
-        host.make_room();
-        gradients = make_gradients();
+    let mut room = Room::None;
+    if gradients.is_none() {
+        room = host.make_room();
+        if room == Room::Made {
+            gradients = make_gradients();
+        }
     }
     let Some(gradients) = gradients else {
-        crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeGradients);
+        if room != Room::Elsewhere {
+            crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeGradients);
+        }
         return Mesh {
             draws: Vec::new(),
             bounds,
@@ -418,17 +431,15 @@ pub fn upload_shape(
     let mut slices = lock(uploader)
         .buffers(vertex_buffer.bytes(), index_buffer.bytes())
         .ok();
-    if slices.is_none() && crate::gpu_oom::should_make_room() {
-        tracing::warn!(
-            target: "ruffle_aqw_perf",
-            "GPU out of memory for shape buffers; freeing idle textures and retrying"
-        );
-        host.make_room();
-        slices = lock(uploader)
-            .buffers(vertex_buffer.bytes(), index_buffer.bytes())
-            .ok();
-    }
     if slices.is_none() {
+        room = host.make_room();
+        if room == Room::Made {
+            slices = lock(uploader)
+                .buffers(vertex_buffer.bytes(), index_buffer.bytes())
+                .ok();
+        }
+    }
+    if slices.is_none() && room != Room::Elsewhere {
         crate::gpu_oom::warn_resource_skipped(crate::gpu_oom::OomResource::ShapeBuffers);
     }
     recycle_packing([vertex_buffer, index_buffer]);
