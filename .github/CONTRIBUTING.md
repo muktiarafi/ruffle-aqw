@@ -69,7 +69,7 @@ Pin a **release tag**, not a branch:
 
 ```toml
 # Cargo.toml: each crate you use, at the same tag
-ruffle_core = { git = "https://github.com/muktiarafi/ruffle-aqw", tag = "aqw-2.0.0-1" }
+ruffle_core = { git = "https://github.com/muktiarafi/ruffle-aqw", tag = "aqw-3.0.0-1" }
 ```
 
 or, for a submodule, check out the tag's commit. A tag never moves and its commit is never
@@ -87,12 +87,12 @@ workspace.
 |---|---|---|
 | `aqw` | the current base, with every change on top | forward only |
 | `aqw-<base>` (`aqw-1.6.0`, `aqw-2.0.0`, ...) | a base's line, frozen when the next base replaces it | forward only, for a backported fix |
-| `aqw-<base>-<n>` (`aqw-2.0.0-1`, ...) | a release on that base: `n` counts from 1 per base | never |
+| `aqw-<base>-<n>` (`aqw-3.0.0-1`, ...) | a release on that base: `n` counts from 1 per base | never |
 | `master` | upstream Ruffle | upstream's |
 
-A **base** is a Ruffle commit plus a Mugetsu version (today Ruffle `f22d29d9` + Mugetsu 2.0.0),
-and its name is the Mugetsu version (`2.0.0`). A Ruffle update without a new Mugetsu starts a new
-base all the same, named with a fourth number (`2.0.0.1`, then `2.0.0.2`), so no two bases share a
+A **base** is a Ruffle commit plus a Mugetsu version (today Ruffle 0.8.0, `cd4cb8f45`, + Mugetsu
+3.0.0), and its name is the Mugetsu version (`3.0.0`). A Ruffle update without a new Mugetsu starts a new
+base all the same, named with a fourth number (`3.0.0.1`, then `3.0.0.2`), so no two bases share a
 branch or a tag.
 
 Maintainers tag a release after a change a dependent would want (a fix, a new hook), and with
