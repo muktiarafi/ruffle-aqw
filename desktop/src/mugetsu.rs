@@ -970,6 +970,10 @@ pub fn log_folder() -> Option<&'static PathBuf> {
 /// How far a normal exit has got (see `exit_phase`): the crash record says where a crash
 /// during shutdown happened.
 static EXIT_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows' crash record reads it")
+)]
 const EXIT_PHASES: [&str; 7] = [
     "running",
     "closing: dropping the player and renderer",
@@ -986,6 +990,10 @@ pub fn set_exit_phase(phase: u8) {
 
 /// What the program was doing, for the crash record: "running", or the last closing step
 /// reached.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows' crash record reads it")
+)]
 pub fn exit_phase() -> &'static str {
     EXIT_PHASES[(EXIT_PHASE.load(Ordering::Relaxed) as usize).min(EXIT_PHASES.len() - 1)]
 }

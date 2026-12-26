@@ -539,7 +539,7 @@ pub fn stringify<'gc>(
                         result.len(),
                         tree.len()
                     );
-                } else if n % 5000 == 0 {
+                } else if n.is_multiple_of(5000) {
                     tracing::info!(target: "ruffle_aqw_perf", "JSON.stringify: {n} texts checked against the tree");
                 }
             }

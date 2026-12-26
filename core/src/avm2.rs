@@ -916,7 +916,7 @@ impl<'gc> Avm2<'gc> {
             .call_stack()
             .and_then(|stack| stack.innermost())
             .map(|method| method.translation_unit().movie())
-            .unwrap_or_else(|| activation.context.root_swf.clone());
+            .unwrap_or_else(|| *activation.context.root_swf);
         let mc = activation.gc();
         let loader_infos = activation.avm2().aqw_loader_infos(mc);
         let class = activation.avm2().classes().uncaughterrorevent;
@@ -1009,8 +1009,8 @@ pub mod aqw_errors {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0)
         });
-        if turn > 0 {
-            PAUSED.store((epoch / turn) % 2 == 1, Ordering::Relaxed);
+        if let Some(round) = epoch.checked_div(turn) {
+            PAUSED.store(round % 2 == 1, Ordering::Relaxed);
         }
     }
 

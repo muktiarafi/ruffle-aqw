@@ -2876,13 +2876,11 @@ pub fn render_base<'gc>(
                             ..Default::default()
                         }));
                         needs_replay_changed = true;
-                        needs_replay_dirty = true;
-                    } else {
-                        // Walk once more on the next SWF frame (even under lean render) so
-                        // settling advances — including when cooldown exited on this same SWF
-                        // frame and deferred the first settle step.
-                        needs_replay_dirty = true;
                     }
+                    // Without a cache yet too: walk once more on the next SWF frame (even under
+                    // lean render) so settling advances — including when cooldown exited on this
+                    // same SWF frame and deferred the first settle step.
+                    needs_replay_dirty = true;
                 } else {
                     cell.auto_blend.reset_settle();
                 }

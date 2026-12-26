@@ -1477,7 +1477,7 @@ impl Player {
                 walk(orphan, &mut orphans, &mut classes);
             });
             let mut classes: Vec<_> = classes.into_iter().collect();
-            classes.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+            classes.sort_by_key(|class| std::cmp::Reverse(class.1.1));
             const MB: f64 = 1024.0 * 1024.0;
             let top = classes
                 .iter()
