@@ -289,7 +289,10 @@ impl crate::Surface for super::Surface {
             wgt::SurfaceColorSpace::Auto => {
                 unreachable!("wgpu-core resolves `Auto` before configuring the surface")
             }
-            wgt::SurfaceColorSpace::Srgb => Some(unsafe { objc2_core_graphics::kCGColorSpaceSRGB }),
+            // Turu: untagged, as wgpu-hal had it before 30.0.2, which tags the layer as sRGB. macOS
+            // then shows the colours at the display's own strength: on a wide-gamut display the
+            // game and the UI are as vivid as they always were, not ~13% less saturated.
+            wgt::SurfaceColorSpace::Srgb => None,
             wgt::SurfaceColorSpace::ExtendedSrgbLinear => {
                 Some(unsafe { objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB })
             }
