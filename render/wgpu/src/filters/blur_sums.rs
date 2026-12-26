@@ -17,6 +17,8 @@
 //! from it. On a fast graphics card it changes nothing but the memory in use (these pages can't
 //! be shared with those that are drawn into). `RUFFLE_NO_BLUR_SUMS` turns it off,
 //! `RUFFLE_BLUR_SUMS` on for every card.
+//!
+//! Turu: not with OpenGL, unless `RUFFLE_BLUR_SUMS` asks for it (see `worth_it`).
 
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
@@ -197,6 +199,15 @@ impl Variant {
     }
 }
 
+/// Whether blurs are made with running sums on a card that can.
+///
+/// Turu: never with OpenGL. A Galaxy S24 FE's driver (Xclipse 940, OpenGL ES) crashes in
+/// `glDispatchCompute` every time, and OpenGL is what is left where nothing else starts, so it
+/// keeps to what is known to work: wide blurs are shrunk instead (`blur::should_downsample`).
+fn worth_it(backend: wgpu::Backend, integrated: bool) -> bool {
+    integrated && backend != wgpu::Backend::Gl
+}
+
 impl BlurSums {
     pub fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Self {
         let limits = device.limits();
@@ -287,7 +298,7 @@ impl BlurSums {
         static EVERYWHERE: OnceLock<bool> = OnceLock::new();
         self.supported
             && (channels == Channels::All || self.alpha.is_some())
-            && (descriptors.integrated
+            && (worth_it(descriptors.backend, descriptors.integrated)
                 || *EVERYWHERE.get_or_init(|| std::env::var_os("RUFFLE_BLUR_SUMS").is_some()))
     }
 
@@ -436,6 +447,17 @@ mod tests {
             blur_y: swf::Fixed16::from_f32(y),
             flags: swf::BlurFilterFlags::from_passes(passes),
         })
+    }
+
+    #[test]
+    fn only_integrated_graphics_without_opengl_run_sums() {
+        use wgpu::Backend;
+        for backend in [Backend::Vulkan, Backend::Dx12, Backend::Metal] {
+            assert!(worth_it(backend, true), "{backend:?}");
+            assert!(!worth_it(backend, false), "{backend:?}");
+        }
+        assert!(!worth_it(Backend::Gl, true));
+        assert!(!worth_it(Backend::Gl, false));
     }
 
     #[test]
