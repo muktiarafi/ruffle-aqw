@@ -1863,7 +1863,7 @@ pub(crate) fn draw_into_slots<'global>(
                 offset_commands(&mut list.commands, slot.x as i32, slot.y as i32);
                 // Chunks are drawn as soon as they're complete, so no pass is open here.
                 crate::segments::maybe_cut(handler.descriptors, handler.draw_encoder);
-                handler.begin_scissor(slot);
+                handler.clip_to(Some(slot));
                 list.execute(&mut handler);
             }
             handler.finish();
@@ -1933,6 +1933,41 @@ enum Order {
     Piles(super::piles::Plan),
 }
 
+/// AQW build: the clip of the draws being put together. Turu: what is wanted is kept apart from
+/// what the chunk has set, as a command may draw nothing after all (an Alpha blend with no layer
+/// above it): with only a mark for "not set yet", the clip of the draw before it stayed in force,
+/// and what followed unclipped was cut to that one tile.
+#[derive(Default)]
+struct Scissor {
+    /// What the next draw is clipped to (`None`: the whole target), also in later chunks.
+    wanted: Option<LayerRect>,
+    /// What the last `DrawCommand::Scissor` of this chunk set (`None`: the whole target, as at
+    /// the start of every chunk).
+    set: Option<LayerRect>,
+}
+
+impl Scissor {
+    /// A new chunk begins, with nothing clipped.
+    fn next_chunk(&mut self) {
+        self.set = None;
+    }
+
+    /// The rectangle to set before the next draw, if another one is in force.
+    #[inline]
+    fn before_draw(&mut self, width: u32, height: u32) -> Option<LayerRect> {
+        if self.set == self.wanted {
+            return None;
+        }
+        self.set = self.wanted;
+        Some(self.wanted.unwrap_or(LayerRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }))
+    }
+}
+
 struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     descriptors: &'encoder Descriptors,
     quality: StageQuality,
@@ -1954,12 +1989,10 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     current_textures: usize,
     /// AQW build: atlas candidates and placements of the command list being chunked.
     atlas: AtlasLevel,
-    /// AQW build: the atlas slot being drawn, re-applied at the start of every chunk.
-    layer_scissor: Option<LayerRect>,
+    /// AQW build: what is drawn is clipped to (an atlas slot, a part of the stage).
+    scissor: Scissor,
     /// A rectangle clears (see `Placed::clears`).
     clearing: bool,
-    /// Whether the pass being put together has it set.
-    scissor_set: bool,
     /// AQW build: the page blend being drawn is part of a schedule (see `super::schedule`):
     /// whether it goes on in the pass of the blends before it.
     scheduled_blend: Option<bool>,
@@ -2011,9 +2044,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             sink,
             current_textures: 0,
             atlas: AtlasLevel::default(),
-            layer_scissor: None,
+            scissor: Scissor::default(),
             clearing: false,
-            scissor_set: false,
             scheduled_blend: None,
             current: vec![],
             transforms,
@@ -2128,7 +2160,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     /// `super::schedule`), or `None` to keep the list's.
     fn schedule(&self, commands: &[Option<Command>], placed: Option<&Placed>) -> Option<Order> {
         use super::schedule::{Area, Item, let_be, plan, worth_planning};
-        if !schedule_enabled() || !page_blends_enabled() || self.layer_scissor.is_some() {
+        if !schedule_enabled() || !page_blends_enabled() || self.scissor.wanted.is_some() {
             return None;
         }
         let blends = self
@@ -2743,7 +2775,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     /// the three CPU allocations across pass breaks for this target only.
     fn emit_draw(&mut self) {
         self.current_textures = 0;
-        self.scissor_set = false;
+        self.scissor.next_chunk();
         self.sink.push(
             Chunk::Draw {
                 chunk: &self.current,
@@ -2762,29 +2794,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.vertices.clear_scratch(64 * 1024);
     }
 
-    /// AQW build: clips what follows to `rect` (an atlas slot), also in later chunks.
-    fn begin_scissor(&mut self, rect: LayerRect) {
-        self.layer_scissor = Some(rect);
-        self.scissor_set = true;
-        self.current.push(DrawCommand::Scissor(rect));
-    }
-
-    /// AQW build: clips what follows to `clip`, or no longer.
+    /// AQW build: clips what follows to `clip`, or no longer, also in later chunks. (The next
+    /// draw sets it, in the pass it is in then: see `set_scissor`.)
     fn clip_to(&mut self, clip: Option<LayerRect>) {
-        if self.layer_scissor == clip {
-            return;
-        }
-        self.layer_scissor = clip;
-        if clip.is_none() && self.scissor_set {
-            self.current.push(DrawCommand::Scissor(LayerRect {
-                x: 0,
-                y: 0,
-                width: self.width,
-                height: self.height,
-            }));
-        }
-        // (The next draw sets it, in the pass it is in then.)
-        self.scissor_set = false;
+        self.scissor.wanted = clip;
     }
 
     /// AQW build: finds the blend layers of this command list that can go into the atlas, and
@@ -3127,12 +3140,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 );
                 // Chunks are drawn as soon as they're complete, so no pass is open here.
                 crate::segments::maybe_cut(handler.descriptors, handler.draw_encoder);
-                handler.begin_scissor(LayerRect {
+                handler.clip_to(Some(LayerRect {
                     x: slot_x,
                     y: slot_y,
                     width: rect.width,
                     height: rect.height,
-                });
+                }));
                 list.execute(&mut handler);
             }
             handler.finish();
@@ -3204,7 +3217,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         else {
             return false;
         };
-        if self.needs_stencil || self.num_masks != 0 || self.layer_scissor.is_some() {
+        if self.needs_stencil || self.num_masks != 0 || self.scissor.wanted.is_some() {
             return false;
         }
         // A placement is already available. No page generation or nested drawing can
@@ -3279,7 +3292,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 );
                 let rect = exact;
                 // (Of a clipped blend, only that part of the backdrop is read.)
-                let backdrop = match self.layer_scissor {
+                let backdrop = match self.scissor.wanted {
                     Some(clip) => {
                         let (x, y) = (rect.x.max(clip.x), rect.y.max(clip.y));
                         let right = (rect.x + rect.width).min(clip.x + clip.width);
@@ -3308,7 +3321,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                             Arc::as_ptr(&placement.page),
                             rect,
                             self.needs_stencil || self.num_masks != 0,
-                            self.layer_scissor.is_some(),
+                            self.scissor.wanted.is_some(),
                             !self.current.is_empty()
                                 && matches!(self.nearest_layer, LayerRef::None)
                                 && self.sink.pending_blend.is_none()
@@ -3386,7 +3399,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil: self.num_masks > 0,
                     rect: Some(rect),
-                    clip: self.layer_scissor,
+                    clip: self.scissor.wanted,
                 });
                 self.needs_stencil = self.num_masks > 0;
             }
@@ -3447,10 +3460,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     /// AQW build: before a draw: the pass being put together clips as it has to.
     #[inline]
     fn set_scissor(&mut self) {
-        if !self.scissor_set
-            && let Some(rect) = self.layer_scissor
-        {
-            self.scissor_set = true;
+        if let Some(rect) = self.scissor.before_draw(self.width, self.height) {
             self.current.push(DrawCommand::Scissor(rect));
         }
     }
@@ -3692,7 +3702,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.num_masks > 0,
                     rect,
-                    clip: self.layer_scissor,
+                    clip: self.scissor.wanted,
                 });
                 self.needs_stencil = self.num_masks > 0;
             }
@@ -4153,4 +4163,49 @@ fn only_whole_bitmaps_use_the_static_quad() {
     );
     let shifted = PixelRegion { x_min: 1, ..full };
     assert!(bitmap_vertices(shifted, 4, 2).is_some());
+}
+
+/// Commands that draw nothing never reach `before_draw`, so a clip wanted only for them must
+/// neither be set nor hide that another one is still in force.
+#[test]
+fn the_scissor_follows_what_is_drawn() {
+    let tile = |x| LayerRect {
+        x,
+        y: 0,
+        width: 16,
+        height: 16,
+    };
+    let (a, b) = (tile(16), tile(32));
+    let whole = LayerRect {
+        width: 320,
+        height: 128,
+        ..tile(0)
+    };
+    let mut scissor = Scissor::default();
+    let draw = |scissor: &mut Scissor| scissor.before_draw(whole.width, whole.height);
+    // Unclipped from the start: nothing to set.
+    assert_eq!(draw(&mut scissor), None);
+
+    scissor.wanted = Some(a);
+    assert_eq!(draw(&mut scissor), Some(a));
+    assert_eq!(draw(&mut scissor), None);
+    // Nothing is drawn in `b`: `a` is still in force, and has to be taken back.
+    scissor.wanted = Some(b);
+    scissor.wanted = None;
+    assert_eq!(draw(&mut scissor), Some(whole));
+    assert_eq!(draw(&mut scissor), None);
+
+    // Back to the clip in force: nothing to set.
+    scissor.wanted = Some(a);
+    assert_eq!(draw(&mut scissor), Some(a));
+    scissor.wanted = Some(b);
+    scissor.wanted = Some(a);
+    assert_eq!(draw(&mut scissor), None);
+
+    // The next chunk starts unclipped: what is wanted is set again, and only that.
+    scissor.next_chunk();
+    assert_eq!(draw(&mut scissor), Some(a));
+    scissor.next_chunk();
+    scissor.wanted = None;
+    assert_eq!(draw(&mut scissor), None);
 }

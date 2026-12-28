@@ -1107,3 +1107,337 @@ fn pass_merge_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RUFFLE_NO_PASS_MERGE").is_none())
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::utils::{BufferDimensions, buffer_to_image};
+    use ruffle_render::commands::{Command, CommandHandler, RenderBlendMode};
+    use ruffle_render::matrix::Matrix;
+    use swf::{BlendMode, Color, Twips};
+
+    const W: u32 = 256;
+    const H: u32 = 128;
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+    const BLACK: Color = Color::from_rgb(0, 255);
+    const RED: Color = Color::from_rgb(0xFF0000, 255);
+    const GREEN: Color = Color::from_rgb(0x00FF00, 255);
+    const BLUE: Color = Color::from_rgb(0x0000FF, 255);
+    const WHOLE: LayerRect = rect(0, 0, W, H);
+    const A: LayerRect = rect(16, 16, 16, 16);
+    const B: LayerRect = rect(64, 32, 16, 16);
+    /// Over all of `A` and a part of `B`, and small enough for an atlas page.
+    const LAYER: LayerRect = rect(10, 10, 60, 40);
+
+    const fn rect(x: u32, y: u32, width: u32, height: u32) -> LayerRect {
+        LayerRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn holds(rect: LayerRect, x: u32, y: u32) -> bool {
+        (rect.x..rect.x + rect.width).contains(&x) && (rect.y..rect.y + rect.height).contains(&y)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// Paints everything the clip lets it.
+        Fill(Color),
+        /// Paints `LAYER`, through a layer in an atlas page.
+        Layer(Color),
+        /// A blend that is dropped: there is no layer above it to act on.
+        Dropped(BlendMode),
+        /// A blend that changes nothing, but ends the pass.
+        Break,
+    }
+
+    fn paint(color: Color, area: LayerRect) -> CommandList {
+        let mut list = CommandList::new();
+        list.draw_rect(
+            color,
+            Matrix::translate(
+                Twips::from_pixels_i32(area.x as i32),
+                Twips::from_pixels_i32(area.y as i32),
+            ) * Matrix::scale(area.width as f32, area.height as f32),
+        );
+        list
+    }
+
+    fn list(steps: &[Step]) -> CommandList {
+        let blend =
+            |color, area, mode| Command::Blend(paint(color, area), RenderBlendMode::Builtin(mode));
+        let mut list = CommandList::new();
+        list.commands.extend(steps.iter().map(|&step| match step {
+            Step::Fill(color) => paint(color, WHOLE).commands.remove(0),
+            Step::Layer(color) => blend(color, LAYER, BlendMode::Layer),
+            Step::Dropped(mode) => blend(RED, WHOLE, mode),
+            Step::Break => blend(BLACK, WHOLE, BlendMode::Difference),
+        }));
+        list
+    }
+
+    /// What the last of `steps` that paints it makes of a pixel.
+    fn painted(steps: &[Step], x: u32, y: u32) -> Option<Color> {
+        steps.iter().rev().find_map(|&step| match step {
+            Step::Fill(color) => Some(color),
+            Step::Layer(color) if holds(LAYER, x, y) => Some(color),
+            _ => None,
+        })
+    }
+
+    fn size() -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    fn assert_picture(
+        found: &image::RgbaImage,
+        wanted: impl Fn(u32, u32) -> Color,
+        what: &dyn std::fmt::Debug,
+    ) {
+        let wrong = found
+            .enumerate_pixels()
+            .filter(|&(x, y, pixel)| {
+                let color = wanted(x, y);
+                pixel.0 != [color.r, color.g, color.b, color.a]
+            })
+            .count();
+        assert_eq!(wrong, 0, "wrong pixels of {} drawing {what:?}", W * H);
+    }
+
+    /// The picture on the target `draw` returns.
+    fn picture(
+        descriptors: &Descriptors,
+        draw: impl FnOnce(
+            &Surface,
+            &mut wgpu::util::StagingBelt,
+            &DynamicTransforms,
+            &mut Scope<'_, wgpu::CommandEncoder>,
+            &mut TexturePool,
+        ) -> CommandTarget,
+    ) -> image::RgbaImage {
+        let device = &descriptors.device;
+        let surface = Surface::new(descriptors, StageQuality::Low, W, H, FORMAT);
+        let mut texture_pool = TexturePool::new();
+        let mut staging_belt = wgpu::util::StagingBelt::new(device.clone(), 1 << 16);
+        let dynamic_transforms = DynamicTransforms::new(descriptors);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // (As the backend's: drawing may cut the stream within a scope.)
+        let settings = wgpu_profiler::GpuProfilerSettings {
+            enable_timer_queries: false,
+            enable_debug_groups: false,
+            ..Default::default()
+        };
+        let profiler = wgpu_profiler::GpuProfiler::new(device, settings).unwrap();
+        let dimensions = BufferDimensions::new(W as usize, H as usize, FORMAT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(dimensions.padded_bytes_per_row) * u64::from(H),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        {
+            let mut scope = profiler.scope("Test", &mut encoder);
+            let target = draw(
+                &surface,
+                &mut staging_belt,
+                &dynamic_transforms,
+                &mut scope,
+                &mut texture_pool,
+            );
+            scope.copy_texture_to_buffer(
+                target.take_color_texture().texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(dimensions.padded_bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                size(),
+            );
+        }
+        staging_belt.finish();
+        // (An error would only leave the picture empty where another test ran out of memory: see
+        // `gpu_oom`.)
+        let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let commands = crate::segments::finish_all(descriptors, encoder);
+        let index = descriptors.queue.submit(commands);
+        if let Some(error) = crate::pop_scope(errors) {
+            panic!("the drawing wasn't submitted: {error}");
+        }
+        buffer_to_image(device, &buffer, &dimensions, Some(index), size())
+    }
+
+    /// Each command is clipped as it says, whatever the ones before it were clipped to and
+    /// whether they drew anything. (A dropped blend left what followed it clipped to the tile
+    /// drawn before it.)
+    #[test]
+    fn a_dropped_blend_leaves_no_clip_behind() {
+        use Step::{Break, Dropped, Fill, Layer};
+        let Some((_one_at_a_time, descriptors)) = crate::shape_uploads::tests::descriptors() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        for mode in [BlendMode::Alpha, BlendMode::Erase] {
+            let dropped = Dropped(mode);
+            let lists: [&[_]; 7] = [
+                &[
+                    (Some(A), Fill(RED)),
+                    (Some(B), dropped),
+                    (None, Fill(GREEN)),
+                ],
+                // Two layers of one page, the second in more than the first's clip.
+                &[
+                    (Some(A), Layer(RED)),
+                    (Some(B), dropped),
+                    (None, Layer(GREEN)),
+                ],
+                // The clip was set again in the pass after a break.
+                &[
+                    (Some(A), Fill(RED)),
+                    (Some(A), Break),
+                    (Some(A), Fill(BLUE)),
+                    (Some(B), dropped),
+                    (None, Fill(GREEN)),
+                ],
+                // The break comes after the dropped blend.
+                &[
+                    (Some(A), Fill(RED)),
+                    (Some(B), dropped),
+                    (None, Break),
+                    (None, Fill(GREEN)),
+                    (Some(B), Fill(BLUE)),
+                ],
+                // Back to the clip that is still in force, and out of it again.
+                &[
+                    (Some(A), Fill(RED)),
+                    (Some(B), dropped),
+                    (Some(A), Fill(BLUE)),
+                    (None, Fill(GREEN)),
+                    (Some(A), Fill(RED)),
+                ],
+                // From one tile to another, nothing unclipped between.
+                &[
+                    (Some(A), Fill(RED)),
+                    (None, dropped),
+                    (Some(B), Layer(BLUE)),
+                ],
+                &[
+                    (Some(B), dropped),
+                    (None, Fill(GREEN)),
+                    (Some(A), Fill(RED)),
+                ],
+            ];
+            for steps in lists {
+                let (clips, drawn): (Vec<_>, Vec<_>) = steps.iter().copied().unzip();
+                let _ = crate::perf_counters::take();
+                let found = picture(&descriptors, |surface, belt, transforms, scope, pool| {
+                    let target = CommandTarget::new(
+                        &descriptors,
+                        pool,
+                        size(),
+                        FORMAT,
+                        surface.sample_count(),
+                        RenderTargetMode::FreshWithColor(wgpu::Color::BLACK),
+                        scope,
+                    );
+                    surface.draw_onto(
+                        &target,
+                        true,
+                        Some(commands::Placed {
+                            clears: 0,
+                            clips: clips.clone(),
+                            areas: vec![still_area(size()); clips.len()],
+                        }),
+                        &descriptors,
+                        &Vec::new(),
+                        list(&drawn),
+                        belt,
+                        transforms,
+                        scope,
+                        LayerRef::None,
+                        pool,
+                    );
+                    target
+                });
+                let pages = crate::perf_counters::take()[crate::perf_counters::ATLAS_PAGES];
+                let layers = drawn.iter().any(|step| matches!(step, Layer(_)));
+                assert_eq!(pages, u32::from(layers), "atlas pages drawing {steps:?}");
+                assert_picture(
+                    &found,
+                    |x, y| {
+                        let here: Vec<_> = steps
+                            .iter()
+                            .filter(|(clip, _)| clip.is_none_or(|clip| holds(clip, x, y)))
+                            .map(|&(_, step)| step)
+                            .collect();
+                        painted(&here, x, y).unwrap_or(BLACK)
+                    },
+                    &steps,
+                );
+            }
+        }
+    }
+
+    /// Lists drawn side by side into a page stay in their slots, also next to one that draws
+    /// nothing, with and without layers of their own.
+    #[test]
+    fn lists_stay_in_their_slots() {
+        use Step::{Dropped, Fill, Layer};
+        let Some((_one_at_a_time, descriptors)) = crate::shape_uploads::tests::descriptors() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let slots = [
+            rect(0, 0, 80, 64),
+            rect(80, 0, 80, 64),
+            rect(160, 0, 80, 64),
+            rect(0, 64, 80, 64),
+        ];
+        let lists: [[&[Step]; 4]; 2] = [
+            [&[Fill(RED)], &[], &[Fill(GREEN)], &[Fill(BLUE), Fill(RED)]],
+            [
+                &[Fill(RED), Layer(BLUE)],
+                &[Dropped(BlendMode::Alpha)],
+                &[Dropped(BlendMode::Erase), Layer(GREEN)],
+                &[Fill(BLUE)],
+            ],
+        ];
+        for steps in lists {
+            let found = picture(&descriptors, |surface, belt, transforms, scope, pool| {
+                draw_into_slots(
+                    surface,
+                    &descriptors,
+                    &Vec::new(),
+                    belt,
+                    transforms,
+                    scope,
+                    pool,
+                    W,
+                    H,
+                    steps.iter().map(|steps| list(steps)).zip(slots).collect(),
+                )
+            });
+            assert_picture(
+                &found,
+                |x, y| {
+                    slots
+                        .iter()
+                        .zip(steps)
+                        .find(|(slot, _)| holds(**slot, x, y))
+                        .and_then(|(slot, steps)| painted(steps, x - slot.x, y - slot.y))
+                        .unwrap_or(Color::TRANSPARENT)
+                },
+                &steps,
+            );
+        }
+    }
+}
