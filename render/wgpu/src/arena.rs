@@ -195,6 +195,12 @@ impl ArenaInner {
     }
 }
 
+/// Turu: ranges of one arena waiting for the GPU, apart from its frames
+/// ([`BufferArena::retire_pending`]).
+#[derive(Debug)]
+#[must_use = "dropped, the ranges are never reused"]
+pub struct RetiredRanges(Vec<FreedRange>);
+
 #[derive(Debug, Clone)]
 pub struct BufferArena {
     inner: Arc<Mutex<ArenaInner>>,
@@ -454,10 +460,22 @@ impl BufferArena {
     /// frames (and thus never call `end_frame`) as well as immediate VRAM reclamation under
     /// pressure (Sentry TURU-DESKTOP-6).
     pub fn release_all_pending(&self) -> usize {
+        self.release(self.retire_pending())
+    }
+
+    /// Turu: takes what waits for its frame out of the arena, to [`BufferArena::release`] once
+    /// the GPU has finished the commands recorded so far (which the caller submits). Still
+    /// allocated until then: nothing else gets these ranges.
+    pub fn retire_pending(&self) -> RetiredRanges {
+        RetiredRanges(self.inner.lock().expect("arena lock").pending.take_all())
+    }
+
+    /// Turu: the GPU is done with `retired`: reusable from now on, and chunks left empty are freed.
+    /// Answers how many ranges that was.
+    pub fn release(&self, retired: RetiredRanges) -> usize {
         let mut inner = self.inner.lock().expect("arena lock");
-        let pending = inner.pending.take_all();
-        let count = pending.len();
-        for (chunk, range) in pending {
+        let count = retired.0.len();
+        for (chunk, range) in retired.0 {
             inner.release(chunk, range);
         }
         count

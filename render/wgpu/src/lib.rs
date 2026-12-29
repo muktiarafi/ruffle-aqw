@@ -941,7 +941,7 @@ pub(crate) fn catch_out_of_memory<R>(device: &wgpu::Device, f: impl FnOnce() -> 
 /// memory pressure. On Android the steady-state cap is already 16, so trim down to 4 to destroy
 /// excess `VkCommandPool`s when memory or VMA counts climb (`TURU-ANDROID-1G` / `TURU-ANDROID-1H`).
 #[cfg(not(target_family = "wasm"))]
-const TRIM_FREE_ENCODERS: usize = if cfg!(target_os = "android") { 4 } else { 16 };
+pub(crate) const TRIM_FREE_ENCODERS: usize = if cfg!(target_os = "android") { 4 } else { 16 };
 
 /// AQW build: after dropping textures to make room, waits until the GPU is done with them so
 /// their memory is really released (including resources only kept alive by finished command

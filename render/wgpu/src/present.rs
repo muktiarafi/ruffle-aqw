@@ -142,6 +142,11 @@ impl PresentThread {
         self.check_panic();
     }
 
+    /// Turu: whether every job sent so far is done: none waits, or hangs in the driver.
+    pub fn idle(&self) -> bool {
+        *lock(&self.shared.done) >= self.sent.load(Ordering::Relaxed)
+    }
+
     fn check_panic(&self) {
         if let Some(payload) = lock(&self.shared.panic).take() {
             resume_unwind(payload);
@@ -163,4 +168,25 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Turu: a job that hangs keeps the thread busy, and asking doesn't wait for it.
+    #[test]
+    fn idle_says_whether_a_job_is_left() {
+        let thread = PresentThread::new("test");
+        assert!(thread.idle());
+        let (release, released) = mpsc::channel::<()>();
+        thread.run(Box::new(move || {
+            let _ = released.recv();
+        }));
+        let last = thread.run(Box::new(|| {}));
+        assert!(!thread.idle());
+        release.send(()).expect("the job waits");
+        thread.wait_for(last);
+        assert!(thread.idle());
+    }
 }

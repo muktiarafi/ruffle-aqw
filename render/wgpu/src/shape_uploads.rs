@@ -1096,4 +1096,85 @@ pub(crate) mod tests {
         assert_eq!(drawn.get_pixel(25, 25).0, [200, 40, 40, 255]);
         assert_eq!(drawn.get_pixel(56, 56).0, [200, 40, 40, 255]);
     }
+
+    /// Trimming without waiting: what the GPU may still use stays allocated until it's done,
+    /// then goes, also when no picture is ever drawn again.
+    #[test]
+    fn a_trim_that_doesnt_wait_frees_the_shapes_once_the_gpu_is_done() {
+        let Some((_one_at_a_time, descriptors)) = descriptors() else {
+            return;
+        };
+        for apart in [false, true] {
+            let mut backend = backend(&descriptors, apart);
+            let mut shapes = Vec::new();
+            let new = |id| {
+                [
+                    square(id, 4, 20, red()),
+                    square(id + 1, 34, 8, blue_to_green(34, 8)),
+                ]
+            };
+            let (first, _) = picture(&mut backend, &mut shapes, &new(1));
+            let used = backend.shape_bytes();
+            assert!(used.0 > 0 && used.1 > 0, "{used:?}");
+            shapes.clear();
+
+            backend.aqw_trim_memory_later();
+            // (wgpu says what is done only at a poll or a submit.)
+            assert_eq!(backend.shape_bytes(), used, "still the GPU's");
+            // Shapes made meanwhile get places of their own.
+            let (facts, drawn) = picture(&mut backend, &mut shapes, &new(3));
+            assert_ne!(facts, first);
+            assert_eq!(drawn.get_pixel(12, 12).0, [200, 40, 40, 255]);
+            shapes.clear();
+            backend.aqw_trim_memory_later();
+
+            let since = std::time::Instant::now();
+            while backend.shape_bytes() != (0, 0) {
+                assert!(since.elapsed().as_secs() < 20, "never freed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                backend.aqw_finish_trim();
+            }
+
+            // One that waits also takes what an earlier one left.
+            picture(&mut backend, &mut shapes, &new(5));
+            shapes.clear();
+            backend.aqw_trim_memory_later();
+            assert_ne!(backend.shape_bytes(), (0, 0));
+            backend.aqw_trim_memory();
+            assert_eq!(backend.shape_bytes(), (0, 0));
+        }
+    }
+
+    /// ... and the GPU's memory with it: the buffers are gone when it returns, not at some later
+    /// poll.
+    #[test]
+    fn a_trim_that_waits_frees_what_one_that_doesnt_left() {
+        let Some((_one_at_a_time, descriptors)) = descriptors() else {
+            return;
+        };
+        let mut backend = backend(&descriptors, false);
+        backend.separate_shape_buffers();
+        let mut shapes = Vec::new();
+        let buffers = || {
+            descriptors
+                .device
+                .get_internal_counters()
+                .hal
+                .buffers
+                .read()
+        };
+        let new = |id| [square(id, 4, 20, red()), square(id + 1, 24, 20, red())];
+        // (Once, for what the backend itself keeps from now on.)
+        picture(&mut backend, &mut shapes, &new(1));
+        shapes.clear();
+        backend.aqw_trim_memory();
+        let empty = buffers();
+
+        picture(&mut backend, &mut shapes, &new(3));
+        assert!(buffers() > empty);
+        shapes.clear();
+        backend.aqw_trim_memory_later();
+        backend.aqw_trim_memory();
+        assert_eq!(buffers(), empty);
+    }
 }

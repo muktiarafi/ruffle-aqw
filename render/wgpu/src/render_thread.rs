@@ -440,6 +440,16 @@ pub fn with_wgpu_backend<T: RenderTarget + 'static, R>(
     }
 }
 
+/// Turu: whether `renderer`'s render thread, if it has one, has nothing left to do, the window's
+/// frames included: `with_wgpu_backend` waits for no picture then, and no job of that thread's
+/// holds the GPU's context. For what can wait until it has, on a thread that mustn't stop.
+pub fn idle<T: RenderTarget + 'static>(renderer: &dyn RenderBackend) -> bool {
+    let renderer: &dyn Any = renderer;
+    renderer
+        .downcast_ref::<ThreadedBackend<T>>()
+        .is_none_or(|threaded| threaded.thread().idle())
+}
+
 /// Runs `job` once the picture `renderer` is recording has been sent on its way (see
 /// `ThreadedBackend::after`); at once if `renderer` has no render thread.
 pub fn run_after_picture<T: RenderTarget + 'static>(renderer: &mut dyn RenderBackend, job: Job) {

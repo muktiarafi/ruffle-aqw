@@ -115,8 +115,20 @@ pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
     }
 }
 
+/// Turu: what waits for one submission (`WgpuRenderBackend::aqw_trim_memory_later`).
+struct Retiring {
+    /// The GPU has finished it, and everything submitted before it.
+    done: Arc<std::sync::atomic::AtomicBool>,
+    meshes: crate::arena::RetiredRanges,
+    uniforms: crate::arena::RetiredRanges,
+}
+
 pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) descriptors: Arc<Descriptors>,
+    /// Turu: shapes' memory `aqw_trim_memory_later` lets go of when the GPU is done with it.
+    retiring: Vec<Retiring>,
+    /// Turu: `aqw_finish_trim` still has spare command encoders to let go of for it.
+    trim_encoders: bool,
     /// AQW build: shape vertices/indices and gradient uniforms (see `crate::arena`). Per
     /// backend, not in the shared `Descriptors`: freed ranges are reused after this backend's
     /// own frames have finished on the GPU.
@@ -473,6 +485,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             descriptors,
             target,
             surface,
+            retiring: Vec::new(),
+            trim_encoders: false,
             still_stage: None,
             pile_choice,
             meshes: Vec::new(),
@@ -546,30 +560,141 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     /// AQW build: frees every spare pooled texture and lets the GPU release the memory, for
     /// when the GPU's memory is nearly full (see Mugetsu's memory watch).
+    ///
+    /// Turu: waits for the GPU, however long it takes, which stops the thread the game runs on;
+    /// see `aqw_trim_memory_later`.
     pub fn aqw_trim_memory(&mut self) {
-        self.still_stage = None;
-        self.texture_pool.layer_cache().clear();
-        self.cab_recycler.clear();
-        self.texture_pool.clear_idle();
-        self.offscreen_texture_pool.clear_idle();
-        if crate::device_lost().is_some() {
+        self.drop_spare_textures();
+        if self.release_on_lost_device() {
             return;
         }
         // AQW build (Turu): when evicted shapes are queued in `mesh_arena`/`uniform_arena`,
         // submit any pending uploads/draws and wait for the GPU to finish so empty arena chunks
         // are released right away (including on hidden tabs that never call `submit_frame`:
         // TURU-DESKTOP-6). Skip the extra submit/poll when nothing is pending.
-        if self.mesh_arena.has_pending() || self.uniform_arena.has_pending() {
-            let _ = self.active_frame.submit_direct(&self.descriptors);
-            crate::release_gpu_memory(&self.descriptors);
-            let released =
-                self.mesh_arena.release_all_pending() + self.uniform_arena.release_all_pending();
-            if released > 0 {
-                crate::release_gpu_memory(&self.descriptors);
-            }
-        } else {
+        self.retire_shapes();
+        crate::release_gpu_memory(&self.descriptors);
+        // With what an earlier `aqw_trim_memory_later` left: the GPU is done with that too.
+        if self.release_retired() > 0 {
+            // The chunks that left empty.
             crate::release_gpu_memory(&self.descriptors);
         }
+        self.trim_encoders = false;
+    }
+
+    /// The part of trimming that never waits.
+    fn drop_spare_textures(&mut self) {
+        self.still_stage = None;
+        self.texture_pool.layer_cache().clear();
+        self.cab_recycler.clear();
+        self.texture_pool.clear_idle();
+        self.offscreen_texture_pool.clear_idle();
+    }
+
+    /// Turu: `aqw_trim_memory` without waiting for the GPU, for when nothing needs the memory
+    /// right now (a phone's tab lost its window): the game's thread also reads its sockets, and a
+    /// GPU that is slow to finish held those up too. The memory is released once the GPU is done,
+    /// as `aqw_finish_trim` sees, or the next picture's end.
+    ///
+    /// (With the present thread, which a phone doesn't use, it does wait for the last window
+    /// frame to be on its way; behind a render thread, ask `render_thread::idle` first.)
+    pub fn aqw_trim_memory_later(&mut self) {
+        self.drop_spare_textures();
+        if !self.release_on_lost_device() {
+            self.trim_encoders = true;
+            self.retire_shapes();
+        }
+    }
+
+    /// Sets the freed shapes' ranges aside until the GPU is done with everything recorded so far,
+    /// which is submitted ([`Self::release_retired`]).
+    fn retire_shapes(&mut self) {
+        if !(self.mesh_arena.has_pending() || self.uniform_arena.has_pending()) {
+            return;
+        }
+        // Before the submit: whatever recorded something with these ranges did so before they
+        // were freed, so it's in this submission or an earlier one. (One a worker frees from now
+        // on may be in an encoder that isn't submitted yet: it waits for the next time.)
+        let meshes = self.mesh_arena.retire_pending();
+        let uniforms = self.uniform_arena.retire_pending();
+        let _ = self.active_frame.submit_direct(&self.descriptors);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let when_done = done.clone();
+        self.descriptors.queue.on_submitted_work_done(move || {
+            when_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        self.retiring.push(Retiring {
+            done,
+            meshes,
+            uniforms,
+        });
+    }
+
+    /// Whether the device is lost. Nothing finishes on it, nor reads what waited for it, and no
+    /// picture's end comes any more: all that waits goes.
+    fn release_on_lost_device(&mut self) -> bool {
+        if crate::device_lost().is_none() {
+            return false;
+        }
+        self.release_retired();
+        self.mesh_arena.release_all_pending();
+        self.uniform_arena.release_all_pending();
+        self.trim_encoders = false;
+        true
+    }
+
+    /// Turu: lets go of what the GPU has finished with since `aqw_trim_memory_later`, without
+    /// waiting for it. For now and then while no pictures are drawn, as wgpu itself looks only at
+    /// a submit or a poll.
+    pub fn aqw_finish_trim(&mut self) {
+        if self.release_on_lost_device() {
+            return;
+        }
+        let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
+        if self.release_retired() > 0 {
+            // The chunks that left empty.
+            let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
+        }
+        // Once, when no submission is in flight and wgpu's drop thread has given every encoder
+        // back (while pictures are drawn, they are reused).
+        #[cfg(not(target_family = "wasm"))]
+        if self.trim_encoders && wgpu_core::aqw_stats() == (0, 0) {
+            self.trim_encoders = false;
+            wgpu_core::aqw_trim_command_encoders(crate::TRIM_FREE_ENCODERS);
+        }
+    }
+
+    /// How much of the shapes' arenas is in use, in bytes (geometry, gradients): what waits for
+    /// the GPU too.
+    #[cfg(test)]
+    pub(crate) fn shape_bytes(&self) -> (u64, u64) {
+        (self.mesh_arena.stats().2, self.uniform_arena.stats().2)
+    }
+
+    /// Every shape in a buffer of its own from now on, freed with it.
+    #[cfg(test)]
+    pub(crate) fn separate_shape_buffers(&mut self) {
+        self.active_frame.uploads = None;
+        self.mesh_arena = crate::arena::BufferArena::new(
+            "Shape geometry",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            4,
+            4,
+        );
+    }
+
+    /// Reuses the ranges the GPU is done with (all of them once the device is lost). How many.
+    fn release_retired(&mut self) -> usize {
+        let lost = crate::device_lost().is_some();
+        let done = self.retiring.extract_if(.., |retiring| {
+            lost || retiring.done.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let mut released = 0;
+        for retiring in done {
+            released += self.mesh_arena.release(retiring.meshes);
+            released += self.uniform_arena.release(retiring.uniforms);
+        }
+        released
     }
 
     /// Turu: the GPU is out of memory: lets go of every idle texture (the pools' and the cached
@@ -1693,6 +1818,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.cab_recycler.end_frame(24, recycle_mb << 20);
         self.mesh_arena.end_frame();
         self.uniform_arena.end_frame();
+        self.release_retired();
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
