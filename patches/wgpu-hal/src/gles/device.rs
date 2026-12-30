@@ -414,11 +414,13 @@ impl super::Device {
                 naga_stage,
                 program,
             );
-            // AQW build (Turu): see `crate::aqw_blend`.
-            if advanced_blend && naga_stage == naga::ShaderStage::Fragment {
-                output = crate::aqw_blend::declare_support(&output);
-            }
             Cow::Owned(output)
+        };
+        // AQW build (Turu): see `crate::aqw_blend`.
+        let source = if advanced_blend && naga_stage == naga::ShaderStage::Fragment {
+            Cow::Owned(crate::aqw_blend::declare_support(&source))
+        } else {
+            source
         };
 
         unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }

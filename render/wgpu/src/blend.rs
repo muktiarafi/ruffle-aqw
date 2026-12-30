@@ -184,6 +184,7 @@ mod tests {
     }
 
     /// The backend tells the native blends by their states: no other blend may have one.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn native_states_are_their_own() {
         use enum_map::Enum;
@@ -201,6 +202,7 @@ mod tests {
     /// wgpu knows nothing of what the native blends' states stand for: it has to take them as
     /// states like any other. (On a device without the blends they'd draw wrong, but nothing is
     /// drawn here.)
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wgpu_takes_the_native_states() {
         let Some((_guard, descriptors)) = crate::shape_uploads::tests::descriptors() else {

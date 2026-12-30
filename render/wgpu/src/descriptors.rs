@@ -129,13 +129,14 @@ fn resolve_native_blends(device: &wgpu::Device) -> bool {
     if !wgpu::hal::aqw_blend::asked() {
         return false;
     }
-    #[cfg(not(any(windows, target_vendor = "apple")))]
+    // (wgpu builds no OpenGL on Apple's systems.)
+    #[cfg(not(target_vendor = "apple"))]
     let supported = {
         // SAFETY: the hal device is only asked what it can do.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Gles>() };
         hal.is_some_and(|device| device.aqw_advanced_blends())
     };
-    #[cfg(any(windows, target_vendor = "apple"))]
+    #[cfg(target_vendor = "apple")]
     let supported = {
         let _ = device;
         false
