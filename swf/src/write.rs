@@ -238,6 +238,11 @@ impl<W: Write> Drop for BitWriter<W> {
     }
 }
 
+/// Turu: writes `filter` as `read::Reader::read_filter` reads it (the renderer's recorder uses it).
+pub fn write_filter<W: Write>(filter: &Filter, version: u8, output: W) -> Result<()> {
+    Writer::new(output, version).write_filter(filter)
+}
+
 struct Writer<W: Write> {
     pub output: W,
     pub version: u8,

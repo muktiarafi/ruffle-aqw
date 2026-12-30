@@ -371,6 +371,7 @@ pub fn upload_shape(
     lyon_mesh: ruffle_render::tessellator::Mesh,
     host: &mut dyn UploadHost,
 ) -> Mesh {
+    let mut kept = crate::recorder::KeptShape::new(&bounds, &lyon_mesh);
     let bounds = crate::mesh::with_geometry(bounds, &lyon_mesh);
     // No gradients means no cache lookup, allocation or upload: avoid contending with workers
     // until there are actual buffers to write.
@@ -405,6 +406,7 @@ pub fn upload_shape(
             gradients: Vec::new(),
             id: Mesh::new_id(),
             bitmaps: Vec::new(),
+            kept: None,
         };
     };
 
@@ -414,7 +416,11 @@ pub fn upload_shape(
     for draw in lyon_mesh.draws {
         if let Some(draw) =
             PendingDraw::new_with(draw, &mut vertex_buffer, &mut index_buffer, |bitmap| {
-                host.bitmap_fill(bitmap)
+                let fill = host.bitmap_fill(bitmap);
+                if let Some(kept) = &mut kept {
+                    kept.add_texture(fill.as_ref().and_then(PendingDrawType::texture));
+                }
+                fill
             })
         {
             if let PendingDrawType::Bitmap { handle, .. } = &draw.draw_type
@@ -467,6 +473,7 @@ pub fn upload_shape(
         gradients,
         id: Mesh::new_id(),
         bitmaps,
+        kept,
     }
 }
 

@@ -159,6 +159,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     profiler: GpuProfiler,
     /// Turu: the GPU's time per frame, with `RUFFLE_GPU_TIMING` (see `gpu_timing`).
     gpu_timer: Option<crate::gpu_timing::GpuTimer>,
+    /// Turu: writes the pictures to a file, with `RUFFLE_RECORD_FRAMES` (see `recorder`).
+    pub(crate) recorder: Option<Box<crate::recorder::Recorder>>,
 }
 
 impl<T: RenderTarget> WgpuRenderBackend<T> {
@@ -525,6 +527,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             active_frame,
             profiler,
             gpu_timer,
+            recorder: crate::recorder::Recorder::new().map(Box::new),
         };
         // AQW build: both pools' blend layers go into one cache (see `crate::layer_cache`).
         this.offscreen_texture_pool
@@ -1081,7 +1084,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     /// The GPU half of `register_shape_internal`: builds the draws for a tessellated shape and
     /// uploads its geometry. Must run on the thread that owns the frame (main thread).
-    fn upload_shape(
+    pub(crate) fn upload_shape(
         &mut self,
         shape_id: swf::CharacterId,
         bounds: swf::Rectangle<swf::Twips>,
@@ -1104,6 +1107,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut host,
             );
         }
+        // Turu: see `crate::recorder`.
+        let mut kept = crate::recorder::KeptShape::new(&bounds, &lyon_mesh);
         let bounds = crate::mesh::with_geometry(bounds, &lyon_mesh);
         // AQW build: the arena may hand out a range the last frame still reads.
         self.ensure_presented();
@@ -1133,6 +1138,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 gradients: Vec::new(),
                 id: Mesh::new_id(),
                 bitmaps: Vec::new(),
+                kept: None,
             };
         };
 
@@ -1145,6 +1151,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 draw,
                 &mut vertex_buffer,
                 &mut index_buffer,
+                &mut kept,
             ) {
                 if let crate::mesh::PendingDrawType::Bitmap { handle, .. } = &draw.draw_type
                     && !bitmaps.contains(handle)
@@ -1183,6 +1190,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             gradients,
             id: Mesh::new_id(),
             bitmaps,
+            kept,
         }
     }
 
@@ -1682,6 +1690,35 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
+        // Turu: the picture is written before it is drawn, with what its textures hold now.
+        let mut recorder = self.recorder.take();
+        if let Some(recorder) = &mut recorder {
+            let stage = crate::recorder::Stage::new(
+                self.target.width(),
+                self.target.height(),
+                self.surface.quality(),
+            );
+            recorder.check(stage);
+            if recorder.running() {
+                let descriptors = self.descriptors.clone();
+                recorder.before(
+                    &descriptors,
+                    stage,
+                    clear,
+                    &commands,
+                    &cache_entries,
+                    || {
+                        self.ensure_presented();
+                        self.active_frame.submit_direct(&descriptors);
+                    },
+                );
+            }
+        }
+        let drawn = recorder
+            .as_ref()
+            .filter(|recorder| recorder.wants_drawn())
+            .map(|_| frame_output.view().texture().clone());
+
         // Turu: the frame's first GPU timestamp, before any of its commands.
         if let Some(timer) = &mut self.gpu_timer {
             let size = self.surface.size();
@@ -1782,6 +1819,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted();
+        }
+        if let Some(mut recorder) = recorder {
+            if drawn.is_some() {
+                self.ensure_presented();
+            }
+            recorder.after(&self.descriptors, drawn.as_ref());
+            self.recorder = Some(recorder);
         }
         // AQW build: this pool (cacheAsBitmap and their filters) used to be thrown away every
         // frame, recreating ~150 textures per frame in crowded AQW rooms. Besides the CPU cost,

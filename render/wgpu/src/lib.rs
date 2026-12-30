@@ -35,6 +35,7 @@ mod arena;
 pub mod gpu_timing;
 pub mod layer_cache;
 pub mod present;
+pub mod recorder;
 pub mod render_thread;
 pub mod segments;
 pub mod shape_uploads;

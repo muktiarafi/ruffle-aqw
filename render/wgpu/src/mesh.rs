@@ -73,6 +73,8 @@ pub struct Mesh {
     /// (their contents can change in place: see `Texture::stamp`).
     pub id: u64,
     pub bitmaps: Vec<BitmapHandle>,
+    /// Turu: its triangles again, while `crate::recorder` is on.
+    pub kept: Option<crate::recorder::KeptShape>,
 }
 
 impl Mesh {
@@ -146,9 +148,14 @@ impl PendingDraw {
         draw: LyonDraw,
         vertex_buffer: &mut BufferBuilder,
         index_buffer: &mut BufferBuilder,
+        kept: &mut Option<crate::recorder::KeptShape>,
     ) -> Option<Self> {
         Self::new_with(draw, vertex_buffer, index_buffer, |bitmap| {
-            PendingDrawType::bitmap(bitmap, source, backend)
+            let fill = PendingDrawType::bitmap(bitmap, source, backend);
+            if let Some(kept) = kept {
+                kept.add_texture(fill.as_ref().and_then(PendingDrawType::texture));
+            }
+            fill
         })
     }
 
@@ -259,6 +266,14 @@ impl PendingDrawType {
             binds: binds.clone(),
             handle,
         })
+    }
+
+    /// Turu: the bitmap a bitmap fill samples.
+    pub fn texture(&self) -> Option<BitmapHandle> {
+        match self {
+            PendingDrawType::Bitmap { handle, .. } => Some(handle.clone()),
+            _ => None,
+        }
     }
 
     pub fn finish(self, gradients: &[Arc<SharedGradient>]) -> DrawType {
