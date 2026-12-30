@@ -1076,6 +1076,14 @@ impl<'gc> MovieClip<'gc> {
             self.unsettle();
         }
         self.wake();
+        // Turu: a goto run while this clip's frame script still executes: SWFv9's to the current
+        // frame, or a queued one that a nested goto ran early. See `run_local_frame_scripts`.
+        if self.is_executing_avm2_frame_script() {
+            self.0.set_flag(
+                MovieClipFlags::PLAYED_BY_GOTO_IN_SCRIPT,
+                matches!(goto_info.stop_or_play, StopOrPlay::Play),
+            );
+        }
         match goto_info.stop_or_play {
             StopOrPlay::Stop => self.stop(context),
             StopOrPlay::Play => self.play(),
@@ -2734,6 +2742,8 @@ impl<'gc> MovieClip<'gc> {
                     self.set_has_pending_script(false);
                     self.0
                         .set_flag(MovieClipFlags::EXECUTING_AVM2_FRAME_SCRIPT, true);
+                    self.0
+                        .set_flag(MovieClipFlags::PLAYED_BY_GOTO_IN_SCRIPT, false);
 
                     let movie = self.movie();
                     let domain = context
@@ -2749,14 +2759,30 @@ impl<'gc> MovieClip<'gc> {
                         avm2_object.into(),
                         Avm2FunctionArgs::empty(),
                     ) {
+                        // AQW build: see `frame_script_retry`.
+                        let retry = frame_script_retry::applies_to(self.into());
+                        // Turu: Flash Player stops a clip whose frame script throws, before it
+                        // reports the error (a listener can play the clip again). A goto the
+                        // script asked for still decides: one that already ran, or a queued one,
+                        // below. AQW's fableforest has an NPC whose script throws before its
+                        // `stop()`: she played on through every look she has.
+                        if !retry {
+                            if self
+                                .0
+                                .contains_flag(MovieClipFlags::PLAYED_BY_GOTO_IN_SCRIPT)
+                            {
+                                self.play();
+                            } else {
+                                self.stop(activation.context);
+                            }
+                        }
                         Avm2::uncaught_error(
                             &mut activation,
                             Some(self.into()),
                             e,
                             "Error running AVM2 frame script",
                         );
-                        // AQW build: see `frame_script_retry`.
-                        if frame_script_retry::applies_to(self.into()) {
+                        if retry {
                             self.set_last_queued_script_frame(previous_script_frame);
                             self.set_has_pending_script(true);
                         }
@@ -5692,7 +5718,7 @@ pub enum QueuedTagAction {
 bitflags! {
     /// Boolean state flags used by `MovieClip`.
     #[derive(Clone, Copy)]
-    struct MovieClipFlags: u8 {
+    struct MovieClipFlags: u16 {
         /// Whether this `MovieClip` has run its initial frame.
         const INITIALIZED             = 1 << 0;
 
@@ -5723,6 +5749,10 @@ bitflags! {
 
         /// Whether the AVM2 constructor of this `MovieClip` threw an error.
         const AVM2_CONSTRUCTOR_FAILED = 1 << 7;
+
+        /// Turu: The last goto that ran on this `MovieClip` during the frame script being
+        /// executed (most are queued until the script ends) plays it.
+        const PLAYED_BY_GOTO_IN_SCRIPT = 1 << 8;
     }
 }
 

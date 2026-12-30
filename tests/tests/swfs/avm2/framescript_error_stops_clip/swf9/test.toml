@@ -1,0 +1,4 @@
+num_ticks = 16
+
+[player_options]
+mode = "Release"
