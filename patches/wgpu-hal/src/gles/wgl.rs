@@ -38,7 +38,11 @@ use windows::{
 };
 
 /// The amount of time to wait while trying to obtain a lock to the adapter context
-const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 1;
+///
+/// AQW build (Turu): as long as EGL's (was 1). The lock is held through whatever the driver does:
+/// linking a program, replaying a frame, swapping buffers. Windows gives a stuck GPU 2 seconds
+/// before it resets the driver, so after 1 a slow call was taken for a deadlock.
+const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
 
 /// A wrapper around a `[`glow::Context`]` and the required WGL context that uses locking to
 /// guarantee exclusive access when shared with multiple threads.
@@ -67,7 +71,7 @@ impl AdapterContext {
     pub fn lock(&self) -> AdapterContextLock<'_> {
         let inner = self
             .inner
-            // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
+            // Don't lock forever. If it takes longer than this to get the lock we've got a
             // deadlock and should panic to show where we got stuck
             .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
             .expect("Could not lock adapter context. This is most-likely a deadlock.");

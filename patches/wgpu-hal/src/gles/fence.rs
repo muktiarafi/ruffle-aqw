@@ -29,6 +29,52 @@ pub struct Fence {
 
 impl crate::DynFence for Fence {}
 
+/// AQW build (Turu): how a [`Fence::wait`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waited {
+    Signalled,
+    TimedOut,
+    /// Waiting longer won't help: the value was never signalled, or the driver refused the wait.
+    Failed,
+}
+
+/// AQW build (Turu): the longest one wait for the GPU keeps the context's lock, in nanoseconds
+/// (see [`wait_in_slices`]). Over 1 ms, so that parking_lot hands the lock to a thread waiting
+/// for it rather than let this one take it straight back.
+const WAIT_SLICE_NS: u32 = 2_000_000;
+
+/// AQW build (Turu): waits up to `timeout_ns` by calling `wait` with at most [`WAIT_SLICE_NS`]
+/// at a time. `wait` locks the context itself, so other threads get it between the slices.
+///
+/// One wait used to hold the lock to its end: with the GPU over a second behind, the present
+/// thread's wait for an old frame (2 s at most) could outlast the second another thread waited
+/// for the lock on Windows, a panic ("Could not lock adapter context") with nothing deadlocked.
+/// A wait that ends within its first slice locks once, as before. (A thread inside EGL's
+/// `AdapterContext::hold` keeps the lock between the slices too.)
+///
+/// `elapsed_ns` is the time since the wait began.
+pub(super) fn wait_in_slices(
+    timeout_ns: u32,
+    elapsed_ns: impl Fn() -> u128,
+    mut wait: impl FnMut(u32) -> Waited,
+) -> bool {
+    let mut left = timeout_ns;
+    loop {
+        match wait(left.min(WAIT_SLICE_NS)) {
+            Waited::Signalled => return true,
+            Waited::Failed => return false,
+            Waited::TimedOut => {}
+        }
+        left = u128::from(timeout_ns)
+            .saturating_sub(elapsed_ns())
+            .try_into()
+            .unwrap_or(0);
+        if left == 0 {
+            return false;
+        }
+    }
+}
+
 #[cfg(send_sync)]
 unsafe impl Send for Fence {}
 #[cfg(send_sync)]
@@ -122,21 +168,26 @@ impl Fence {
         });
     }
 
-    pub fn wait(
+    /// AQW build (Turu): says how the wait ended, for [`wait_in_slices`].
+    pub(super) fn wait(
         &self,
         gl: &glow::Context,
         wait_value: crate::FenceValue,
         timeout_ns: u32,
-    ) -> Result<bool, crate::DeviceError> {
+    ) -> Waited {
         let last_completed = self.last_completed.load(Ordering::Acquire);
 
         if self.fence_behavior.is_auto_finish() {
-            return Ok(last_completed >= wait_value);
+            return if last_completed >= wait_value {
+                Waited::Signalled
+            } else {
+                Waited::Failed
+            };
         }
 
         // We already know this fence has been signalled to that value. Return signalled.
         if last_completed >= wait_value {
-            return Ok(true);
+            return Waited::Signalled;
         }
 
         let pending = self.pending.read();
@@ -146,7 +197,7 @@ impl Fence {
 
         let Some(gl_fence) = gl_fence else {
             log::warn!("Tried to wait for {wait_value} but that value has not been signalled yet");
-            return Ok(false);
+            return Waited::Failed;
         };
 
         // clone to show we're using the fence
@@ -165,20 +216,21 @@ impl Fence {
 
         drop(sync);
 
-        let signalled = match status {
-            glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => true,
-            glow::TIMEOUT_EXPIRED | glow::WAIT_FAILED => false,
+        let waited = match status {
+            glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => Waited::Signalled,
+            glow::TIMEOUT_EXPIRED => Waited::TimedOut,
+            glow::WAIT_FAILED => Waited::Failed,
             _ => {
                 log::warn!("Unexpected result from client_wait_sync: {status}");
-                false
+                Waited::Failed
             }
         };
 
-        if signalled {
+        if waited == Waited::Signalled {
             self.last_completed.fetch_max(fence_value, Ordering::AcqRel);
         }
 
-        Ok(signalled)
+        waited
     }
 
     pub fn destroy(self, gl: &glow::Context) {
@@ -194,5 +246,103 @@ impl Fence {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    /// Runs a wait against a GPU that finishes at `done_at`, with a clock the waits move on.
+    /// Returns whether it was signalled, the time it took, the longest single wait and how many
+    /// there were.
+    fn run(timeout: u32, done_at: u32) -> (bool, u32, u32, u32) {
+        let now = Cell::new(0);
+        let waits = Cell::new(0);
+        let longest = Cell::new(0);
+        let signalled = wait_in_slices(
+            timeout,
+            || u128::from(now.get()),
+            |slice| {
+                waits.set(waits.get() + 1);
+                longest.set(longest.get().max(slice));
+                let end = now.get() + slice;
+                if done_at <= end {
+                    now.set(now.get().max(done_at));
+                    Waited::Signalled
+                } else {
+                    now.set(end);
+                    Waited::TimedOut
+                }
+            },
+        );
+        (signalled, now.get(), longest.get(), waits.get())
+    }
+
+    #[test]
+    fn a_long_wait_never_keeps_the_lock_past_a_slice() {
+        let (signalled, took, longest, _) = run(2_000_000_000, 1_500_000_001);
+        assert!(signalled);
+        assert_eq!(took, 1_500_000_001);
+        assert_eq!(longest, WAIT_SLICE_NS);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_timeout() {
+        let timeout = 2 * WAIT_SLICE_NS + 1;
+        assert_eq!(run(timeout, u32::MAX), (false, timeout, WAIT_SLICE_NS, 3));
+    }
+
+    #[test]
+    fn without_a_timeout_it_only_looks_once() {
+        assert_eq!(run(0, 1), (false, 0, 0, 1));
+        assert_eq!(run(0, 0), (true, 0, 0, 1));
+    }
+
+    #[test]
+    fn a_failed_wait_is_not_tried_again() {
+        let mut waits = 0;
+        let signalled = wait_in_slices(
+            2_000_000_000,
+            || 0,
+            |_| {
+                waits += 1;
+                Waited::Failed
+            },
+        );
+        assert!(!signalled);
+        assert_eq!(waits, 1);
+    }
+
+    /// With the context's kind of lock and a GPU that never finishes: another thread gets the lock
+    /// while the wait goes on.
+    #[test]
+    fn another_thread_gets_the_lock_during_a_wait() {
+        use core::time::Duration;
+        use std::{sync::mpsc, thread, time::Instant};
+
+        let context = parking_lot::Mutex::new(());
+        let (waiting, begun) = mpsc::channel();
+        thread::scope(|scope| {
+            let wait = scope.spawn(|| {
+                let start = Instant::now();
+                let signalled = wait_in_slices(
+                    1_000_000_000,
+                    || start.elapsed().as_nanos(),
+                    |slice| {
+                        let _gl = context.lock();
+                        let _ = waiting.send(());
+                        thread::sleep(Duration::from_nanos(slice.into()));
+                        Waited::TimedOut
+                    },
+                );
+                assert!(!signalled);
+            });
+            begun.recv().expect("the wait has the lock");
+            let gl = context.try_lock_for(Duration::from_millis(500));
+            assert!(gl.is_some() && !wait.is_finished());
+            drop(gl);
+        });
     }
 }

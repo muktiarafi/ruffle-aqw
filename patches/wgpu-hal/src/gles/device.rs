@@ -1817,7 +1817,6 @@ impl crate::Device for super::Device {
             return Ok(true);
         }
 
-        let gl = &self.shared.context.lock();
         // MAX_CLIENT_WAIT_TIMEOUT_WEBGL is:
         // - 1s in Gecko https://searchfox.org/mozilla-central/rev/754074e05178e017ef6c3d8e30428ffa8f1b794d/dom/canvas/WebGLTypes.h#1386
         // - 0 in WebKit https://github.com/WebKit/WebKit/blob/4ef90d4672ca50267c0971b85db403d9684508ea/Source/WebCore/html/canvas/WebGL2RenderingContext.cpp#L110
@@ -1829,7 +1828,24 @@ impl crate::Device for super::Device {
                 .map(|t| t.as_nanos().min(u32::MAX as u128) as u32)
                 .unwrap_or(u32::MAX)
         };
-        fence.wait(gl, wait_value, timeout_ns)
+        // AQW build (Turu): the context is locked for a slice at a time, not for the whole wait
+        // (see `wait_in_slices`).
+        #[cfg(native)]
+        let elapsed_ns = {
+            let start = std::time::Instant::now();
+            move || start.elapsed().as_nanos()
+        };
+        // One look, whatever the timeout (0 on the web): there may be no clock.
+        #[cfg(not(native))]
+        let elapsed_ns = || u128::MAX;
+        Ok(super::fence::wait_in_slices(
+            timeout_ns.min(i32::MAX as u32),
+            elapsed_ns,
+            |slice_ns| {
+                let gl = &self.shared.context.lock();
+                fence.wait(gl, wait_value, slice_ns)
+            },
+        ))
     }
 
     unsafe fn start_graphics_debugger_capture(&self) -> bool {
