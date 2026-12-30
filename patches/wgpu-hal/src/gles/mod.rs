@@ -253,6 +253,8 @@ bitflags::bitflags! {
         /// `GL_ARB_shader_image_load_store`; GLES needs `GL_NV_image_formats`
         /// (which itself depends on `GL_EXT_texture_norm16`).
         const TEXTURE_FORMAT_NORM16_STORAGE = 1 << 20;
+        /// AQW build (Turu): `crate::aqw_blend`'s blends, in drawing order without barriers.
+        const ADVANCED_BLEND = 1 << 21;
     }
 }
 
@@ -800,6 +802,8 @@ struct ProgramStage {
 struct ProgramCacheKey {
     stages: ArrayVec<ProgramStage, 3>,
     group_to_binding_to_slot: Box<[Option<Box<[u8]>>]>,
+    /// AQW build (Turu): whether the fragment shader declares `crate::aqw_blend`'s blends.
+    advanced_blend: bool,
 }
 
 type ProgramCache = FastHashMap<ProgramCacheKey, Result<Arc<PipelineInner>, crate::PipelineError>>;

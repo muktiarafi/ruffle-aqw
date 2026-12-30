@@ -25,6 +25,9 @@ pub struct Descriptors {
     /// Turu: whether draws can start at a vertex offset (`base_vertex`). OpenGL ES 3.0 and 3.1
     /// lack `glDrawElementsInstancedBaseVertex`; the shape arena's shared buffers need it.
     pub base_vertex: bool,
+    /// Turu: whether Overlay and HardLight are drawn with the GPU's own blend equations (see
+    /// `resolve_native_blends`).
+    pub(crate) native_blends: bool,
     pub queue: wgpu::Queue,
     pub bitmap_samplers: BitmapSamplers,
     pub bind_layouts: BindLayouts,
@@ -117,6 +120,46 @@ fn resolve_base_vertex(
     if is_powervr_gl(info) { force_on } else { true }
 }
 
+/// Turu, OFF unless `RUFFLE_NATIVE_BLENDS=1`: whether Overlay and HardLight are drawn with the
+/// GPU's own blend equations (OpenGL's `GL_KHR_blend_equation_advanced_coherent`). Every one of
+/// them otherwise ends the pass and copies what is under it, which took a Mali-G68 1.1 to 1.5 ms
+/// each, whatever its size: 84 to 110 in a picture of a crowded room.
+#[cfg(not(target_family = "wasm"))]
+fn resolve_native_blends(device: &wgpu::Device) -> bool {
+    if !wgpu::hal::aqw_blend::asked() {
+        return false;
+    }
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    let supported = {
+        // SAFETY: the hal device is only asked what it can do.
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Gles>() };
+        hal.is_some_and(|device| device.aqw_advanced_blends())
+    };
+    #[cfg(any(windows, target_vendor = "apple"))]
+    let supported = {
+        let _ = device;
+        false
+    };
+    if supported {
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "Overlay and HardLight are blended by the GPU itself (RUFFLE_NATIVE_BLENDS)"
+        );
+    } else {
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "RUFFLE_NATIVE_BLENDS does nothing here: it needs OpenGL with \
+             GL_KHR_blend_equation_advanced_coherent"
+        );
+    }
+    supported
+}
+
+#[cfg(target_family = "wasm")]
+fn resolve_native_blends(_device: &wgpu::Device) -> bool {
+    false
+}
+
 /// Turu: formats the PowerVR OpenGL quirk suffix for [`device_summary`], or `None` on other
 /// adapters so `Client log` / `DiagnosticReport` captures the active quirk state.
 fn powervr_gl_quirk_note(
@@ -192,6 +235,7 @@ impl Descriptors {
             force_on,
             force_off,
         );
+        let native_blends = resolve_native_blends(&device);
         // Turu: what the device is, in one line (on `ruffle_aqw_perf`, which the Android app's
         // log filter lets through at info; this crate's own target it holds at warn).
         tracing::info!(
@@ -209,6 +253,7 @@ impl Descriptors {
             share_overlay_uploads,
             integrated: info.device_type != wgpu::DeviceType::DiscreteGpu,
             base_vertex,
+            native_blends,
             queue,
             bitmap_samplers,
             bind_layouts,
@@ -516,6 +561,7 @@ impl Descriptors {
                 format,
                 msaa_sample_count,
                 &self.bind_layouts,
+                self.native_blends,
             ))
         })
         .clone()

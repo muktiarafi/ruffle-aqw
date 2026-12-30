@@ -53,7 +53,8 @@ pub struct Pipelines {
     /// using a stencil buffer, but we don't want to write to it
     /// or use it in any way.
     pub bitmap_opaque_dummy_stencil: wgpu::RenderPipeline,
-    pub bitmap: EnumMap<TrivialBlend, ShapePipeline>,
+    /// (None for a native blend the device doesn't have: see `bitmap`.)
+    bitmap: EnumMap<TrivialBlend, Option<ShapePipeline>>,
     pub gradients: ShapePipeline,
     pub complex_blends: EnumMap<ComplexBlend, ShapePipeline>,
     /// AQW build: `complex_blends` for layers read straight from their atlas page (see
@@ -90,6 +91,13 @@ impl ShapePipeline {
 }
 
 impl Pipelines {
+    /// The pipelines that draw a bitmap with `blend`.
+    pub fn bitmap(&self, blend: TrivialBlend) -> &ShapePipeline {
+        self.bitmap[blend]
+            .as_ref()
+            .expect("native blends are only used where the device has them")
+    }
+
     /// AQW build: the pipelines of a complex blend whose layer is read straight from its atlas
     /// page (`Shaders::blend_page_shader`): drawn with the shared unit quad,
     /// its per-instance transform and the blend's two textures as the third bind group.
@@ -171,6 +179,7 @@ impl Pipelines {
         format: wgpu::TextureFormat,
         msaa_sample_count: u32,
         bind_layouts: &BindLayouts,
+        native_blends: bool,
     ) -> Self {
         let colort_bindings = vec![Some(&bind_layouts.globals), Some(&bind_layouts.transforms)];
 
@@ -244,7 +253,10 @@ impl Pipelines {
         ];
 
         let bitmap_pipelines = EnumMap::from_fn(|blend: TrivialBlend| {
-            create_shape_pipeline(
+            if blend.is_native() && !native_blends {
+                return None;
+            }
+            Some(create_shape_pipeline(
                 &format!("Bitmap ({blend:?})"),
                 device,
                 format,
@@ -255,7 +267,7 @@ impl Pipelines {
                 blend.blend_state(),
                 0,
                 PrimitiveTopology::TriangleList,
-            )
+            ))
         });
 
         let bitmap_opaque_pipeline_layout_label =

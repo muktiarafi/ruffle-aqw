@@ -450,6 +450,8 @@ pub mod noop;
 #[cfg(vulkan)]
 pub mod vulkan;
 
+// AQW build (Turu): see the module.
+pub mod aqw_blend;
 pub mod auxil;
 pub mod api {
     #[cfg(dx12)]

@@ -259,6 +259,13 @@ impl super::Device {
         }
     }
 
+    /// AQW build (Turu): whether pipelines can use `crate::aqw_blend`'s blends.
+    pub fn aqw_advanced_blends(&self) -> bool {
+        self.shared
+            .private_caps
+            .contains(PrivateCapabilities::ADVANCED_BLEND)
+    }
+
     unsafe fn compile_shader(
         gl: &glow::Context,
         shader: &str,
@@ -312,6 +319,7 @@ impl super::Device {
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         context: CompilationContext,
         program: glow::Program,
+        advanced_blend: bool,
     ) -> Result<glow::Shader, crate::PipelineError> {
         let source = 'outer: {
             use naga::back::glsl;
@@ -406,6 +414,10 @@ impl super::Device {
                 naga_stage,
                 program,
             );
+            // AQW build (Turu): see `crate::aqw_blend`.
+            if advanced_blend && naga_stage == naga::ShaderStage::Fragment {
+                output = crate::aqw_blend::declare_support(&output);
+            }
             Cow::Owned(output)
         };
 
@@ -419,6 +431,7 @@ impl super::Device {
         layout: &super::PipelineLayout,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
+        advanced_blend: bool,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let mut program_stages = ArrayVec::new();
         let group_to_binding_to_slot = layout
@@ -446,6 +459,7 @@ impl super::Device {
             .entry(super::ProgramCacheKey {
                 stages: program_stages,
                 group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
+                advanced_blend,
             })
             .or_insert_with(|| unsafe {
                 Self::create_program(
@@ -456,6 +470,7 @@ impl super::Device {
                     multiview_mask,
                     self.shared.shading_language_version,
                     self.shared.private_caps,
+                    advanced_blend,
                 )
             })
             .to_owned()?;
@@ -475,6 +490,10 @@ impl super::Device {
         buf
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "upstream's, and Turu's `advanced_blend`"
+    )]
     unsafe fn create_program<'a>(
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
@@ -483,6 +502,7 @@ impl super::Device {
         multiview_mask: Option<NonZeroU32>,
         glsl_version: naga::back::glsl::Version,
         private_caps: PrivateCapabilities,
+        advanced_blend: bool,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
@@ -519,7 +539,8 @@ impl super::Device {
                 clip_distance_count: &mut clip_distance_count,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
+            let shader =
+                Self::create_shader(gl, naga_stage, stage, context, program, advanced_blend)?;
             shaders_to_delete.push(shader);
         }
 
@@ -1552,8 +1573,24 @@ impl crate::Device for super::Device {
         if let Some(ref fs) = desc.fragment_stage {
             shaders.push((naga::ShaderStage::Fragment, fs));
         }
+        // AQW build (Turu): see `crate::aqw_blend`. (OpenGL has these for one draw buffer only.)
+        let advanced_blends = self.aqw_advanced_blends() && desc.color_targets.len() == 1;
+        let advanced_blend = advanced_blends
+            && desc
+                .color_targets
+                .iter()
+                .flatten()
+                .filter_map(|target| target.blend.as_ref())
+                .any(|blend| crate::aqw_blend::AdvancedBlend::from_state(blend).is_some());
         let inner = unsafe {
-            self.create_pipeline(gl, shaders, desc.layout, desc.label, desc.multiview_mask)
+            self.create_pipeline(
+                gl,
+                shaders,
+                desc.layout,
+                desc.label,
+                desc.multiview_mask,
+                advanced_blend,
+            )
         }?;
 
         let (vertex_buffers, vertex_attributes) = {
@@ -1587,7 +1624,10 @@ impl crate::Device for super::Device {
             for ct in desc.color_targets.iter().filter_map(|at| at.as_ref()) {
                 targets.push(super::ColorTargetDesc {
                     mask: ct.write_mask,
-                    blend: ct.blend.as_ref().map(conv::map_blend),
+                    blend: ct
+                        .blend
+                        .as_ref()
+                        .map(|blend| conv::map_blend(blend, advanced_blends)),
                 });
             }
             //Note: if any of the states are different, and `INDEPENDENT_BLEND` flag
@@ -1649,7 +1689,8 @@ impl crate::Device for super::Device {
         let gl = &self.shared.context.lock();
         let mut shaders = ArrayVec::new();
         shaders.push((naga::ShaderStage::Compute, &desc.stage));
-        let inner = unsafe { self.create_pipeline(gl, shaders, desc.layout, desc.label, None) }?;
+        let inner =
+            unsafe { self.create_pipeline(gl, shaders, desc.layout, desc.label, None, false) }?;
 
         self.counters.compute_pipelines.add(1);
 

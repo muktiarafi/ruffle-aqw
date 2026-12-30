@@ -738,6 +738,14 @@ impl super::Adapter {
             super::PrivateCapabilities::TEXTURE_FORMAT_NORM16_STORAGE,
             supports_16bit_norm_storage,
         );
+        // AQW build (Turu): only when asked for, and the coherent one only (on by default where it
+        // is): the other needs `glBlendBarrier` between draws that overlap.
+        private_caps.set(
+            super::PrivateCapabilities::ADVANCED_BLEND,
+            crate::aqw_blend::asked()
+                && extensions.contains("GL_KHR_blend_equation_advanced")
+                && extensions.contains("GL_KHR_blend_equation_advanced_coherent"),
+        );
 
         // GLSL ES 3.10+ / GLSL 4.30+ natively support coherent/volatile qualifiers
         // on storage buffers. These were introduced alongside storage buffer support.

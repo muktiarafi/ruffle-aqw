@@ -415,7 +415,9 @@ impl<'encoder> CommandRenderer<'encoder> {
             (true, false) => {
                 self.set_pipeline(
                     render_pass,
-                    self.pipelines.bitmap[blend_mode].pipeline_for(self.mask_state),
+                    self.pipelines
+                        .bitmap(blend_mode)
+                        .pipeline_for(self.mask_state),
                 );
             }
             (false, true) => {
@@ -424,7 +426,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             (false, false) => {
                 self.set_pipeline(
                     render_pass,
-                    self.pipelines.bitmap[blend_mode].stencilless_pipeline(),
+                    self.pipelines.bitmap(blend_mode).stencilless_pipeline(),
                 );
             }
         }
@@ -2194,7 +2196,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             }
             match commands[index].as_ref()? {
                 Command::Blend(list, mode) => {
-                    let plain = match BlendType::from(mode.clone()) {
+                    let native = self.descriptors.native_blends;
+                    let plain = match BlendType::from(mode.clone()).native(native) {
                         BlendType::Trivial(_) => true,
                         BlendType::Complex(ComplexBlend::Multiply) => {
                             self.opaque_target && fast_multiply_enabled()
@@ -2970,7 +2973,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         use crate::perf_counters as pc;
         let is_layer = matches!(blend_mode, RenderBlendMode::Builtin(BlendMode::Layer));
         // The same choices as `blend`.
-        let (blend_type, counter) = match BlendType::from(blend_mode.clone()) {
+        let native = self.descriptors.native_blends;
+        let (blend_type, counter) = match BlendType::from(blend_mode.clone()).native(native) {
             BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
             | BlendType::Shader(_) => {
                 return None;
@@ -2989,6 +2993,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     BlendType::Complex(mode) => {
                         pc::COMPLEX_BASE + enum_map::Enum::into_usize(*mode)
                     }
+                    BlendType::Trivial(mode) if mode.is_native() => pc::NATIVE_BLENDS,
                     _ => pc::BLEND_TRIVIAL,
                 };
                 (blend_type, counter)
@@ -3549,7 +3554,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         // start a new parallel-encoding segment.
         crate::segments::maybe_cut(self.descriptors, self.draw_encoder);
         let is_layer = matches!(blend_mode, RenderBlendMode::Builtin(BlendMode::Layer));
-        let blend_type = match BlendType::from(blend_mode.clone()) {
+        let native = self.descriptors.native_blends;
+        let blend_type = match BlendType::from(blend_mode.clone()).native(native) {
             // AQW build: an Alpha or Erase blend with no Layer above it is dropped when the
             // chunks are drawn (see `Surface::draw_commands`), so don't render its contents
             // into an offscreen surface first.
@@ -3573,6 +3579,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     _ if is_layer => crate::perf_counters::BLEND_LAYER,
                     BlendType::Complex(mode) => {
                         crate::perf_counters::COMPLEX_BASE + enum_map::Enum::into_usize(*mode)
+                    }
+                    BlendType::Trivial(mode) if mode.is_native() => {
+                        crate::perf_counters::NATIVE_BLENDS
                     }
                     _ => crate::perf_counters::BLEND_TRIVIAL,
                 });

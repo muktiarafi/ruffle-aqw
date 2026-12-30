@@ -691,7 +691,10 @@ pub mod perf_counters {
     pub const DRAWS_SAME_STATE: usize = 77;
     pub const DRAWS_SAME_STATE_COLOR: usize = 78;
     pub const SAME_STATE_COLOR_INDICES: usize = 79;
-    const LEN: usize = 80;
+    /// Turu: Overlay and HardLight blends the GPU did itself (`Descriptors::native_blends`),
+    /// which then aren't among the complex ones above.
+    pub const NATIVE_BLENDS: usize = 80;
+    const LEN: usize = 81;
     pub const NAMES: [&str; LEN] = [
         "passes",
         "layer",
@@ -773,6 +776,7 @@ pub mod perf_counters {
         "draws_same_state",
         "draws_same_state_color",
         "same_state_color_indices",
+        "native_blends",
     ];
 
     static COUNTS: [AtomicU32; LEN] = [const { AtomicU32::new(0) }; LEN];

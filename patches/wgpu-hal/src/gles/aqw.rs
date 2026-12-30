@@ -1027,7 +1027,8 @@ impl Replay {
         }
     }
 
-    /// `glBlendEquationSeparate` (`glBlendEquation(e)` is `(e, e)`).
+    /// `glBlendEquationSeparate` (`glBlendEquation(e)` is `(e, e)`). It doesn't take the advanced
+    /// equations (`crate::aqw_blend`), only `glBlendEquation` does.
     pub unsafe fn blend_equation(&mut self, gl: &glow::Context, color: u32, alpha: u32) {
         let skipped = same(
             self.levers.state,
@@ -1035,7 +1036,11 @@ impl Replay {
             (color, alpha),
         );
         if !self.skip(Kind::State, skipped) {
-            unsafe { gl.blend_equation_separate(color, alpha) };
+            if crate::aqw_blend::AdvancedBlend::is_gl_equation(color) {
+                unsafe { gl.blend_equation(color) };
+            } else {
+                unsafe { gl.blend_equation_separate(color, alpha) };
+            }
         }
     }
 

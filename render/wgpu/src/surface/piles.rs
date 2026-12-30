@@ -784,8 +784,10 @@ pub(super) fn mode_of(blend: &crate::blend::BlendType) -> Option<u32> {
         BlendType::Complex(ComplexBlend::Darken) => 6,
         BlendType::Complex(ComplexBlend::Difference) => 7,
         BlendType::Complex(ComplexBlend::Invert) => 8,
-        BlendType::Complex(ComplexBlend::Overlay) => 9,
-        BlendType::Complex(ComplexBlend::HardLight) => 10,
+        BlendType::Complex(ComplexBlend::Overlay)
+        | BlendType::Trivial(TrivialBlend::NativeOverlay) => 9,
+        BlendType::Complex(ComplexBlend::HardLight)
+        | BlendType::Trivial(TrivialBlend::NativeHardLight) => 10,
         BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase) | BlendType::Shader(_) => {
             return None;
         }

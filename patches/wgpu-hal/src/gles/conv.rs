@@ -405,7 +405,23 @@ fn map_blend_component(component: &wgt::BlendComponent) -> super::BlendComponent
     }
 }
 
-pub(super) fn map_blend(blend: &wgt::BlendState) -> super::BlendDesc {
+/// AQW build (Turu): with `advanced`, the states that stand for `crate::aqw_blend`'s blends become
+/// their equations (the factors then don't matter to OpenGL).
+pub(super) fn map_blend(blend: &wgt::BlendState, advanced: bool) -> super::BlendDesc {
+    let advanced = advanced
+        .then(|| crate::aqw_blend::AdvancedBlend::from_state(blend))
+        .flatten();
+    if let Some(advanced) = advanced {
+        let component = super::BlendComponent {
+            src: glow::ONE,
+            dst: glow::ONE_MINUS_SRC_ALPHA,
+            equation: advanced.gl_equation(),
+        };
+        return super::BlendDesc {
+            color: component.clone(),
+            alpha: component,
+        };
+    }
     super::BlendDesc {
         color: map_blend_component(&blend.color),
         alpha: map_blend_component(&blend.alpha),
