@@ -468,6 +468,22 @@ impl Window {
         view
     }
 
+    /// Turu: as if it was never drawn.
+    pub(super) fn forget(&self) {
+        self.0.set(None);
+    }
+
+    /// Turu: a window that shows `commands`.
+    #[cfg(test)]
+    pub(super) fn show_for_test(&self, commands: Vec<Command>) {
+        let mut view = View::new(&Rectangle::default(), 0.0);
+        view.content = Some(Content {
+            matrix: Matrix::IDENTITY,
+            commands: commands.into(),
+        });
+        self.0.set(Some(Box::new(view)));
+    }
+
     fn put(&self, view: Option<Box<View>>) {
         if !interp::dry() {
             self.0.set(view);

@@ -82,6 +82,8 @@ pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
+/// Turu: what a player that isn't drawn let go of (`Player::free_while_hidden`).
+pub use player::FreedWhileHidden;
 pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack};
 /// Turu: catch-up frame cap for frontends that skip late renders (`Player::set_skip_late_renders`).
 pub use player::{SKIP_RENDER_CATCHUP_WINDOW_MS, skip_render_max_frames};

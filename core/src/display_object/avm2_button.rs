@@ -296,7 +296,7 @@ impl<'gc> Avm2Button<'gc> {
     }
 
     /// Get all the display objects representing button states.
-    fn all_state_children(
+    pub(crate) fn all_state_children(
         &self,
         weird_order: bool,
     ) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {

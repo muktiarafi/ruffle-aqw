@@ -31,8 +31,8 @@ use crate::context_menu::{
 };
 use crate::display_object::Avm2MousePick;
 use crate::display_object::{
-    EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState, StageScaleMode,
-    StopOrPlay, TInteractiveObject, WindowMode,
+    DisplayObjectPtr, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+    StageScaleMode, StopOrPlay, TInteractiveObject, WindowMode,
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
@@ -362,6 +362,16 @@ impl Garbage {
     }
 }
 
+/// Turu: what `Player::free_while_hidden` let go of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreedWhileHidden {
+    /// Tessellated shapes.
+    pub shapes: usize,
+    /// Pictures of cached objects, and their bytes.
+    pub pictures: usize,
+    pub picture_bytes: u64,
+}
+
 pub struct Player {
     /// The version of the player we're emulating.
     ///
@@ -457,6 +467,9 @@ pub struct Player {
 
     /// Turu: when the last picture was drawn, in seconds since `start_time`.
     last_picture_secs: u32,
+
+    /// Turu: what the last picture showed was let go of since (see `free_while_hidden`).
+    last_picture_freed: bool,
 
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
     /// is raised. This defaults to 15 seconds but can be changed.
@@ -1449,55 +1462,42 @@ impl Player {
             count: usize,
             bytes: u64,
         }
-        fn walk<'gc>(
-            object: DisplayObject<'gc>,
-            tally: &mut Tally,
-            classes: &mut HashMap<String, (usize, u64)>,
-        ) {
-            if let Some((width, height)) = object.base().aqw_cache_size() {
-                let bytes = width as u64 * height as u64 * 4;
-                tally.count += 1;
-                tally.bytes += bytes;
-                let class = object.object2().map_or_else(
-                    || "<no AS3 object>".to_string(),
-                    |o| o.instance_class().name().local_name().to_string(),
-                );
-                let entry = classes.entry(class).or_default();
-                entry.0 += 1;
-                entry.1 += bytes;
-            }
-            if let Some(container) = object.as_container() {
-                for child in container.iter_render_list() {
-                    walk(child, tally, classes);
-                }
-            }
-        }
-        self.mutate_with_update_context(|context| {
-            let (mut on_stage, mut orphans) = (Tally::default(), Tally::default());
-            let mut classes = HashMap::new();
-            walk(context.stage.into(), &mut on_stage, &mut classes);
-            OrphanManager::each_orphan_obj(context, |orphan, _| {
-                walk(orphan, &mut orphans, &mut classes);
-            });
-            let mut classes: Vec<_> = classes.into_iter().collect();
-            classes.sort_by_key(|class| std::cmp::Reverse(class.1.1));
-            const MB: f64 = 1024.0 * 1024.0;
-            let top = classes
-                .iter()
-                .take(6)
-                .map(|(class, (count, bytes))| {
-                    format!("{class} x{count} ({:.0} MB)", *bytes as f64 / MB)
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "on stage {} ({:.0} MB), orphans {} ({:.0} MB); by class: {top}",
-                on_stage.count,
-                on_stage.bytes as f64 / MB,
-                orphans.count,
-                orphans.bytes as f64 / MB,
-            )
-        })
+        let (mut on_stage, mut orphans) = (Tally::default(), Tally::default());
+        let mut classes: HashMap<String, (usize, u64)> = HashMap::new();
+        self.each_shown_or_orphan(|object, orphan| {
+            let Some((width, height)) = object.base().aqw_cache_size() else {
+                return;
+            };
+            let bytes = width as u64 * height as u64 * 4;
+            let tally = if orphan { &mut orphans } else { &mut on_stage };
+            tally.count += 1;
+            tally.bytes += bytes;
+            let class = object.object2().map_or_else(
+                || "<no AS3 object>".to_string(),
+                |o| o.instance_class().name().local_name().to_string(),
+            );
+            let entry = classes.entry(class).or_default();
+            entry.0 += 1;
+            entry.1 += bytes;
+        });
+        let mut classes: Vec<_> = classes.into_iter().collect();
+        classes.sort_by_key(|class| std::cmp::Reverse(class.1.1));
+        const MB: f64 = 1024.0 * 1024.0;
+        let top = classes
+            .iter()
+            .take(6)
+            .map(|(class, (count, bytes))| {
+                format!("{class} x{count} ({:.0} MB)", *bytes as f64 / MB)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "on stage {} ({:.0} MB), orphans {} ({:.0} MB); by class: {top}",
+            on_stage.count,
+            on_stage.bytes as f64 / MB,
+            orphans.count,
+            orphans.bytes as f64 / MB,
+        )
     }
 
     pub fn background_color(&mut self) -> Option<Color> {
@@ -2707,6 +2707,7 @@ impl Player {
         // AQW build: the clock shapes are stamped with when drawn (see `tessellation_cache`).
         self.last_picture_secs = self.start_time.elapsed().as_secs() as u32;
         crate::tessellation_cache::set_clock(self.last_picture_secs);
+        let all_new = std::mem::take(&mut self.last_picture_freed);
         // AQW build: frame interpolation blends objects' transforms while the stage is walked.
         crate::display_object::interp::begin_render(self.frame_duration().as_millis());
         let walk_started = Instant::now();
@@ -2781,6 +2782,7 @@ impl Player {
                 render_context.renderer,
                 &mut render_context.commands,
                 render_context.cache_draws,
+                all_new,
             );
 
             background_color =
@@ -3301,17 +3303,79 @@ impl Player {
     }
 
     /// Turu: `evict_unused_shapes` for a player that isn't being drawn (a phone's hidden tab):
-    /// also frees the shapes of its last picture once that is over `unused_secs` seconds old.
-    /// `evict_unused_shapes` never does, as its clock only moves when a picture is drawn. The
-    /// recordings the next picture would have been drawn from hold those shapes too, so they go
-    /// as well. The next picture walks the whole stage and tessellates what it needs, as a first
-    /// one does. Not for a player on screen: one that stands still isn't drawn either.
-    pub fn evict_shapes_while_hidden(&mut self, unused_secs: u32) -> usize {
+    /// once its last picture is over `unused_secs` seconds old, that picture's shapes go too, and
+    /// the pictures kept of its cached objects (`cacheAsBitmap`, filters). `evict_unused_shapes`
+    /// never frees either, as its clock only moves when a picture is drawn. The recordings the
+    /// next picture would have been drawn from hold both, so they go as well.
+    ///
+    /// The next picture walks the whole stage and makes what it needs, as a first one does. Not
+    /// for a player on screen: one that stands still isn't drawn either.
+    ///
+    /// The renderer reuses the textures and buffers for its next pictures, and there are none
+    /// now: they are the system's again after a trim (`aqw_trim_memory_later`).
+    pub fn free_while_hidden(&mut self, unused_secs: u32) -> FreedWhileHidden {
         let now = self.start_time.elapsed().as_secs() as u32;
-        if now.saturating_sub(self.last_picture_secs) > unused_secs {
+        let mut freed = FreedWhileHidden::default();
+        if now.saturating_sub(self.last_picture_secs) > unused_secs && !self.last_picture_freed {
+            self.last_picture_freed = true;
             self.enter_arena_mut(|_, gc_root, _| gc_root.replay = Default::default());
+            self.each_shown_or_orphan(|object, _| {
+                object.base().forget_scrolled();
+                if let Some((width, height)) = object.base().drop_cached_picture() {
+                    freed.pictures += 1;
+                    freed.picture_bytes += u64::from(width) * u64::from(height) * 4;
+                }
+            });
         }
-        crate::tessellation_cache::evict_while_hidden(now, unused_secs)
+        freed.shapes = crate::tessellation_cache::evict_while_hidden(now, unused_secs);
+        freed
+    }
+
+    /// The last picture was `secs` seconds ago.
+    #[cfg(test)]
+    pub(crate) fn set_last_picture_age_for_test(&mut self, secs: u64) {
+        self.last_picture_secs = 0;
+        self.start_time = Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// Turu: `f` once for every object on the display list, then for the orphans and what is in
+    /// them (`true`). With the states of buttons, and with masks, which needn't be on any list.
+    fn each_shown_or_orphan(&mut self, mut f: impl FnMut(DisplayObject<'_>, bool)) {
+        fn walk<'gc>(
+            object: DisplayObject<'gc>,
+            seen: &mut fnv::FnvHashSet<*const DisplayObjectPtr>,
+            f: &mut impl FnMut(DisplayObject<'gc>),
+        ) {
+            // (One object can be several states of a button, or a mask that is on a list too.)
+            if !seen.insert(object.as_ptr()) {
+                return;
+            }
+            f(object);
+            if let Some(container) = object.as_container() {
+                for child in container.iter_render_list() {
+                    walk(child, seen, f);
+                }
+            }
+            if let Some(button) = object.as_avm2_button() {
+                for state in button.all_state_children(false) {
+                    walk(state, seen, f);
+                }
+            }
+            if let Some(mask) = object.masker() {
+                walk(mask, seen, f);
+            }
+        }
+        let mut seen = fnv::FnvHashSet::default();
+        self.mutate_with_update_context(|context| {
+            walk(context.stage.into(), &mut seen, &mut |object| {
+                f(object, false)
+            });
+            OrphanManager::each_orphan_obj(context, |orphan, _| {
+                walk(orphan, &mut seen, &mut |object| f(object, true));
+            });
+        });
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -4010,6 +4074,7 @@ impl PlayerBuilder {
                 frames_run: 0,
                 start_time: Instant::now(),
                 last_picture_secs: 0,
+                last_picture_freed: false,
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,
@@ -4567,13 +4632,10 @@ fn a_hidden_player_lets_go_of_its_last_recording() {
     player.render();
     assert!(holds(&mut player));
     // The last picture was 10 seconds ago.
-    player.start_time = player
-        .start_time
-        .checked_sub(Duration::from_secs(10))
-        .unwrap();
-    player.evict_shapes_while_hidden(20);
+    player.set_last_picture_age_for_test(10);
+    player.free_while_hidden(20);
     assert!(holds(&mut player));
-    player.evict_shapes_while_hidden(6);
+    player.free_while_hidden(6);
     assert!(!holds(&mut player));
     // Shown again, it draws and records as usual.
     player.render();

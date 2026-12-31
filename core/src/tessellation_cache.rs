@@ -484,7 +484,7 @@ pub fn evict_unused(unused_secs: u32) -> usize {
 
 /// Turu: `evict_unused` at `now`, for a player that isn't drawn: its clock stands still, so
 /// `evict_unused` takes everything in its last picture for just drawn, however long ago that was
-/// (see `Player::evict_shapes_while_hidden`).
+/// (see `Player::free_while_hidden`).
 pub(crate) fn evict_while_hidden(now: u32, unused_secs: u32) -> usize {
     TLS.with(|tls| tls.hidden.set(true));
     evict_unused_at(now, unused_secs)

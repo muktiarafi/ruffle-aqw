@@ -2593,7 +2593,7 @@ pub(crate) fn empty_texture_apart(
         (!crate::aqw_out_of_memory(scope)).then_some(texture)
     })?;
     Some(BitmapHandle(Arc::new(Texture {
-        _live: Some(crate::perf_counters::LiveBitmap::new(&texture)),
+        _live: Some(crate::perf_counters::LiveBitmap::new_cab(&texture)),
         texture,
         repeating_linear: Default::default(),
         repeating_nearest: Default::default(),

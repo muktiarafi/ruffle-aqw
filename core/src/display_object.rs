@@ -2147,6 +2147,27 @@ impl<'gc> DisplayObjectBase<'gc> {
         Some((bitmap.width, bitmap.height))
     }
 
+    /// Turu: lets go of this object's cached picture, if it has one: the next draw makes it again,
+    /// as its first one did. Its size in pixels. (Nothing the picture shows changed, so nothing is
+    /// marked: where it was drawn and how long an automatic cache has been still are kept.)
+    pub(crate) fn drop_cached_picture(&self) -> Option<(u32, u32)> {
+        let size = self.aqw_cache_size();
+        if let Some(cache) = &mut *self.bitmap_cache_mut() {
+            cache.clear();
+            // (What the self-check keeps of it holds the pictures inside it.)
+            cache.aqw_verify = Default::default();
+        }
+        size
+    }
+
+    /// Turu: lets go of how this object's `scrollRect` was drawn: that is kept for frame
+    /// interpolation and holds the shapes and cached pictures it showed.
+    pub(crate) fn forget_scrolled(&self) {
+        if let Some(extra) = self.extra.get() {
+            extra.window.forget();
+        }
+    }
+
     fn bitmap_cache_mut(&self) -> RefMut<'_, Option<Box<BitmapCache>>> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
@@ -7377,4 +7398,113 @@ mod auto_blend_cache_tests {
         });
         assert_eq!(render_filter_dest_rect(&glow, src), s_rect);
     }
+}
+
+/// A player that isn't drawn lets go of its cached pictures once its last picture is old enough,
+/// and keeps what the next one needs to look the same.
+#[test]
+fn a_hidden_player_lets_go_of_its_cached_pictures() {
+    use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Texture;
+    impl BitmapHandleImpl for Texture {}
+
+    let player = crate::PlayerBuilder::new()
+        .with_movie(crate::aqw_bench::root_movie())
+        .build();
+    let mut player = player.lock().unwrap();
+    let texture = Arc::new(Texture);
+    let handle = BitmapHandle(texture.clone());
+    player.mutate_with_update_context(|context| {
+        let root = context.stage.root_clip().unwrap();
+        let root = root.base();
+        root.set_bitmap_cached_preference(true);
+        let mut cache = root.bitmap_cache_mut();
+        let cache = cache.as_mut().unwrap();
+        cache.aqw_phase = Some((3, 7));
+        cache.install(BitmapInfo {
+            width: 20,
+            height: 10,
+            handle,
+        });
+    });
+    // (The last picture is as old as the player: no second yet.)
+    assert_eq!(player.free_while_hidden(5).pictures, 0);
+    assert_eq!(Arc::strong_count(&texture), 2);
+
+    player.set_last_picture_age_for_test(10);
+    let freed = player.free_while_hidden(5);
+    assert_eq!((freed.pictures, freed.picture_bytes), (1, 800));
+    assert_eq!(Arc::strong_count(&texture), 1);
+    player.mutate_with_update_context(|context| {
+        let root = context.stage.root_clip().unwrap();
+        let root = root.base();
+        let cache = root.bitmap_cache_mut();
+        let cache = cache.as_ref().expect("still a cached object");
+        assert_eq!(cache.aqw_phase, Some((3, 7)));
+        assert!(cache.is_dirty(&Matrix::default(), 20, 10));
+    });
+}
+
+/// So do those of a button's states, which no container lists, of a mask that is on no list, and
+/// what is kept of a list to scroll it.
+#[test]
+fn a_hidden_player_lets_go_of_pictures_in_buttons_masks_and_lists() {
+    use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, PixelRegion, PixelSnapping};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Texture;
+    impl BitmapHandleImpl for Texture {}
+
+    let player = crate::PlayerBuilder::new()
+        .with_movie(crate::aqw_bench::root_movie())
+        .build();
+    let mut player = player.lock().unwrap();
+    let texture = Arc::new(Texture);
+    let picture = || BitmapInfo {
+        width: 20,
+        height: 10,
+        handle: BitmapHandle(texture.clone()),
+    };
+    player.mutate_with_update_context(|context| {
+        let mc = context.gc();
+        let cached = |object: DisplayObject<'_>| {
+            let base = object.base();
+            base.set_bitmap_cached_preference(true);
+            let mut cache = base.bitmap_cache_mut();
+            cache.as_mut().unwrap().install(picture());
+        };
+        let root = context.stage.root_clip().unwrap();
+        let button = Avm2Button::empty_button(context);
+        // (The same object in two states counts once.)
+        let state: DisplayObject<'_> = Graphic::empty(context).into();
+        cached(state);
+        button.set_state_child(context, swf::ButtonState::UP, Some(state));
+        button.set_state_child(context, swf::ButtonState::OVER, Some(state));
+        let mask: DisplayObject<'_> = Graphic::empty(context).into();
+        cached(mask);
+        root.set_masker(mc, Some(mask), true);
+        let mut container = root.as_container().unwrap();
+        container.insert_at_index(context, button.into(), 0);
+
+        root.base().ensure_extras().window.show_for_test(vec![
+            ruffle_render::commands::Command::RenderBitmap {
+                bitmap: picture().handle,
+                transform: Default::default(),
+                smoothing: false,
+                pixel_snapping: PixelSnapping::Never,
+                region: PixelRegion::for_whole_size(20, 10),
+            },
+        ]);
+    });
+    assert_eq!(Arc::strong_count(&texture), 4);
+    let census = player.aqw_cache_census();
+    assert!(census.contains("on stage 2 ("), "{census}");
+
+    player.set_last_picture_age_for_test(10);
+    assert_eq!(player.free_while_hidden(5).pictures, 2);
+    assert_eq!(Arc::strong_count(&texture), 1);
 }

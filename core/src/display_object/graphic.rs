@@ -1598,6 +1598,28 @@ pub mod deferred_shapes {
         TLS.with(|tls| tls.wait.set(wait));
     }
 
+    /// How long a frame waits for its shapes, `wait` being the usual time. Turu: one that is
+    /// `all_new` (what the last one showed was let go of while nothing was drawn, see
+    /// `Player::free_while_hidden`) is held as long as one of a room just entered, however few
+    /// its shapes are: a cached object has no last picture to keep meanwhile, and all of this was
+    /// on screen before.
+    fn frame_wait(wait: Option<Duration>, all_new: bool) -> Option<Duration> {
+        match (wait, entry_hold()) {
+            (Some(wait), Some(hold)) if all_new => Some(wait.max(hold)),
+            _ => wait,
+        }
+    }
+
+    #[test]
+    fn only_a_frame_that_is_all_new_is_held() {
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(frame_wait(ms(12), false), ms(12));
+        assert_eq!(frame_wait(ms(12), true), ms(100));
+        // (Longer than the hold, or for as long as it takes.)
+        assert_eq!(frame_wait(ms(500), true), ms(500));
+        assert_eq!(frame_wait(None, true), None);
+    }
+
     /// Whether tessellations are queued or still running (to be swapped in later), of those
     /// a recorded walk can hold (see `replay`). Not a tween's frames (`wait` false): tweens
     /// are drawn again in every picture, never from a recording, and a very detailed one has
@@ -1756,12 +1778,14 @@ pub mod deferred_shapes {
         /// Starts everything queued, waits for it as long as allowed (see the module), and
         /// puts what's done (from this frame or earlier ones) into `commands`, `cache_draws`
         /// and the shapes' caches; the draws of shapes still being tessellated are left out.
+        /// `all_new`: see `frame_wait`.
         pub fn resolve(
             self,
             library: &Library<'_>,
             renderer: &mut dyn RenderBackend,
             commands: &mut CommandList,
             cache_draws: &mut Vec<BitmapCacheEntry>,
+            all_new: bool,
         ) {
             let (jobs, any_running) = TLS.with(|tls| {
                 tls.active.set(false);
@@ -1789,7 +1813,8 @@ pub mod deferred_shapes {
             let mut tickets = Vec::with_capacity(new_count);
             let sources: Vec<_> = jobs.iter().map(|job| source_of(job.movie)).collect();
             let mut work = Vec::with_capacity(new_count);
-            let wait = TLS.with(|tls| tls.wait.get());
+            let usual_wait = TLS.with(|tls| tls.wait.get());
+            let wait = frame_wait(usual_wait, all_new);
             TLS.with(|tls| tls.running.borrow_mut().reserve(new_count));
             for (job, source) in jobs.into_iter().zip(&sources) {
                 let Some(source) = source else {
@@ -1899,7 +1924,7 @@ pub mod deferred_shapes {
             };
 
             let mut head_count = 0;
-            if let Some(slice) = entry_head_wait(new_count, masks, wait, budget)
+            if let Some(slice) = entry_head_wait(new_count, masks, usual_wait, budget)
                 && started.is_empty()
                 && !tickets.is_empty()
                 && TLS.with(|tls| tls.ready.borrow().is_empty())
