@@ -455,6 +455,9 @@ pub struct Player {
     /// The instant at which the SWF was launched.
     start_time: Instant,
 
+    /// Turu: when the last picture was drawn, in seconds since `start_time`.
+    last_picture_secs: u32,
+
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
     /// is raised. This defaults to 15 seconds but can be changed.
     max_execution_duration: Duration,
@@ -2702,7 +2705,8 @@ impl Player {
         let mut background_color = Color::WHITE;
 
         // AQW build: the clock shapes are stamped with when drawn (see `tessellation_cache`).
-        crate::tessellation_cache::set_clock(self.start_time.elapsed().as_secs() as u32);
+        self.last_picture_secs = self.start_time.elapsed().as_secs() as u32;
+        crate::tessellation_cache::set_clock(self.last_picture_secs);
         // AQW build: frame interpolation blends objects' transforms while the stage is walked.
         crate::display_object::interp::begin_render(self.frame_duration().as_millis());
         let walk_started = Instant::now();
@@ -3294,6 +3298,20 @@ impl Player {
             freed - freed_before,
             started.elapsed().as_secs_f64() * 1000.0,
         )
+    }
+
+    /// Turu: `evict_unused_shapes` for a player that isn't being drawn (a phone's hidden tab):
+    /// also frees the shapes of its last picture once that is over `unused_secs` seconds old.
+    /// `evict_unused_shapes` never does, as its clock only moves when a picture is drawn. The
+    /// recordings the next picture would have been drawn from hold those shapes too, so they go
+    /// as well. The next picture walks the whole stage and tessellates what it needs, as a first
+    /// one does. Not for a player on screen: one that stands still isn't drawn either.
+    pub fn evict_shapes_while_hidden(&mut self, unused_secs: u32) -> usize {
+        let now = self.start_time.elapsed().as_secs() as u32;
+        if now.saturating_sub(self.last_picture_secs) > unused_secs {
+            self.enter_arena_mut(|_, gc_root, _| gc_root.replay = Default::default());
+        }
+        crate::tessellation_cache::evict_while_hidden(now, unused_secs)
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -3991,6 +4009,7 @@ impl PlayerBuilder {
                 skip_late_renders: false,
                 frames_run: 0,
                 start_time: Instant::now(),
+                last_picture_secs: 0,
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,
@@ -4532,6 +4551,34 @@ fn aqw_pick_log_enabled() -> bool {
 fn aqw_eager_pick() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUFFLE_EAGER_PICK").is_some())
+}
+
+/// The recording of the last picture holds its shapes: it goes with them, but not before.
+#[test]
+fn a_hidden_player_lets_go_of_its_last_recording() {
+    crate::display_object::replay::force_lean_tracking(Some(true));
+    let player = PlayerBuilder::new()
+        .with_movie(crate::aqw_bench::root_movie())
+        .build();
+    let mut player = player.lock().unwrap();
+    let holds = |player: &mut Player| {
+        player.enter_arena_mut(|_, gc_root, _| gc_root.replay.holds_a_program())
+    };
+    player.render();
+    assert!(holds(&mut player));
+    // The last picture was 10 seconds ago.
+    player.start_time = player
+        .start_time
+        .checked_sub(Duration::from_secs(10))
+        .unwrap();
+    player.evict_shapes_while_hidden(20);
+    assert!(holds(&mut player));
+    player.evict_shapes_while_hidden(6);
+    assert!(!holds(&mut player));
+    // Shown again, it draws and records as usual.
+    player.render();
+    assert!(holds(&mut player));
+    crate::display_object::replay::force_lean_tracking(None);
 }
 
 #[test]

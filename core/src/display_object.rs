@@ -176,6 +176,9 @@ struct AutoBlendState {
     thrash_count: u8,
     last_frame: u64,
     settle_matrix: Option<[f32; 4]>,
+    /// Settled, but the wrong size for a cache with `settle_matrix`, and since when
+    /// (`replay::from_now`; see `note_unfit`).
+    unfit: Option<u32>,
 }
 
 impl Default for AutoBlendState {
@@ -186,6 +189,7 @@ impl Default for AutoBlendState {
             thrash_count: 0,
             last_frame: u64::MAX,
             settle_matrix: None,
+            unfit: None,
         }
     }
 }
@@ -194,6 +198,31 @@ impl AutoBlendState {
     fn reset_settle(&mut self) {
         self.settle = 0;
         self.settle_matrix = None;
+        self.unfit = None;
+    }
+
+    /// The container settled in this frame (`record_eligible`) with linear transform `matrix`, and
+    /// is too big (or empty) for a cache. It isn't measured again until something in it changes
+    /// or it is drawn with another linear transform (see `is_unfit`).
+    fn note_unfit(&mut self, matrix: [f32; 4]) {
+        self.settle = 0;
+        self.settle_matrix = Some(matrix);
+        self.unfit = Some(replay::from_now());
+    }
+
+    /// Whether the container whose marks are `note` is still as it was at `note_unfit`. Not
+    /// everything that changes a size gets to `reset_settle` (an AS3 `Shape`'s `graphics` doesn't
+    /// invalidate), but all of it is marked for lean render. Without those marks it is only
+    /// taken to be the same for `AUTO_BLEND_UNFIT_FRAMES`.
+    fn is_unfit(&self, swf_frame: u64, matrix: [f32; 4], note: &replay::Note) -> bool {
+        self.settle_matrix == Some(matrix)
+            && self.unfit.is_some_and(|since| {
+                if replay::lean_tracking() {
+                    !note.inside_changed_since(since)
+                } else {
+                    swf_frame.saturating_sub(self.last_frame) < AUTO_BLEND_UNFIT_FRAMES
+                }
+            })
     }
 
     fn reset_backoff(&mut self) {
@@ -234,6 +263,7 @@ impl AutoBlendState {
             return false;
         }
         self.last_frame = swf_frame;
+        self.unfit = None;
         if self.settle_matrix == Some(matrix) {
             self.settle = self.settle.saturating_add(1);
         } else {
@@ -278,8 +308,17 @@ const AUTO_BLEND_COOLDOWN_FRAMES: u16 = 30;
 const AUTO_BLEND_MAX_BACKOFF_SHIFT: u8 = 4;
 /// Turu: SWF frames an `auto_blend` cache must stay clean before resetting thrash backoff.
 const AUTO_BLEND_STABLE_FRAMES: u64 = 30;
+/// Turu: SWF frames before a settled container that was the wrong size settles anew, where changes
+/// in it aren't marked (see `AutoBlendState::is_unfit`).
+const AUTO_BLEND_UNFIT_FRAMES: u64 = 30;
 /// Turu: maximum width/height (pixels) eligible for auto blend caching.
 const AUTO_BLEND_MAX_DIM: f64 = 1024.0;
+
+/// Turu: whether a container drawn within `bounds` is of a size to be auto-cached.
+fn auto_blend_size_fits(bounds: &Rectangle<Twips>) -> bool {
+    let fits = |length: Twips| (1.0..=AUTO_BLEND_MAX_DIM).contains(&length.to_pixels().ceil());
+    fits(bounds.width()) && fits(bounds.height())
+}
 
 /// Turu: auto blend caching is on by default unless `RUFFLE_NO_AUTO_BLEND_CACHE` is set.
 fn auto_blend_cache_enabled() -> bool {
@@ -2902,41 +2941,47 @@ pub fn render_base<'gc>(
         {
             let mut needs_replay_dirty = false;
             let mut needs_replay_changed = false;
-            let (in_cooldown, already_cached) = {
+            let m = cur_transform.matrix;
+            let lin = [m.a, m.b, m.c, m.d];
+            let (in_cooldown, decided) = {
                 let base = this.base();
                 let mut cell = base.cell.borrow_mut();
                 let in_cooldown = cell.auto_blend.tick_cooldown(swf_frame);
-                (in_cooldown, cell.cache.is_some())
+                let decided = cell.cache.is_some()
+                    || cell.auto_blend.is_unfit(swf_frame, lin, &base.render_note);
+                (in_cooldown, decided)
             };
             if in_cooldown {
                 // Keep walking under `lean_render` so cooldown advances while idle instead of
                 // freezing permanently in a reused static branch.
                 needs_replay_dirty = true;
-            } else if !already_cached {
+            } else if !decided {
                 let (complex_count, has_base) =
                     analyze_auto_blend_commands(&context.commands.commands[cmd_start..]);
-                let eligible = if complex_count >= AUTO_BLEND_LIMB_THRESHOLD && has_base {
-                    let bounds = this.render_bounds_with_transform(
-                        &cur_transform.matrix,
-                        false,
-                        &filter_view_matrix(context.stage.view_matrix()),
+                // (A transform that isn't a number never settles.)
+                if complex_count >= AUTO_BLEND_LIMB_THRESHOLD
+                    && has_base
+                    && lin.iter().all(|value| value.is_finite())
+                {
+                    let settled = this.base().cell.borrow_mut().auto_blend.record_eligible(
+                        swf_frame,
+                        lin,
+                        complex_count,
                     );
-                    let width = bounds.width().to_pixels().ceil();
-                    let height = bounds.height().to_pixels().ceil();
-                    (1.0..=AUTO_BLEND_MAX_DIM).contains(&width)
-                        && (1.0..=AUTO_BLEND_MAX_DIM).contains(&height)
-                } else {
-                    false
-                };
-                let base = this.base();
-                let mut cell = base.cell.borrow_mut();
-                if eligible {
-                    let m = cur_transform.matrix;
-                    let lin = [m.a, m.b, m.c, m.d];
-                    if cell
-                        .auto_blend
-                        .record_eligible(swf_frame, lin, complex_count)
-                    {
+                    // Measured only once it has settled: that goes through everything in the
+                    // container, and the containers around this one do it again. Done in every
+                    // picture, it took ~15% of the engine thread in a crowded room.
+                    let fits = !settled
+                        || auto_blend_size_fits(&this.render_bounds_with_transform(
+                            &m,
+                            false,
+                            &filter_view_matrix(context.stage.view_matrix()),
+                        ));
+                    let base = this.base();
+                    let mut cell = base.cell.borrow_mut();
+                    if !fits {
+                        cell.auto_blend.note_unfit(lin);
+                    } else if settled {
                         cell.cache = Some(Box::new(BitmapCache {
                             auto_blend: true,
                             auto_last_frame: u64::MAX,
@@ -2948,9 +2993,9 @@ pub fn render_base<'gc>(
                     // Without a cache yet too: walk once more on the next SWF frame (even under
                     // lean render) so settling advances — including when cooldown exited on this
                     // same SWF frame and deferred the first settle step.
-                    needs_replay_dirty = true;
+                    needs_replay_dirty = fits;
                 } else {
-                    cell.auto_blend.reset_settle();
+                    this.base().cell.borrow_mut().auto_blend.reset_settle();
                 }
             }
             if needs_replay_changed {
@@ -6940,6 +6985,93 @@ mod auto_blend_cache_tests {
         assert!(!state.record_eligible(41, rot, AUTO_BLEND_THRESHOLD));
         assert_eq!(state.settle, 1);
         assert!(state.record_eligible(42, rot, AUTO_BLEND_THRESHOLD));
+    }
+
+    /// Settles `state` in frames `frame` and `frame + 1`, and finds it the wrong size.
+    fn settle_unfit(state: &mut AutoBlendState, frame: u64, matrix: [f32; 4]) {
+        assert!(!state.record_eligible(frame, matrix, AUTO_BLEND_THRESHOLD));
+        assert!(state.record_eligible(frame + 1, matrix, AUTO_BLEND_THRESHOLD));
+        state.note_unfit(matrix);
+    }
+
+    const ID: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const ROTATED: [f32; 4] = [0.8, 0.6, -0.6, 0.8];
+
+    #[test]
+    fn an_unfit_container_is_left_alone_until_it_changes() {
+        fn scenario<'gc>(mc: &gc_arena::Mutation<'gc>) {
+            let movie = SwfMovie::new(mc, crate::tag_utils::SwfMovieData::empty(10, None));
+            let (outer, inner) = (MovieClip::new(movie, mc), MovieClip::new(movie, mc));
+            DisplayObjectBase::set_parent_ignoring_orphan_list(
+                Gc::write(mc, inner.base()),
+                Some(outer.into()),
+            );
+            let (outer, inner) = (outer.base(), inner.base());
+            let note = &outer.render_note;
+            let mut state = AutoBlendState::default();
+            assert!(!state.is_unfit(0, ID, note));
+
+            // What changed before it was measured doesn't matter, nor how long ago that was, nor
+            // where the container is.
+            replay::mark_dirty(&inner);
+            settle_unfit(&mut state, 1, ID);
+            replay::mark_moved(&outer);
+            assert!(state.is_unfit(2, ID, note) && state.is_unfit(10_000, ID, note));
+
+            // Something in it changed without `invalidate_cached_bitmap`: it settles again.
+            replay::mark_dirty(&inner);
+            assert!(!state.is_unfit(10_000, ID, note));
+            settle_unfit(&mut state, 10_000, ID);
+            assert!(state.is_unfit(10_002, ID, note));
+
+            // With it, too.
+            state.reset_settle();
+            assert!(!state.is_unfit(10_002, ID, note));
+
+            // Another linear transform may make it fit, and so may going back.
+            settle_unfit(&mut state, 10_002, ID);
+            assert!(!state.is_unfit(10_004, ROTATED, note));
+            assert!(!state.record_eligible(10_004, ROTATED, AUTO_BLEND_THRESHOLD));
+            assert!(!state.is_unfit(10_004, ID, note));
+        }
+        replay::force_lean_tracking(Some(true));
+        gc_arena::arena::rootless_mutate(|mc| scenario(mc));
+        replay::force_lean_tracking(None);
+    }
+
+    /// Without lean render's marks nothing tells that it changed.
+    #[test]
+    fn without_marks_an_unfit_container_is_left_alone_for_a_while() {
+        replay::force_lean_tracking(Some(false));
+        let note = replay::Note::default();
+        let mut state = AutoBlendState::default();
+        settle_unfit(&mut state, 1, ID);
+        assert!(state.is_unfit(1 + AUTO_BLEND_UNFIT_FRAMES, ID, &note));
+        assert!(!state.is_unfit(2 + AUTO_BLEND_UNFIT_FRAMES, ID, &note));
+        settle_unfit(&mut state, 2 + AUTO_BLEND_UNFIT_FRAMES, ID);
+        replay::force_lean_tracking(None);
+    }
+
+    #[test]
+    fn auto_blend_sizes() {
+        let bounds = |width: f64, height: f64| Rectangle {
+            x_min: Twips::from_pixels(-5.0),
+            x_max: Twips::from_pixels(width - 5.0),
+            y_min: Twips::from_pixels(7.0),
+            y_max: Twips::from_pixels(height + 7.0),
+        };
+        assert!(auto_blend_size_fits(&bounds(1.0, 1.0)));
+        assert!(auto_blend_size_fits(&bounds(AUTO_BLEND_MAX_DIM, 300.0)));
+        assert!(!auto_blend_size_fits(&bounds(
+            AUTO_BLEND_MAX_DIM + 1.0,
+            300.0
+        )));
+        assert!(!auto_blend_size_fits(&bounds(
+            300.0,
+            AUTO_BLEND_MAX_DIM + 1.0
+        )));
+        assert!(!auto_blend_size_fits(&bounds(0.0, 300.0)));
+        assert!(!auto_blend_size_fits(&Rectangle::default()));
     }
 
     #[test]

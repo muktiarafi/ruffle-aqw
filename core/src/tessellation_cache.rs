@@ -393,6 +393,8 @@ fn scale_threshold() -> f32 {
 struct TessellationCacheTls {
     /// AQW build: seconds since the player started, as of the last render (see `set_clock`).
     clock: Cell<u32>,
+    /// Turu: nothing is drawn: `BitmapData.draw` moves the clock (see `clock_while_hidden`).
+    hidden: Cell<bool>,
     /// AQW build: every shared tessellation cache, for `evict_unused`.
     registry: RefCell<Vec<Weak<RefCell<TessellationCache>>>>,
     /// Registry length at which dead entries are next removed (see `new_shared`).
@@ -408,6 +410,7 @@ impl Default for TessellationCacheTls {
     fn default() -> Self {
         Self {
             clock: Cell::new(0),
+            hidden: Cell::new(false),
             registry: RefCell::new(Vec::new()),
             next_prune: Cell::new(4096),
             next_id: Cell::new(0),
@@ -445,6 +448,18 @@ pub(crate) fn set_clock(secs: u32) {
             secs
         };
         tls.clock.set(secs);
+        tls.hidden.set(false);
+    });
+}
+
+/// Turu: moves the clock to `now` if the player isn't being drawn (since `evict_while_hidden`,
+/// until the next picture). Scripts go on drawing to bitmaps then, and what that uses would count
+/// as unused since the last picture: freed by every sweep, and tessellated again.
+pub(crate) fn clock_while_hidden(now: impl FnOnce() -> u32) {
+    TLS.with(|tls| {
+        if tls.hidden.get() {
+            tls.clock.set(now());
+        }
     });
 }
 
@@ -464,10 +479,22 @@ const MEMORY_SHORT_SECS: u32 = 30;
 ///
 /// Turu: with `MEMORY_SHORT_SECS` or less the shapes' parses go too.
 pub fn evict_unused(unused_secs: u32) -> usize {
+    evict_unused_at(clock(), unused_secs)
+}
+
+/// Turu: `evict_unused` at `now`, for a player that isn't drawn: its clock stands still, so
+/// `evict_unused` takes everything in its last picture for just drawn, however long ago that was
+/// (see `Player::evict_shapes_while_hidden`).
+pub(crate) fn evict_while_hidden(now: u32, unused_secs: u32) -> usize {
+    TLS.with(|tls| tls.hidden.set(true));
+    evict_unused_at(now, unused_secs)
+}
+
+fn evict_unused_at(now: u32, unused_secs: u32) -> usize {
     if unused_secs <= MEMORY_SHORT_SECS {
         crate::display_object::graphic::shared_shapes::drop_all();
     }
-    let cutoff = clock().saturating_sub(unused_secs);
+    let cutoff = now.saturating_sub(unused_secs);
     TLS.with(|tls| {
         let mut registry = tls.registry.borrow_mut();
         let mut freed = 0;
@@ -752,6 +779,39 @@ mod tests {
     #[derive(Debug)]
     struct Tessellation;
     impl ShapeHandleImpl for Tessellation {}
+
+    /// What a tab showed last is freed once it has been hidden for long enough, though the clock
+    /// stopped with its last picture.
+    #[test]
+    fn a_player_that_isnt_drawn_frees_its_last_picture() {
+        let cache = TessellationCache::new_shared();
+        set_clock(100);
+        let measure = Measure {
+            scale: 1.0,
+            stretch: NO_STRETCH,
+        };
+        cache
+            .borrow_mut()
+            .insert(measure, ShapeHandle(Arc::new(Tessellation)));
+        assert_eq!(clock(), 100);
+        assert_eq!(evict_unused(60), 0);
+        clock_while_hidden(|| unreachable!("not hidden yet"));
+        assert_eq!(evict_while_hidden(160, 60), 0);
+        assert_eq!(evict_while_hidden(161, 60), 1);
+        assert_eq!(cache.borrow().len(), 0);
+
+        // What scripts draw to a bitmap meanwhile is used then, not at the last picture.
+        clock_while_hidden(|| 170);
+        cache
+            .borrow_mut()
+            .insert(measure, ShapeHandle(Arc::new(Tessellation)));
+        assert_eq!(evict_while_hidden(230, 60), 0);
+        assert_eq!(evict_while_hidden(231, 60), 1);
+
+        // Drawn again, only pictures move the clock.
+        set_clock(240);
+        clock_while_hidden(|| unreachable!("shown again"));
+    }
 
     /// A shape scaled to nothing (or by something that isn't a number) never found its
     /// tessellation: every lookup missed, so every picture made a new one. With lean render it

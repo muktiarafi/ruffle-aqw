@@ -1468,6 +1468,8 @@ pub fn draw<'gc>(
         }
     }
 
+    crate::tessellation_cache::clock_while_hidden(|| context.start_time.elapsed().as_secs() as u32);
+
     let mut transform_stack = ruffle_render::transform::TransformStack::new();
     transform_stack.push(&transform);
 

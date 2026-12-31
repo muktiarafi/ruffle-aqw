@@ -242,7 +242,7 @@ impl Note {
     }
 
     /// Whether anything in it changed since `generation` was begun, its own transform apart.
-    fn inside_changed_since(&self, generation: u32) -> bool {
+    pub(super) fn inside_changed_since(&self, generation: u32) -> bool {
         self.inside.get() >= generation
     }
 
@@ -348,6 +348,12 @@ fn next_generation() -> u32 {
         tls.generation.set(next);
         next
     })
+}
+
+/// A point in time for `Note::inside_changed_since`: what changes from now on is marked with it
+/// or later, what changed before is not (while `lean_tracking`).
+pub(super) fn from_now() -> u32 {
+    next_generation()
 }
 
 fn lean_stats(change: impl FnOnce(&mut LeanStats)) {
@@ -2421,6 +2427,11 @@ pub enum Plan<'gc> {
 }
 
 impl<'gc> Saved<'gc> {
+    #[cfg(test)]
+    pub(crate) fn holds_a_program(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// `redraw_asked`: whether the movie asked to be drawn again since the last picture (a
     /// frame ran, `updateAfterEvent`, a button changed its state).
     ///
